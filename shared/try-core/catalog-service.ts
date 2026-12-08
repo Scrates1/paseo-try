@@ -4,9 +4,11 @@
  * live state merge and C6 unified activity computation.
  */
 
-import { collectSessionsForPaths, errorMessage, isAgentBusy, normalizeRoot } from "./guards.ts";
+import { errorMessage, isAgentBusy, normalizeRoot } from "./guards.ts";
 import { stripDatePrefix } from "./naming.ts";
 import { basenamePosix, isStrictSubpath, normalizePosix } from "./posix-path.ts";
+import { collectSessionClosure, resolveSnapshotPaths } from "./session-graph.ts";
+import type { ResolvedPathMap } from "./session-graph.ts";
 import type {
   CatalogRootConfig,
   CatalogSnapshot,
@@ -93,6 +95,8 @@ export interface BuildCatalogInput {
   readonly entriesByRoot: ReadonlyMap<string, readonly RawDirEntry[]>;
   readonly snapshot: HostSnapshot | null;
   readonly rootErrors?: readonly { readonly rootPath: string; readonly message: string }[];
+  /** Best-effort realpaths of host paths (raw + canonical session matching). */
+  readonly resolvedPaths?: ResolvedPathMap;
 }
 
 /** Pure catalog construction from raw scan results and a host snapshot. */
@@ -155,7 +159,7 @@ export function buildCatalog(input: BuildCatalogInput): CatalogSnapshot {
     const diskActivityMs = maxOf(grouped.flatMap((g) => [g.entry.mtimeMs, g.entry.shallowActivityMs]));
     const diskProbeComplete = grouped.every((g) => g.entry.diskProbeComplete);
 
-    const sessions = collectSessionsForPaths(snapshot, aliasPaths);
+    const sessions = collectSessionClosure(snapshot, aliasPaths, input.resolvedPaths);
     const projectIds = [
       ...new Set([...sessions.projects.map((p) => p.projectId), ...sessions.workspaces.map((w) => w.projectId)]),
     ];
@@ -246,6 +250,7 @@ export class CatalogService {
       }
     }
     const snapshot = await observeHostSafely(this.#deps.host);
-    return buildCatalog({ roots: this.#roots, entriesByRoot, snapshot, rootErrors });
+    const resolvedPaths = await resolveSnapshotPaths(this.#deps.fs, snapshot);
+    return buildCatalog({ roots: this.#roots, entriesByRoot, snapshot, rootErrors, resolvedPaths });
   }
 }

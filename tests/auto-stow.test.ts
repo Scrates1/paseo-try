@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { AutoStowService, STOW_FENCE_KEY, evaluateAutoStow } from "../shared/try-core/auto-stow.ts";
+import { AutoStowService, evaluateAutoStow } from "../shared/try-core/auto-stow.ts";
 import type { AutoStowEvaluationInput } from "../shared/try-core/auto-stow.ts";
-import { AsyncLockRegistry, isTryCoreError } from "../shared/try-core/guards.ts";
+import { AsyncLockRegistry, STOW_FENCE_KEY, isTryCoreError } from "../shared/try-core/guards.ts";
 import type {
   AutoStowBlockReason,
   HostProjectRecord,
@@ -334,7 +334,7 @@ describe("auto-stow service: read-only discovery and explicit two-phase stow", (
     host.projects = [makeProject("p", ROOT)];
     host.failObserve = true;
     const result = await svc.stowProjects(["p"]);
-    assert.deepEqual(result.skipped, [{ projectId: "p", reasons: ["observation_incomplete"], details: ["host observation incomplete"] }]);
+    assert.deepEqual(result.skipped, [{ projectId: "p", reasons: ["observation_incomplete"], details: ["host observation incomplete"], stage: "precheck" }]);
     assert.deepEqual(hostMutations(host), []);
   });
 
@@ -354,5 +354,106 @@ describe("auto-stow service: read-only discovery and explicit two-phase stow", (
     const result = await waiting;
     assert.deepEqual(result.stowedProjectIds, ["p"]);
     assert.equal(fenceLocks.isLocked(STOW_FENCE_KEY), false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cross-model review regressions (BLOCKER 2 & 3)
+// ---------------------------------------------------------------------------
+
+describe("regression B3: agents bound through symlink aliases (workspaceId = null)", () => {
+  const A = `${TRIES}/a`;
+  const ALIAS = `${TRIES}/alias`;
+
+  it("pure evaluator binds alias-cwd agents via the canonical path map", () => {
+    for (const agent of [
+      makeAgent({ agentId: "loose", cwd: ALIAS, workspaceId: null, status: "running", activityAtMs: OLD }),
+      makeAgent({
+        agentId: "loose",
+        cwd: ALIAS,
+        workspaceId: null,
+        status: "idle",
+        requiresAttention: true,
+        attentionReason: "finished",
+        activityAtMs: OLD,
+      }),
+    ]) {
+      const base = input({
+        projects: [makeProject("p", A)],
+        workspaces: [makeWorkspace({ workspaceId: "w", cwd: A, projectId: "p", activityAtMs: OLD })],
+        agents: [agent],
+      });
+      const report = evaluateAutoStow({
+        ...base,
+        resolvedPaths: new Map([
+          [A, A],
+          [ALIAS, A],
+          [TRIES, TRIES],
+        ]),
+      });
+      const expected = agent.status === "running" ? "agent_running" : "agent_requires_attention";
+      assert.deepEqual(reasonsOf(report, "p"), [expected]);
+      assert.equal(report.candidates.length, 0);
+    }
+  });
+
+  it("service resolves real symlinks: loose alias agent blocks discovery and explicit stow", async () => {
+    for (const status of ["running", "idle"] as const) {
+      const { fs, host, svc } = serviceSetup();
+      fs.addDir(A, { mtimeMs: OLD });
+      fs.addSymlink(ALIAS, A);
+      host.projects = [makeProject("p", A)];
+      host.workspaces = [makeWorkspace({ workspaceId: "w", cwd: A, projectId: "p", activityAtMs: OLD })];
+      host.agents = [
+        makeAgent({
+          agentId: "loose",
+          cwd: ALIAS,
+          workspaceId: null,
+          status,
+          requiresAttention: status === "idle",
+          activityAtMs: OLD,
+        }),
+      ];
+      const report = await svc.computeCandidates();
+      assert.equal(report.decisions[0]?.eligible, false, status);
+      assert.ok(
+        report.decisions[0]?.reasons.includes(status === "running" ? "agent_running" : "agent_requires_attention"),
+        status,
+      );
+      const result = await svc.stowProjects(["p"]);
+      assert.deepEqual(result.stowedProjectIds, [], status);
+      assert.deepEqual(hostMutations(host), [], status);
+    }
+  });
+});
+
+describe("regression B2: whole projectId with an external managed worktree", () => {
+  it("auto-stow blocks the project when its managed worktree lives outside triesRoot", async () => {
+    const { fs, host, svc } = serviceSetup();
+    fs.addDir(ROOT, { mtimeMs: OLD });
+    host.projects = [makeProject("p1", ROOT)];
+    host.workspaces = [
+      makeWorkspace({ workspaceId: "ws-main", cwd: ROOT, projectId: "p1", pinnedAt: OLD, activityAtMs: OLD }),
+      makeWorkspace({
+        workspaceId: "ws-wt",
+        cwd: "/h/.paseo/worktrees/0cx/feat-a",
+        projectId: "p1",
+        isPaseoManagedWorktree: true,
+        status: "running",
+        activityAtMs: OLD,
+      }),
+    ];
+    host.agents = [
+      makeAgent({ agentId: "ag", cwd: "/h/.paseo/worktrees/0cx/feat-a", workspaceId: "ws-wt", status: "running" }),
+    ];
+    const report = await svc.computeCandidates();
+    const reasons = report.decisions[0]?.reasons ?? [];
+    for (const reason of ["outside_tries_root", "managed_worktree", "pinned", "workspace_busy", "agent_running"] as const) {
+      assert.ok(reasons.includes(reason), reason);
+    }
+    const result = await svc.stowProjects(["p1"]);
+    assert.deepEqual(result.stowedProjectIds, []);
+    assert.equal(result.skipped[0]?.stage, "precheck");
+    assert.deepEqual(hostMutations(host), []);
   });
 });

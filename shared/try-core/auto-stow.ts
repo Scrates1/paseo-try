@@ -1,35 +1,38 @@
 /**
- * Whole-projectId auto-stow evaluator (pure, deterministic) and the explicit
- * two-phase stow executor.
+ * Whole-projectId stow evaluator (pure, deterministic) and the shared
+ * two-phase stow executor used by both the sweeper and manual stow.
  *
  * Stage 1 (Paseo 0.15.2) contract: background schedulers only call the
- * read-only `computeCandidates()` (dry run). Mutating `stowProjects()` runs
- * exclusively on explicit user action, under the dedicated stow fence lock,
- * and remains best-effort against concurrent external host mutations until
- * Stage 2 adds daemon-side CAS preconditions.
+ * read-only `computeCandidates()` (dry run). Mutating stow runs exclusively on
+ * explicit user action, under the dedicated stow fence lock, and remains
+ * best-effort against concurrent external host mutations until Stage 2 adds
+ * daemon-side CAS preconditions.
  */
 
 import { observeHostSafely } from "./catalog-service.ts";
-import { AsyncLockRegistry, TryCoreError, describeActivityBlockers, errorMessage, normalizeRoot } from "./guards.ts";
+import {
+  AsyncLockRegistry,
+  STOW_FENCE_KEY,
+  TryCoreError,
+  describeActivityBlockers,
+  errorMessage,
+  normalizeRoot,
+} from "./guards.ts";
 import type { LockAcquireOptions } from "./guards.ts";
-import { isAbsolutePosix, isSameOrSubpath, isStrictSubpath, normalizePosix } from "./posix-path.ts";
+import { isAbsolutePosix, isStrictSubpath, normalizePosix } from "./posix-path.ts";
+import { collectProjectMembers, resolveSnapshotPaths } from "./session-graph.ts";
+import type { ProjectMembers, ResolvedPathMap } from "./session-graph.ts";
 import type {
   AutoStowBlockReason,
   AutoStowDecision,
   AutoStowReport,
   FilesystemPort,
-  HostProjectRecord,
   HostSnapshot,
-  LiveAgentSummary,
-  LiveWorkspaceSummary,
   ShallowActivityProbe,
   StowExecutionResult,
   StowPlan,
   WorkspaceHostPort,
 } from "./types.ts";
-
-/** Single fence key shared by explicit stow and the host `waits: true` hooks. */
-export const STOW_FENCE_KEY = "stow:fence";
 
 export interface AutoStowEvaluationInput {
   readonly snapshot: HostSnapshot;
@@ -37,21 +40,25 @@ export interface AutoStowEvaluationInput {
   readonly triesRoots: readonly string[];
   readonly nowMs: number;
   readonly idleThresholdMs: number;
-  /** C6 disk probes keyed by normalized absolute path. */
+  /** C6 disk probes keyed by normalized absolute path (ignored in manual mode). */
   readonly diskProbes: ReadonlyMap<string, ShallowActivityProbe>;
-  /** Optional canonical realpaths keyed by normalized path (`null` = unresolvable). */
-  readonly resolvedPaths?: ReadonlyMap<string, string | null>;
+  /**
+   * Best-effort canonical realpaths keyed by normalized raw path (project roots,
+   * workspace cwds, agent cwds). When provided, every member path must resolve
+   * inside triesRoot and agents bind to projects through symlink aliases.
+   */
+  readonly resolvedPaths?: ResolvedPathMap;
   /** Restrict evaluation to these projects. */
   readonly onlyProjectIds?: readonly string[];
+  /**
+   * `"auto"` (default) additionally requires complete C6 disk probes and an
+   * idle period above the threshold; `"manual"` (explicit user stow) skips the
+   * time threshold but keeps every structural / activity blocker.
+   */
+  readonly mode?: "auto" | "manual";
 }
 
-export interface ProjectMembers {
-  readonly project: HostProjectRecord;
-  readonly workspaces: readonly LiveWorkspaceSummary[];
-  readonly agents: readonly LiveAgentSummary[];
-  /** Project root + every member workspace cwd (normalized, deduplicated). */
-  readonly paths: readonly string[];
-}
+type SkippedEntry = StowExecutionResult["skipped"][number];
 
 function finiteMax(values: readonly (number | null | undefined)[]): number | null {
   let best: number | null = null;
@@ -61,44 +68,13 @@ function finiteMax(values: readonly (number | null | undefined)[]): number | nul
   return best;
 }
 
-/** Groups the whole projectId: project record, member workspaces and bound agents. */
-export function collectProjectMembers(snapshot: HostSnapshot): ProjectMembers[] {
-  const records = new Map<string, HostProjectRecord>();
-  for (const project of snapshot.projects) records.set(project.projectId, project);
-  for (const ws of snapshot.workspaces) {
-    if (!records.has(ws.projectId)) {
-      // Workspace referencing an unknown project: unverifiable root => blocked later.
-      records.set(ws.projectId, { projectId: ws.projectId, rootPath: "", displayName: null, kind: null });
-    }
-  }
-  const out: ProjectMembers[] = [];
-  for (const project of records.values()) {
-    const workspaces = snapshot.workspaces.filter((w) => w.projectId === project.projectId);
-    const workspaceIds = new Set(workspaces.map((w) => w.workspaceId));
-    const paths = [
-      ...new Set(
-        [project.rootPath, ...workspaces.map((w) => w.cwd)].filter((p) => p !== "").map((p) => normalizePosix(p)),
-      ),
-    ];
-    const rootPath = project.rootPath === "" ? null : normalizePosix(project.rootPath);
-    const agents = snapshot.agents.filter(
-      (a) =>
-        (a.workspaceId !== null && workspaceIds.has(a.workspaceId)) ||
-        (rootPath !== null && rootPath !== "/" && isSameOrSubpath(rootPath, a.cwd)) ||
-        workspaces.some((w) => normalizePosix(w.cwd) !== "/" && isSameOrSubpath(w.cwd, a.cwd)),
-    );
-    out.push({ project, workspaces, agents, paths });
-  }
-  out.sort((a, b) => (a.project.projectId < b.project.projectId ? -1 : a.project.projectId > b.project.projectId ? 1 : 0));
-  return out;
-}
-
 function insideAnyRoot(path: string, roots: readonly string[]): boolean {
   return isAbsolutePosix(path) && roots.some((root) => isStrictSubpath(root, path));
 }
 
 /** Evaluates one whole project; every blocker is collected independently. */
 export function evaluateProjectStow(members: ProjectMembers, input: AutoStowEvaluationInput): AutoStowDecision {
+  const mode = input.mode ?? "auto";
   const reasons = new Set<AutoStowBlockReason>();
   const details: string[] = [];
   const block = (reason: AutoStowBlockReason, detail: string): void => {
@@ -137,16 +113,18 @@ export function evaluateProjectStow(members: ProjectMembers, input: AutoStowEval
   // Host activity blockers (pins, archiving, busy buckets, scripts, terminals, agents).
   for (const blocker of describeActivityBlockers(workspaces, agents)) block(blocker.reason, blocker.detail);
 
-  // C6: disk probes for every member path must be complete.
   const diskTimes: (number | null)[] = [];
-  if (paths.length === 0) block("disk_probe_incomplete", "no member path to probe");
-  for (const path of paths) {
-    const probe = input.diskProbes.get(path);
-    if (probe === undefined || !probe.complete) {
-      block("disk_probe_incomplete", `disk probe incomplete for ${path}`);
-      continue;
+  if (mode === "auto") {
+    // C6: disk probes for every member path must be complete.
+    if (paths.length === 0) block("disk_probe_incomplete", "no member path to probe");
+    for (const path of paths) {
+      const probe = input.diskProbes.get(path);
+      if (probe === undefined || !probe.complete) {
+        block("disk_probe_incomplete", `disk probe incomplete for ${path}`);
+        continue;
+      }
+      diskTimes.push(probe.maxMtimeMs);
     }
-    diskTimes.push(probe.maxMtimeMs);
   }
 
   const effectiveActivityMs = finiteMax([
@@ -154,12 +132,11 @@ export function evaluateProjectStow(members: ProjectMembers, input: AutoStowEval
     ...workspaces.map((w) => w.activityAtMs),
     ...agents.map((a) => a.activityAtMs),
   ]);
-  let idleMs: number | null = null;
-  if (effectiveActivityMs === null) {
-    block("activity_unknown", "no disk or host activity timestamp available");
-  } else {
-    idleMs = input.nowMs - effectiveActivityMs;
-    if (idleMs < input.idleThresholdMs) {
+  const idleMs = effectiveActivityMs === null ? null : input.nowMs - effectiveActivityMs;
+  if (mode === "auto") {
+    if (idleMs === null) {
+      block("activity_unknown", "no disk or host activity timestamp available");
+    } else if (idleMs < input.idleThresholdMs) {
       block(
         "recently_active",
         `last activity ${Math.max(0, Math.round(idleMs / 1000))}s ago < threshold ${Math.round(input.idleThresholdMs / 1000)}s`,
@@ -198,7 +175,7 @@ function assertThreshold(idleThresholdMs: number): void {
 export function evaluateAutoStow(input: AutoStowEvaluationInput): AutoStowReport {
   assertThreshold(input.idleThresholdMs);
   const only = input.onlyProjectIds === undefined ? null : new Set(input.onlyProjectIds);
-  const decisions = collectProjectMembers(input.snapshot)
+  const decisions = collectProjectMembers(input.snapshot, input.resolvedPaths)
     .filter((m) => only === null || only.has(m.project.projectId))
     .map((m) => evaluateProjectStow(m, input));
   return {
@@ -206,6 +183,127 @@ export function evaluateAutoStow(input: AutoStowEvaluationInput): AutoStowReport
     decisions,
     candidates: decisions.flatMap((d) => (d.plan === null ? [] : [d.plan])),
   };
+}
+
+/** Re-evaluates the given projects against a fresh snapshot. */
+export type StowEvaluator = (snapshot: HostSnapshot, onlyProjectIds?: readonly string[]) => Promise<AutoStowReport>;
+
+export interface TwoPhaseStowOptions {
+  /** Manual stow: refuse every mutation unless ALL requested projects are eligible. */
+  readonly requireAll?: boolean;
+}
+
+/**
+ * Shared two-phase stow (caller must hold the stow fence):
+ * phase A archives the idle non-managed member workspaces; phase B re-observes
+ * the host, re-evaluates, and unregisters the project only when it has zero
+ * remaining workspaces and is still eligible. Files are never touched.
+ */
+export async function runTwoPhaseStow(
+  host: WorkspaceHostPort,
+  evaluate: StowEvaluator,
+  projectIds?: readonly string[],
+  options: TwoPhaseStowOptions = {},
+): Promise<StowExecutionResult> {
+  const stowedProjectIds: string[] = [];
+  const archivedWorkspaceIds: string[] = [];
+  const skipped: SkippedEntry[] = [];
+
+  const first = await evaluate(await observeHostSafely(host), projectIds);
+  if (!first.observationComplete) {
+    for (const id of projectIds ?? []) {
+      skipped.push({
+        projectId: id,
+        reasons: ["observation_incomplete"],
+        details: ["host observation incomplete"],
+        stage: "precheck",
+      });
+    }
+    return { stowedProjectIds, archivedWorkspaceIds, skipped };
+  }
+  const seen = new Set(first.decisions.map((d) => d.projectId));
+  for (const id of projectIds ?? []) {
+    if (!seen.has(id)) skipped.push({ projectId: id, reasons: [], details: ["project not found in host"], stage: "precheck" });
+  }
+  for (const decision of first.decisions) {
+    if (decision.plan === null && projectIds !== undefined) {
+      skipped.push({ projectId: decision.projectId, reasons: decision.reasons, details: decision.details, stage: "precheck" });
+    }
+  }
+  if (options.requireAll === true && skipped.length > 0) {
+    return { stowedProjectIds, archivedWorkspaceIds, skipped };
+  }
+
+  for (const decision of first.decisions) {
+    if (decision.plan === null) continue;
+    const plan = decision.plan;
+    // Phase A: archive member workspaces.
+    let archiveFailed: string | null = null;
+    for (const workspaceId of plan.archiveWorkspaceIds) {
+      try {
+        await host.archiveWorkspace(workspaceId);
+        archivedWorkspaceIds.push(workspaceId);
+      } catch (error) {
+        archiveFailed = `archive ${workspaceId} failed: ${errorMessage(error)}`;
+        break;
+      }
+    }
+    if (archiveFailed !== null) {
+      skipped.push({ projectId: plan.projectId, reasons: ["project_not_empty"], details: [archiveFailed], stage: "archive" });
+      continue;
+    }
+    // Phase B: re-observe and confirm the project is empty and still eligible.
+    const second = await evaluate(await observeHostSafely(host), [plan.projectId]);
+    if (!second.observationComplete) {
+      skipped.push({
+        projectId: plan.projectId,
+        reasons: ["observation_incomplete"],
+        details: ["re-observation incomplete"],
+        stage: "confirm",
+      });
+      continue;
+    }
+    const recheck = second.decisions.find((d) => d.projectId === plan.projectId);
+    if (recheck === undefined) {
+      skipped.push({ projectId: plan.projectId, reasons: [], details: ["project vanished before unregister"], stage: "confirm" });
+      continue;
+    }
+    const remaining = recheck.plan?.archiveWorkspaceIds.length ?? 0;
+    if (recheck.plan === null || remaining > 0) {
+      const reasons: AutoStowBlockReason[] = recheck.plan === null ? [...recheck.reasons] : ["project_not_empty"];
+      skipped.push({
+        projectId: plan.projectId,
+        reasons,
+        details: recheck.plan === null ? recheck.details : [`${remaining} workspace(s) remain or appeared after archive`],
+        stage: "confirm",
+      });
+      continue;
+    }
+    try {
+      await host.unregisterProjectKeepFiles(plan.projectId);
+      stowedProjectIds.push(plan.projectId);
+    } catch (error) {
+      skipped.push({
+        projectId: plan.projectId,
+        reasons: [],
+        details: [`unregister failed: ${errorMessage(error)}`],
+        stage: "unregister",
+      });
+    }
+  }
+  return { stowedProjectIds, archivedWorkspaceIds, skipped };
+}
+
+/** Configured triesRoot plus its canonical realpath (best effort). */
+export async function resolveTriesRoots(fs: Pick<FilesystemPort, "realpath">, triesRoot: string): Promise<string[]> {
+  const roots = new Set<string>([normalizePosix(triesRoot)]);
+  try {
+    const real = normalizePosix(await fs.realpath(triesRoot));
+    if (real !== "/") roots.add(real);
+  } catch {
+    // Missing triesRoot: nothing can be inside it anyway.
+  }
+  return [...roots];
 }
 
 export interface AutoStowConfig {
@@ -216,7 +314,7 @@ export interface AutoStowConfig {
 export interface AutoStowDeps {
   readonly fs: FilesystemPort;
   readonly host: WorkspaceHostPort;
-  /** Dedicated stow fence registry (never the lifecycle write-lock registry). */
+  /** Dedicated stow fence registry (shared with manual stow, never the lifecycle write locks). */
   readonly fenceLocks?: AsyncLockRegistry;
   readonly now?: () => number;
 }
@@ -243,40 +341,22 @@ export class AutoStowService {
     return this.#fence;
   }
 
-  async #triesRoots(): Promise<string[]> {
-    const roots = new Set<string>([this.#triesRoot]);
-    try {
-      const real = normalizePosix(await this.#fs.realpath(this.#triesRoot));
-      if (real !== "/") roots.add(real);
-    } catch {
-      // Missing triesRoot: nothing can be inside it anyway.
-    }
-    return [...roots];
-  }
-
-  /** Probes (read-only) every member path of projects that live inside triesRoot. */
+  /** Read-only: realpaths every host path and C6-probes projects inside triesRoot. */
   async #evaluate(snapshot: HostSnapshot, onlyProjectIds?: readonly string[]): Promise<AutoStowReport> {
-    const triesRoots = await this.#triesRoots();
+    const triesRoots = await resolveTriesRoots(this.#fs, this.#triesRoot);
     const diskProbes = new Map<string, ShallowActivityProbe>();
-    const resolvedPaths = new Map<string, string | null>();
+    const resolvedPaths = await resolveSnapshotPaths(this.#fs, snapshot, triesRoots);
     if (snapshot.observationComplete) {
       const only = onlyProjectIds === undefined ? null : new Set(onlyProjectIds);
-      for (const members of collectProjectMembers(snapshot)) {
+      for (const members of collectProjectMembers(snapshot, resolvedPaths)) {
         if (only !== null && !only.has(members.project.projectId)) continue;
         if (!members.paths.every((p) => insideAnyRoot(p, triesRoots))) continue;
         for (const path of members.paths) {
           if (diskProbes.has(path)) continue;
           try {
-            const probe = await this.#fs.probeShallowActivity(path);
-            diskProbes.set(path, probe);
+            diskProbes.set(path, await this.#fs.probeShallowActivity(path));
           } catch {
             diskProbes.set(path, { path, maxMtimeMs: null, complete: false, probedCount: 0 });
-          }
-          try {
-            const lst = await this.#fs.lstatEntry(path);
-            resolvedPaths.set(path, lst === null ? null : normalizePosix(await this.#fs.realpath(path)));
-          } catch {
-            resolvedPaths.set(path, null);
           }
         }
       }
@@ -288,6 +368,7 @@ export class AutoStowService {
       idleThresholdMs: this.#idleThresholdMs,
       diskProbes,
       resolvedPaths,
+      mode: "auto",
       ...(onlyProjectIds !== undefined ? { onlyProjectIds } : {}),
     });
   }
@@ -298,92 +379,14 @@ export class AutoStowService {
     return this.#evaluate(snapshot);
   }
 
-  /**
-   * Explicit, user-triggered two-phase stow under the stow fence:
-   * phase 1 archives idle non-managed member workspaces; phase 2 re-observes,
-   * re-probes and re-evaluates, and unregisters the project only if it is now
-   * empty and still eligible. Files are never touched.
-   */
+  /** Explicit, user-triggered two-phase stow under the stow fence. */
   async stowProjects(
     projectIds?: readonly string[],
     lockOptions: LockAcquireOptions = {},
   ): Promise<StowExecutionResult> {
     return this.#fence.runExclusive(
       [STOW_FENCE_KEY],
-      async () => {
-        const stowedProjectIds: string[] = [];
-        const archivedWorkspaceIds: string[] = [];
-        const skipped: StowExecutionResult["skipped"][number][] = [];
-
-        const first = await this.#evaluate(await observeHostSafely(this.#host), projectIds);
-        if (!first.observationComplete) {
-          for (const id of projectIds ?? []) {
-            skipped.push({ projectId: id, reasons: ["observation_incomplete"], details: ["host observation incomplete"] });
-          }
-          return { stowedProjectIds, archivedWorkspaceIds, skipped };
-        }
-        const seen = new Set(first.decisions.map((d) => d.projectId));
-        for (const id of projectIds ?? []) {
-          if (!seen.has(id)) skipped.push({ projectId: id, reasons: [], details: ["project not found in host"] });
-        }
-
-        for (const decision of first.decisions) {
-          if (decision.plan === null) {
-            if (projectIds !== undefined) {
-              skipped.push({ projectId: decision.projectId, reasons: decision.reasons, details: decision.details });
-            }
-            continue;
-          }
-          const plan = decision.plan;
-          // Phase 1: archive member workspaces.
-          let archiveFailed: string | null = null;
-          for (const workspaceId of plan.archiveWorkspaceIds) {
-            try {
-              await this.#host.archiveWorkspace(workspaceId);
-              archivedWorkspaceIds.push(workspaceId);
-            } catch (error) {
-              archiveFailed = `archive ${workspaceId} failed: ${errorMessage(error)}`;
-              break;
-            }
-          }
-          if (archiveFailed !== null) {
-            skipped.push({ projectId: plan.projectId, reasons: ["project_not_empty"], details: [archiveFailed] });
-            continue;
-          }
-          // Phase 2: re-observe and confirm the project is empty and still eligible.
-          const second = await this.#evaluate(await observeHostSafely(this.#host), [plan.projectId]);
-          const recheck = second.decisions.find((d) => d.projectId === plan.projectId);
-          if (!second.observationComplete) {
-            skipped.push({ projectId: plan.projectId, reasons: ["observation_incomplete"], details: ["re-observation incomplete"] });
-            continue;
-          }
-          if (recheck === undefined) {
-            skipped.push({ projectId: plan.projectId, reasons: [], details: ["project vanished before unregister"] });
-            continue;
-          }
-          if (recheck.plan === null || recheck.plan.archiveWorkspaceIds.length > 0) {
-            const reasons: AutoStowBlockReason[] =
-              recheck.plan !== null ? ["project_not_empty"] : [...recheck.reasons];
-            skipped.push({
-              projectId: plan.projectId,
-              reasons,
-              details: recheck.plan !== null ? ["workspaces remain after archive"] : recheck.details,
-            });
-            continue;
-          }
-          try {
-            await this.#host.unregisterProjectKeepFiles(plan.projectId);
-            stowedProjectIds.push(plan.projectId);
-          } catch (error) {
-            skipped.push({
-              projectId: plan.projectId,
-              reasons: [],
-              details: [`unregister failed: ${errorMessage(error)}`],
-            });
-          }
-        }
-        return { stowedProjectIds, archivedWorkspaceIds, skipped };
-      },
+      () => runTwoPhaseStow(this.#host, (snapshot, only) => this.#evaluate(snapshot, only), projectIds),
       lockOptions,
     );
   }

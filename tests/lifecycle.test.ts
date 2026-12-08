@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { CatalogService, findCatalogItemByPath } from "../shared/try-core/catalog-service.ts";
-import { isTryCoreError } from "../shared/try-core/guards.ts";
+import { AsyncLockRegistry, STOW_FENCE_KEY, isTryCoreError } from "../shared/try-core/guards.ts";
 import type { TryErrorCode } from "../shared/try-core/guards.ts";
 import { parseOmniIntent } from "../shared/try-core/intent-parser.ts";
 import { LifecycleService } from "../shared/try-core/lifecycle-service.ts";
@@ -13,7 +13,9 @@ const EXTRA = "/w/extra";
 const TRASH = "/w/trash";
 const NOW = new Date(2026, 11, 8, 12, 0, 0).getTime();
 
-function setup(options: { autoGitInit?: boolean; leaveSymlinkOnGraduate?: boolean } = {}) {
+function setup(
+  options: { autoGitInit?: boolean; leaveSymlinkOnGraduate?: boolean; stowFenceLocks?: AsyncLockRegistry; triesRoot?: string } = {},
+) {
   const fs = new MemoryFs();
   fs.addDir(TRIES);
   fs.addDir(CODE);
@@ -24,9 +26,9 @@ function setup(options: { autoGitInit?: boolean; leaveSymlinkOnGraduate?: boolea
   git.events = events;
   host.events = events;
   const svc = new LifecycleService(
-    { fs, git, host, now: () => NOW },
+    { fs, git, host, now: () => NOW, ...(options.stowFenceLocks ? { stowFenceLocks: options.stowFenceLocks } : {}) },
     {
-      triesRoot: TRIES,
+      triesRoot: options.triesRoot ?? TRIES,
       codeRoot: CODE,
       extraCodeRoots: [EXTRA],
       trashRoot: TRASH,
@@ -511,5 +513,279 @@ describe("lifecycle: cleanup modes", () => {
       svc.cleanupEntries({ targetPaths: [], mode: "nuke" as unknown as "trash" }),
       "ERR_INVALID_INPUT",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cross-model review regressions (BLOCKER 1 & 2)
+// ---------------------------------------------------------------------------
+
+describe("regression B1: intermediate symlink escapes and sub-directory mutations", () => {
+  function jumpSetup() {
+    const ctx = setup();
+    ctx.fs.addDir("/etc/secret");
+    ctx.fs.addFile("/etc/secret/passwd");
+    ctx.fs.addSymlink("/etc/sys-link", "/etc/secret");
+    ctx.fs.addSymlink(`${TRIES}/jump`, "/etc");
+    return ctx;
+  }
+
+  it("hard_delete / trash / stow through tries/jump -> /etc never touch /etc/secret", async () => {
+    for (const mode of ["hard_delete", "trash", "stow"] as const) {
+      const { fs, host, svc } = jumpSetup();
+      const result = await svc.cleanupEntries({ targetPaths: [`${TRIES}/jump/secret`], mode, forceDirty: true });
+      assert.equal(result.processed.length, 0, mode);
+      assert.equal(result.blocked[0]?.code, "ERR_PATH_OUTSIDE_SANDBOX", mode);
+      assert.equal(await fs.exists("/etc/secret/passwd"), true, mode);
+      assert.ok(!fs.log.some((l) => l.startsWith("rm") || l.startsWith("trash")), mode);
+      assert.deepEqual(hostMutations(host), [], mode);
+    }
+  });
+
+  it("graduate / rename through tries/jump -> /etc are rejected before any mutation", async () => {
+    const { fs, host, svc } = jumpSetup();
+    await expectCode(svc.graduate({ sourcePath: `${TRIES}/jump/secret`, targetName: "stolen" }), "ERR_PATH_OUTSIDE_SANDBOX");
+    await expectCode(svc.renameEntry({ targetPath: `${TRIES}/jump/secret`, newBasename: "moved" }), "ERR_PATH_OUTSIDE_SANDBOX");
+    assert.equal(await fs.exists("/etc/secret/passwd"), true);
+    assert.equal(await fs.lexists(`${CODE}/stolen`), false);
+    assert.equal(await fs.lexists("/etc/moved"), false);
+    assert.ok(!fs.log.some((l) => l.startsWith("rename")));
+    assert.deepEqual(hostMutations(host), []);
+  });
+
+  it("unlink_alias through tries/jump -> /etc never deletes /etc/sys-link", async () => {
+    const { fs, svc } = jumpSetup();
+    const result = await svc.cleanupEntries({ targetPaths: [`${TRIES}/jump/sys-link`], mode: "unlink_alias" });
+    assert.equal(result.blocked[0]?.code, "ERR_PATH_OUTSIDE_SANDBOX");
+    assert.equal((await fs.lstatEntry("/etc/sys-link"))?.isSymlink, true);
+    assert.ok(!fs.log.some((l) => l.startsWith("unlink")));
+  });
+
+  it("unlink_alias only accepts direct children of the canonical triesRoot", async () => {
+    const { fs, svc } = setup();
+    fs.addDir(`${CODE}/foo`);
+    fs.addSymlink(`${CODE}/alias`, `${CODE}/foo`);
+    const result = await svc.cleanupEntries({ targetPaths: [`${CODE}/alias`], mode: "unlink_alias" });
+    assert.equal(result.blocked[0]?.code, "ERR_PATH_OUTSIDE_SANDBOX");
+    assert.equal(await fs.lexists(`${CODE}/alias`), true);
+  });
+
+  it("rejects project sub-directories reached through a graduated alias or nesting", async () => {
+    const { fs, host, svc } = setup();
+    fs.addDir(`${CODE}/foo/packages`);
+    fs.addFile(`${CODE}/foo/packages/keep.ts`);
+    fs.addSymlink(`${TRIES}/2026-11-01-foo`, `${CODE}/foo`);
+    fs.addDir(`${TRIES}/2026-12-01-a/b`);
+    for (const path of [`${TRIES}/2026-11-01-foo/packages`, `${TRIES}/2026-12-01-a/b`]) {
+      for (const mode of ["trash", "hard_delete", "stow"] as const) {
+        const result = await svc.cleanupEntries({ targetPaths: [path], mode, forceDirty: true });
+        assert.equal(result.blocked[0]?.code, "ERR_PATH_OUTSIDE_SANDBOX", `${mode} ${path}`);
+      }
+      await expectCode(svc.graduate({ sourcePath: path, targetName: "pkg" }), "ERR_PATH_OUTSIDE_SANDBOX");
+      await expectCode(svc.renameEntry({ targetPath: path, newBasename: "pkg2" }), "ERR_PATH_OUTSIDE_SANDBOX");
+    }
+    assert.equal(await fs.exists(`${CODE}/foo/packages/keep.ts`), true);
+    assert.equal(await fs.exists(`${TRIES}/2026-12-01-a/b`), true);
+    assert.deepEqual(hostMutations(host), []);
+  });
+
+  it("still works when triesRoot itself is a symlink (canonical root resolution)", async () => {
+    const { fs, svc } = setup({ triesRoot: "/w/tries-link" });
+    fs.addDir("/w/real-tries/2026-12-01-x");
+    fs.addDir("/w/real-tries/2026-12-01-y");
+    fs.addDir(`${CODE}/bar`);
+    fs.addSymlink("/w/real-tries/2026-11-01-bar", `${CODE}/bar`);
+    fs.addSymlink("/w/tries-link", "/w/real-tries");
+    const trashed = await svc.cleanupEntries({ targetPaths: ["/w/tries-link/2026-12-01-x"], mode: "trash" });
+    assert.equal(trashed.processed[0]?.outcome, "trashed");
+    assert.equal(await fs.lexists("/w/real-tries/2026-12-01-x"), false);
+    const unlinked = await svc.cleanupEntries({ targetPaths: ["/w/tries-link/2026-11-01-bar"], mode: "unlink_alias" });
+    assert.equal(unlinked.processed[0]?.outcome, "unlinked");
+    assert.equal(await fs.exists(`${CODE}/bar`), true);
+    const graduated = await svc.graduate({ sourcePath: "/w/tries-link/2026-12-01-y", targetName: "y" });
+    assert.equal(graduated.newPath, `${CODE}/y`);
+    assert.equal(await fs.realpath("/w/real-tries/2026-12-01-y"), `${CODE}/y`);
+  });
+});
+
+describe("regression B2: whole-projectId sibling closure", () => {
+  const EXP = `${TRIES}/2026-12-01-exp`;
+  const MANAGED_WT = "/h/.paseo/worktrees/0cx/feat-a";
+
+  function exampleA() {
+    const ctx = setup();
+    ctx.fs.addDir(EXP);
+    ctx.host.projects = [makeProject("p1", EXP)];
+    ctx.host.workspaces = [
+      makeWorkspace({ workspaceId: "ws-main", cwd: EXP, projectId: "p1", pinnedAt: 1 }),
+      makeWorkspace({
+        workspaceId: "ws-wt",
+        cwd: MANAGED_WT,
+        projectId: "p1",
+        kind: "worktree",
+        isPaseoManagedWorktree: true,
+        status: "running",
+      }),
+    ];
+    ctx.host.agents = [makeAgent({ agentId: "ag-wt", cwd: MANAGED_WT, workspaceId: "ws-wt", status: "running" })];
+    return ctx;
+  }
+
+  it("graduate / rename / trash / hard_delete refuse a project with an external managed worktree", async () => {
+    {
+      const { host, svc } = exampleA();
+      await expectCode(svc.graduate({ sourcePath: EXP, targetName: "exp" }), "ERR_MANAGED_WORKTREE");
+      await expectCode(svc.renameEntry({ targetPath: EXP, newBasename: "2026-12-01-exp2" }), "ERR_MANAGED_WORKTREE");
+      assert.deepEqual(hostMutations(host), []);
+    }
+    for (const mode of ["trash", "hard_delete"] as const) {
+      const { fs, host, svc } = exampleA();
+      const result = await svc.cleanupEntries({ targetPaths: [EXP], mode });
+      assert.equal(result.blocked[0]?.code, "ERR_MANAGED_WORKTREE", mode);
+      assert.equal(await fs.exists(EXP), true);
+      assert.deepEqual(hostMutations(host), [], mode);
+    }
+  });
+
+  it("manual stow refuses the whole project (pinned + managed + running) without archiving anything", async () => {
+    const { host, svc } = exampleA();
+    const result = await svc.cleanupEntries({ targetPaths: [EXP], mode: "stow" });
+    assert.equal(result.blocked[0]?.code, "ERR_MANAGED_WORKTREE");
+    assert.match(result.blocked[0]?.reason ?? "", /pinned/);
+    assert.match(result.blocked[0]?.reason ?? "", /outside_tries_root/);
+    assert.deepEqual(hostMutations(host), []);
+  });
+
+  it("refuses mutations when a sibling workspace of the project lives elsewhere (shared project)", async () => {
+    for (const op of ["graduate", "trash", "hard_delete", "rename"] as const) {
+      const { fs, host, svc } = setup();
+      fs.addDir(EXP);
+      fs.addDir(`${CODE}/other`);
+      host.projects = [makeProject("p1", EXP)];
+      host.workspaces = [
+        makeWorkspace({ workspaceId: "ws-main", cwd: EXP, projectId: "p1" }),
+        makeWorkspace({ workspaceId: "ws-code", cwd: `${CODE}/other`, projectId: "p1" }),
+      ];
+      if (op === "graduate") {
+        await expectCode(svc.graduate({ sourcePath: EXP, targetName: "exp" }), "ERR_SHARED_PROJECT");
+      } else if (op === "rename") {
+        await expectCode(svc.renameEntry({ targetPath: EXP, newBasename: "2026-12-01-z" }), "ERR_SHARED_PROJECT");
+      } else {
+        const result = await svc.cleanupEntries({ targetPaths: [EXP], mode: op });
+        assert.equal(result.blocked[0]?.code, "ERR_SHARED_PROJECT", op);
+      }
+      assert.deepEqual(hostMutations(host), [], op);
+      assert.equal(await fs.exists(EXP), true, op);
+    }
+  });
+
+  it("aborts graduate before moving when a workspace appears between archive and confirm", async () => {
+    const { fs, host, svc } = setup();
+    fs.addDir(EXP);
+    host.projects = [makeProject("p1", EXP)];
+    host.workspaces = [makeWorkspace({ workspaceId: "ws1", cwd: EXP, projectId: "p1" })];
+    const archive = host.archiveWorkspace.bind(host);
+    host.archiveWorkspace = async (id: string) => {
+      await archive(id);
+      host.workspaces = [...host.workspaces, makeWorkspace({ workspaceId: "ws-late", cwd: EXP, projectId: "p1" })];
+    };
+    await expectCode(svc.graduate({ sourcePath: EXP, targetName: "exp" }), "ERR_CONCURRENT_HOST_CHANGE");
+    assert.ok(!host.calls.some((c) => c.startsWith("unregister")));
+    assert.ok(!fs.log.some((l) => l.startsWith("rename")));
+    assert.equal((await fs.lstatEntry(EXP))?.isDirectory, true);
+  });
+
+  it("manual stow: archive -> re-observe -> unregister, phase B abort, pins and fence", async () => {
+    {
+      const { fs, host, svc } = setup();
+      fs.addDir(EXP);
+      host.projects = [makeProject("p1", EXP)];
+      host.workspaces = [makeWorkspace({ workspaceId: "ws1", cwd: EXP, projectId: "p1" })];
+      const archive = host.archiveWorkspace.bind(host);
+      host.archiveWorkspace = async (id: string) => {
+        await archive(id);
+        host.workspaces = [...host.workspaces, makeWorkspace({ workspaceId: "ws-late", cwd: EXP, projectId: "p1" })];
+      };
+      const result = await svc.cleanupEntries({ targetPaths: [EXP], mode: "stow" });
+      assert.equal(result.blocked[0]?.code, "ERR_CONCURRENT_HOST_CHANGE");
+      assert.ok(host.calls.includes("archive ws1"));
+      assert.ok(!host.calls.some((c) => c.startsWith("unregister")), "phase B must not unregister");
+    }
+    {
+      const { fs, host, svc } = setup();
+      fs.addDir(EXP);
+      host.projects = [makeProject("p1", EXP)];
+      host.workspaces = [makeWorkspace({ workspaceId: "ws1", cwd: EXP, projectId: "p1", pinnedAt: 5 })];
+      const result = await svc.cleanupEntries({ targetPaths: [EXP], mode: "stow" });
+      assert.equal(result.blocked[0]?.code, "ERR_ACTIVE_SESSION");
+      assert.match(result.blocked[0]?.reason ?? "", /pinned/);
+      assert.deepEqual(hostMutations(host), []);
+    }
+    {
+      const fence = new AsyncLockRegistry();
+      const { fs, host, svc } = setup({ stowFenceLocks: fence });
+      fs.addDir(EXP);
+      host.projects = [makeProject("p1", EXP)];
+      host.workspaces = [makeWorkspace({ workspaceId: "ws1", cwd: EXP, projectId: "p1" })];
+      const release = await fence.acquire([STOW_FENCE_KEY]);
+      const pending = svc.cleanupEntries({ targetPaths: [EXP], mode: "stow" });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(host.calls.length, 0, "stow waits on the shared stow fence");
+      release();
+      const result = await pending;
+      assert.equal(result.processed[0]?.outcome, "stowed");
+      const mutations = host.calls.filter((c) => c !== "observe");
+      assert.deepEqual(mutations, ["archive ws1", "unregister p1"]);
+      assert.ok(host.calls.lastIndexOf("observe") > host.calls.indexOf("archive ws1"), "re-observed before unregister");
+    }
+  });
+
+  it("unlink_alias never unregisters a legacy projectId that still owns codeRoot sessions", async () => {
+    const { fs, host, svc } = setup();
+    fs.addDir(`${CODE}/foo`);
+    fs.addSymlink(`${TRIES}/2026-11-01-foo`, `${CODE}/foo`);
+    host.projects = [makeProject("p1", `${TRIES}/2026-11-01-foo`)];
+    host.workspaces = [makeWorkspace({ workspaceId: "ws-code", cwd: `${CODE}/foo`, projectId: "p1", status: "running" })];
+    host.agents = [makeAgent({ agentId: "ag-code", cwd: `${CODE}/foo`, workspaceId: "ws-code", status: "running" })];
+    const result = await svc.cleanupEntries({ targetPaths: [`${TRIES}/2026-11-01-foo`], mode: "unlink_alias" });
+    assert.equal(result.processed[0]?.outcome, "unlinked");
+    assert.equal(await fs.lexists(`${TRIES}/2026-11-01-foo`), false);
+    assert.equal(await fs.exists(`${CODE}/foo`), true);
+    assert.deepEqual(hostMutations(host), [], "no archive / unregister of the shared project");
+  });
+
+  it("unlink_alias cleans an empty legacy shell project and refuses aliases in active use", async () => {
+    {
+      const { fs, host, svc } = setup();
+      fs.addDir(`${CODE}/foo`);
+      fs.addSymlink(`${TRIES}/2026-11-01-foo`, `${CODE}/foo`);
+      host.projects = [makeProject("p-old", `${TRIES}/2026-11-01-foo`), makeProject("p-code", `${CODE}/foo`)];
+      host.workspaces = [makeWorkspace({ workspaceId: "ws-code", cwd: `${CODE}/foo`, projectId: "p-code" })];
+      const result = await svc.cleanupEntries({ targetPaths: [`${TRIES}/2026-11-01-foo`], mode: "unlink_alias" });
+      assert.equal(result.processed[0]?.outcome, "unlinked");
+      assert.deepEqual(hostMutations(host), ["unregister p-old"]);
+    }
+    {
+      const { fs, host, svc } = setup();
+      fs.addDir(`${CODE}/foo`);
+      fs.addSymlink(`${TRIES}/2026-11-01-foo`, `${CODE}/foo`);
+      host.agents = [
+        makeAgent({ agentId: "a", cwd: `${TRIES}/2026-11-01-foo`, status: "idle", requiresAttention: true }),
+      ];
+      const result = await svc.cleanupEntries({ targetPaths: [`${TRIES}/2026-11-01-foo`], mode: "unlink_alias" });
+      assert.equal(result.blocked[0]?.code, "ERR_ACTIVE_SESSION");
+      assert.equal((await fs.lstatEntry(`${TRIES}/2026-11-01-foo`))?.isSymlink, true);
+    }
+  });
+
+  it("catalog unions sibling workspaces of matched projects (managed worktree activity)", async () => {
+    const { fs, host } = exampleA();
+    const catalog = new CatalogService({ fs, host }, { triesRoot: TRIES, codeRoot: CODE });
+    const snapshot = await catalog.scan();
+    const item = snapshot.items.find((i) => i.realPath === EXP);
+    assert.ok(item !== undefined);
+    assert.deepEqual(item.workspaces.map((w) => w.workspaceId).sort(), ["ws-main", "ws-wt"]);
+    assert.deepEqual(item.agents.map((a) => a.agentId), ["ag-wt"]);
+    assert.equal(item.aggregateState, "running");
   });
 });

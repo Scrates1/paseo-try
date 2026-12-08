@@ -45,7 +45,12 @@ export type TryErrorCode =
   | "ERR_MOVE_FAILED"
   | "ERR_NAME_EXHAUSTED"
   | "ERR_LOCK_ABORTED"
-  | "ERR_LOCK_TIMEOUT";
+  | "ERR_LOCK_TIMEOUT"
+  | "ERR_SHARED_PROJECT"
+  | "ERR_CONCURRENT_HOST_CHANGE";
+
+/** Single fence key shared by explicit stow (manual + sweeper) and host `waits: true` hooks. */
+export const STOW_FENCE_KEY = "stow:fence";
 
 export class TryCoreError extends Error {
   readonly code: TryErrorCode;
@@ -305,21 +310,6 @@ export function pathMatchesAliases(candidate: string, aliases: readonly string[]
   return aliases.some((alias) => isSameOrSubpath(alias, candidate) && normalizePosix(alias) !== "/");
 }
 
-/**
- * Collects every host workspace / agent / project bound to any alias path of a
- * directory (union across symlink aliases and canonical real paths).
- */
-export function collectSessionsForPaths(snapshot: HostSnapshot, aliases: readonly string[]): MatchedSessions {
-  const cleanAliases = [...new Set(aliases.filter((a) => isAbsolutePosix(a)).map((a) => normalizePosix(a)))];
-  const workspaces = snapshot.workspaces.filter((w) => pathMatchesAliases(w.cwd, cleanAliases));
-  const workspaceIds = new Set(workspaces.map((w) => w.workspaceId));
-  const agents = snapshot.agents.filter(
-    (a) => pathMatchesAliases(a.cwd, cleanAliases) || (a.workspaceId !== null && workspaceIds.has(a.workspaceId)),
-  );
-  const projects = snapshot.projects.filter((p) => pathMatchesAliases(p.rootPath, cleanAliases));
-  return { workspaces, agents, projects };
-}
-
 export function isAgentBusy(agent: LiveAgentSummary): boolean {
   return agent.status === "running" || agent.status === "initializing";
 }
@@ -393,7 +383,11 @@ export function assertObservationComplete(snapshot: HostSnapshot, operation: str
 }
 
 /** Rejects Paseo-managed worktrees and any active session bound to the matched paths. */
-export function assertNoActiveSessions(sessions: MatchedSessions, operation: string): void {
+export function assertNoActiveSessions(
+  sessions: MatchedSessions,
+  operation: string,
+  options: { readonly includePins?: boolean } = {},
+): void {
   const managed = sessions.workspaces.filter((w) => w.isPaseoManagedWorktree);
   if (managed.length > 0) {
     throw new TryCoreError(
@@ -402,7 +396,9 @@ export function assertNoActiveSessions(sessions: MatchedSessions, operation: str
       managed.map((w) => w.workspaceId),
     );
   }
-  const blockers = describeActivityBlockers(sessions.workspaces, sessions.agents, { includePins: false });
+  const blockers = describeActivityBlockers(sessions.workspaces, sessions.agents, {
+    includePins: options.includePins ?? false,
+  });
   if (blockers.length > 0) {
     throw new TryCoreError(
       "ERR_ACTIVE_SESSION",

@@ -1,27 +1,52 @@
 /**
  * Lifecycle service: open / create / clone / checkout PR / cut worktree /
  * graduate / rename / cleanup with strict preflight before any host mutation.
+ *
+ * Sandbox model: every mutating operation (graduate / rename / cleanup) only
+ * accepts DIRECT children of an allowed root, verified against the canonical
+ * realpath of the roots (`dirname(realpath(target)) === realRoot`), so
+ * intermediate symlinks (e.g. `tries/jump -> /etc`) and project
+ * sub-directories can never be moved, trashed, deleted or unlinked.
  */
 
+import { evaluateAutoStow, resolveTriesRoots, runTwoPhaseStow } from "./auto-stow.ts";
+import type { StowEvaluator } from "./auto-stow.ts";
 import { observeHostSafely, resolveCatalogRoots } from "./catalog-service.ts";
 import {
   AsyncLockRegistry,
+  STOW_FENCE_KEY,
   TryCoreError,
   assertInsideRoots,
-  assertLeafIsSymlink,
   assertLeafNotSymlink,
   assertNoActiveSessions,
   assertObservationComplete,
   assertValidEntryName,
-  collectSessionsForPaths,
+  describeActivityBlockers,
   errorMessage,
   isTryCoreError,
   normalizeRoot,
 } from "./guards.ts";
-import type { MatchedSessions } from "./guards.ts";
+import type { TryErrorCode } from "./guards.ts";
 import { parseRemote } from "./intent-parser.ts";
 import { formatDatePrefix, resolveUniqueNameAsync, slugify, stripDatePrefix } from "./naming.ts";
-import { basenamePosix, dirnamePosix, hasControlChars, joinPosix, normalizePosix } from "./posix-path.ts";
+import {
+  basenamePosix,
+  dirnamePosix,
+  hasControlChars,
+  isAbsolutePosix,
+  joinPosix,
+  normalizePosix,
+} from "./posix-path.ts";
+import {
+  agentsQuiet,
+  anchorKeys,
+  collectSessionClosure,
+  externalWorkspaces,
+  keysWithin,
+  pathKeys,
+  resolveSnapshotPaths,
+} from "./session-graph.ts";
+import type { ResolvedPathMap, SessionClosure } from "./session-graph.ts";
 import type {
   CatalogRootConfig,
   CleanupMode,
@@ -38,6 +63,7 @@ import type {
   RawDirEntry,
   RenameResult,
   SpawnAgentRequest,
+  StowExecutionResult,
   WorkspaceHostPort,
 } from "./types.ts";
 
@@ -55,6 +81,8 @@ export interface LifecycleDeps {
   readonly host: WorkspaceHostPort;
   /** Write lock registry (must stay separate from the stow fence registry). */
   readonly locks?: AsyncLockRegistry;
+  /** Stow fence registry shared with `AutoStowService` (manual stow / unlink_alias hold `STOW_FENCE_KEY`). */
+  readonly stowFenceLocks?: AsyncLockRegistry;
   readonly now?: () => number;
 }
 
@@ -71,11 +99,40 @@ interface CanonicalDir {
   readonly info: LstatInfo;
 }
 
+interface RootSets {
+  /** Configured roots plus their canonical realpaths (string containment). */
+  readonly all: readonly string[];
+  /** Canonical realpaths of the roots (direct-child parent check). */
+  readonly real: readonly string[];
+}
+
+/** A direct child of an allowed root, addressed through its canonical parent. */
+interface DirectChild {
+  readonly entryPath: string;
+  /** `realpath(dirname(entryPath))`, guaranteed to be a canonical allowed root. */
+  readonly realParent: string;
+  /** `realParent/basename(entryPath)`: the leaf itself, never traversing a symlink parent. */
+  readonly location: string;
+  readonly info: LstatInfo;
+  /** Canonical target of the leaf (`location` for directories, `null` for dangling links). */
+  readonly realPath: string | null;
+}
+
+interface PreparedMutation {
+  readonly aliases: readonly string[];
+  readonly resolved: ResolvedPathMap;
+  readonly closure: SessionClosure;
+  readonly targetKeys: readonly string[];
+}
+
+type LeafKind = "dir" | "symlink" | "any";
+
 export class LifecycleService {
   readonly #fs: FilesystemPort;
   readonly #git: GitPort;
   readonly #host: WorkspaceHostPort;
   readonly #locks: AsyncLockRegistry;
+  readonly #stowFence: AsyncLockRegistry;
   readonly #now: () => number;
   readonly #triesRoot: string;
   readonly #codeRoot: string;
@@ -89,6 +146,10 @@ export class LifecycleService {
     this.#git = deps.git;
     this.#host = deps.host;
     this.#locks = deps.locks ?? new AsyncLockRegistry();
+    this.#stowFence = deps.stowFenceLocks ?? new AsyncLockRegistry();
+    if (this.#stowFence === this.#locks) {
+      throw new TryCoreError("ERR_INVALID_INPUT", "stowFenceLocks must be a registry separate from locks");
+    }
     this.#now = deps.now ?? (() => Date.now());
     const roots = resolveCatalogRoots(config);
     this.#roots = roots.map((r) => r.path);
@@ -103,26 +164,93 @@ export class LifecycleService {
     return this.#locks;
   }
 
+  get stowFenceLocks(): AsyncLockRegistry {
+    return this.#stowFence;
+  }
+
   // -------------------------------------------------------------------------
   // Sandbox helpers
   // -------------------------------------------------------------------------
 
-  /** Configured roots plus their canonical realpaths (symlinked roots). */
-  async #allowedRoots(base: readonly string[] = this.#roots): Promise<string[]> {
-    const out = new Set<string>(base);
+  /** Configured roots plus canonical realpaths (missing roots keep their configured path). */
+  async #rootSets(base: readonly string[] = this.#roots): Promise<RootSets> {
+    const real: string[] = [];
     for (const root of base) {
       try {
-        out.add(normalizePosix(await this.#fs.realpath(root)));
+        real.push(normalizePosix(await this.#fs.realpath(root)));
       } catch {
-        // Missing roots simply contribute no canonical alias.
+        real.push(root);
       }
     }
-    return [...out].filter((r) => r !== "/");
+    const cleanReal = [...new Set(real)].filter((r) => r !== "/");
+    return { all: [...new Set([...base, ...cleanReal])].filter((r) => r !== "/"), real: cleanReal };
   }
 
-  /** Validates containment, resolves the canonical path and requires a directory. */
+  /**
+   * Resolves a DIRECT child of one of `base` roots:
+   * string containment, then `realpath(dirname(target))` must equal a canonical
+   * root (blocks intermediate symlink escapes and nested sub-directories), then
+   * the leaf kind is enforced on `realParent/basename` without following it.
+   */
+  async #locateDirectChild(targetPath: string, label: string, base: readonly string[], leaf: LeafKind): Promise<DirectChild> {
+    const sets = await this.#rootSets(base);
+    const entryPath = assertInsideRoots(targetPath, sets.all, label);
+    let realParent: string;
+    try {
+      realParent = normalizePosix(await this.#fs.realpath(dirnamePosix(entryPath)));
+    } catch (error) {
+      throw new TryCoreError("ERR_PATH_OUTSIDE_SANDBOX", `${label}: parent cannot be resolved: ${errorMessage(error)}`);
+    }
+    if (!sets.real.includes(realParent)) {
+      throw new TryCoreError(
+        "ERR_PATH_OUTSIDE_SANDBOX",
+        `${label} must be a direct child of an allowed root (parent resolves to ${realParent}): ${entryPath}`,
+      );
+    }
+    const location = joinPosix(realParent, basenamePosix(entryPath));
+    let info: LstatInfo;
+    let realPath: string | null;
+    if (leaf === "dir") {
+      info = await assertLeafNotSymlink(this.#fs, location, label);
+      if (!info.isDirectory) throw new TryCoreError("ERR_NOT_A_DIRECTORY", `${label} is not a directory: ${location}`);
+      realPath = await this.#realpathOr(location);
+      if (realPath !== location) {
+        throw new TryCoreError("ERR_PATH_OUTSIDE_SANDBOX", `${label} resolves unexpectedly (${String(realPath)})`);
+      }
+    } else {
+      const lst = await this.#fs.lstatEntry(location);
+      if (lst === null) throw new TryCoreError("ERR_NOT_FOUND", `${label}: path does not exist: ${location}`);
+      info = lst;
+      if (leaf === "symlink" && !info.isSymlink) {
+        throw new TryCoreError("ERR_NOT_A_SYMLINK", `${label} only removes symlinks: ${location}`);
+      }
+      realPath = info.isSymlink ? await this.#realpathOr(location) : location;
+      if (leaf === "any" && realPath !== null && realPath !== location) {
+        const allReal = (await this.#rootSets()).real;
+        if (!allReal.includes(dirnamePosix(realPath))) {
+          throw new TryCoreError(
+            "ERR_PATH_OUTSIDE_SANDBOX",
+            `${label}: alias target ${realPath} is not a direct child of an allowed root`,
+          );
+        }
+      }
+    }
+    return { entryPath, realParent, location, info, realPath };
+  }
+
+  /** Best-effort canonical lock key for a target path (`realParent/basename`). */
+  async #lockKeyFor(targetPath: string): Promise<string> {
+    const normalized = normalizePosix(targetPath);
+    try {
+      return `path:${joinPosix(normalizePosix(await this.#fs.realpath(dirnamePosix(normalized))), basenamePosix(normalized))}`;
+    } catch {
+      return `path:${normalized}`;
+    }
+  }
+
+  /** Validates containment, resolves the canonical path and requires a directory (open / worktree source). */
   async #resolveCanonicalDir(targetPath: string, label: string): Promise<CanonicalDir> {
-    const roots = await this.#allowedRoots();
+    const roots = (await this.#rootSets()).all;
     const entryPath = assertInsideRoots(targetPath, roots, label);
     const lst = await this.#fs.lstatEntry(entryPath);
     if (lst === null) throw new TryCoreError("ERR_NOT_FOUND", `${label} does not exist: ${entryPath}`);
@@ -140,12 +268,12 @@ export class LifecycleService {
   }
 
   /**
-   * Every known path of a directory: the entry path, its canonical realPath and
-   * all root-level symlink aliases (e.g. graduated tries links) resolving to it.
-   * A root that exists but cannot be listed fails closed.
+   * Every known path of a directory: the given paths, its canonical realPath
+   * and all root-level symlink aliases (e.g. graduated tries links) resolving
+   * to it. A root that exists but cannot be listed fails closed.
    */
-  async #aliasPathsFor(entryPath: string, realPath: string): Promise<string[]> {
-    const out = new Set<string>([normalizePosix(entryPath), normalizePosix(realPath)]);
+  async #aliasPathsFor(paths: readonly string[], realPath: string): Promise<string[]> {
+    const out = new Set<string>([...paths.map((p) => normalizePosix(p)), normalizePosix(realPath)]);
     for (const root of this.#roots) {
       let entries: readonly RawDirEntry[];
       try {
@@ -191,10 +319,66 @@ export class LifecycleService {
     return snapshot;
   }
 
-  /** Archives matched workspaces and unregisters projects rooted inside the paths (files kept). */
-  async #detachHost(sessions: MatchedSessions): Promise<void> {
-    for (const ws of sessions.workspaces) await this.#host.archiveWorkspace(ws.workspaceId);
-    for (const project of sessions.projects) await this.#host.unregisterProjectKeepFiles(project.projectId);
+  /**
+   * Observes the host and computes the whole-projectId session closure of the
+   * target. Rejects managed worktrees, any sibling workspace of a related
+   * projectId living outside the target (shared project), and active sessions.
+   */
+  async #prepareMutation(
+    operation: string,
+    paths: readonly string[],
+    realPath: string,
+    includePins: boolean,
+  ): Promise<PreparedMutation> {
+    const snapshot = await this.#observeComplete(operation);
+    const aliases = await this.#aliasPathsFor(paths, realPath);
+    const resolved = await resolveSnapshotPaths(this.#fs, snapshot, aliases);
+    const closure = collectSessionClosure(snapshot, aliases, resolved);
+    const targetKeys = anchorKeys(aliases, resolved);
+    const managed = closure.workspaces.filter((w) => w.isPaseoManagedWorktree);
+    if (managed.length > 0) {
+      throw new TryCoreError(
+        "ERR_MANAGED_WORKTREE",
+        `${operation} refused: related project owns Paseo-managed worktree(s)`,
+        managed.map((w) => `${w.workspaceId} (${w.cwd})`),
+      );
+    }
+    const external = externalWorkspaces(closure, targetKeys, resolved);
+    if (external.length > 0) {
+      throw new TryCoreError(
+        "ERR_SHARED_PROJECT",
+        `${operation} refused: related project(s) have workspaces outside the target directory`,
+        external.map((w) => `${w.workspaceId} (${w.cwd}) project=${w.projectId}`),
+      );
+    }
+    assertNoActiveSessions(closure, operation, { includePins });
+    return { aliases, resolved, closure, targetKeys };
+  }
+
+  /**
+   * Phase A archives the closure workspaces; phase B re-observes and requires
+   * zero remaining workspaces + quiet agents before unregistering projects
+   * rooted inside the target (projects rooted elsewhere are never unregistered).
+   */
+  async #detachHost(operation: string, prepared: PreparedMutation): Promise<void> {
+    const { closure, resolved, targetKeys, aliases } = prepared;
+    for (const ws of closure.workspaces) await this.#host.archiveWorkspace(ws.workspaceId);
+    const toUnregister = closure.projects.filter((p) => keysWithin(pathKeys(p.rootPath, resolved), targetKeys));
+    if (closure.workspaces.length === 0 && toUnregister.length === 0) return;
+    const snapshot = await this.#observeComplete(`${operation} (confirm)`);
+    const resolved2 = await resolveSnapshotPaths(this.#fs, snapshot, aliases);
+    const closure2 = collectSessionClosure(snapshot, aliases, resolved2);
+    if (closure2.workspaces.length > 0 || !agentsQuiet(closure2.agents)) {
+      throw new TryCoreError(
+        "ERR_CONCURRENT_HOST_CHANGE",
+        `${operation} aborted: workspaces or active agents appeared after archive; project not unregistered`,
+        [
+          ...closure2.workspaces.map((w) => `workspace ${w.workspaceId} (${w.cwd})`),
+          ...describeActivityBlockers([], closure2.agents).map((b) => b.detail),
+        ],
+      );
+    }
+    for (const project of toUnregister) await this.#host.unregisterProjectKeepFiles(project.projectId);
   }
 
   #assertMovableLayout(layout: GitLayoutInspection, operation: string): void {
@@ -333,44 +517,45 @@ export class LifecycleService {
   // -------------------------------------------------------------------------
 
   /**
-   * Moves a tries directory into codeRoot. Every preflight (symlink leaf,
-   * lexists target, host observation, active sessions, managed worktree, git
-   * topology, same-device) completes BEFORE any host workspace is archived.
+   * Moves a direct tries child into codeRoot. Every preflight (direct-child
+   * sandbox, symlink leaf, lexists target, host observation, whole-projectId
+   * closure, managed worktree, git topology, same-device) completes BEFORE any
+   * host workspace is archived.
    */
   async graduate(input: { readonly sourcePath: string; readonly targetName: string } & OpenOptions): Promise<GraduateResult> {
-    const sourcePath = assertInsideRoots(input.sourcePath, [this.#triesRoot], "graduate source");
+    const located = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
     const targetName = assertValidEntryName(input.targetName);
-    const targetPath = assertInsideRoots(joinPosix(this.#codeRoot, targetName), [this.#codeRoot], "graduate target");
+    assertInsideRoots(joinPosix(this.#codeRoot, targetName), [this.#codeRoot], "graduate target");
+    const codeReal0 = (await this.#realpathOr(this.#codeRoot)) ?? this.#codeRoot;
+    const targetGuess = joinPosix(codeReal0, targetName);
 
-    return this.#locks.runExclusive([`path:${sourcePath}`, `path:${targetPath}`], async () => {
-      // 1. Leaf symlink guard.
-      const sourceInfo = await assertLeafNotSymlink(this.#fs, sourcePath, "graduate");
-      if (!sourceInfo.isDirectory) throw new TryCoreError("ERR_NOT_A_DIRECTORY", `Not a directory: ${sourcePath}`);
+    return this.#locks.runExclusive([`path:${located.location}`, `path:${targetGuess}`], async () => {
+      // 1. Re-locate under lock (direct child + leaf symlink guard).
+      const src = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
+      const sourcePath = src.location;
       // 2. Target occupancy via lstat (dangling symlinks count as occupied).
-      if (await this.#fs.lexists(targetPath)) {
-        throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${targetPath}`);
+      if (await this.#fs.lexists(targetGuess)) {
+        throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${targetGuess}`);
       }
-      // 3. Host observation + active session / managed worktree guard.
-      const snapshot = await this.#observeComplete("graduate");
-      const sourceReal = (await this.#realpathOr(sourcePath)) ?? sourcePath;
-      const sessions = collectSessionsForPaths(snapshot, await this.#aliasPathsFor(sourcePath, sourceReal));
-      assertNoActiveSessions(sessions, "graduate");
+      // 3. Host observation + whole-projectId closure guards.
+      const prepared = await this.#prepareMutation("graduate", [src.entryPath, sourcePath], sourcePath, false);
       // 4. Git topology.
       const layout = await this.#git.inspectLayout(sourcePath);
       this.#assertMovableLayout(layout, "graduate");
-      // 5. Same-device preflight.
+      // 5. Same-device preflight against the canonical codeRoot.
       if (!(await this.#fs.lexists(this.#codeRoot))) await this.#fs.mkdir(this.#codeRoot);
       const codeReal = (await this.#realpathOr(this.#codeRoot)) ?? this.#codeRoot;
+      const targetPath = assertInsideRoots(joinPosix(codeReal, targetName), [codeReal], "graduate target");
       const codeInfo = await this.#fs.lstatEntry(codeReal);
       if (
         codeInfo === null ||
-        sourceInfo.deviceId === null ||
+        src.info.deviceId === null ||
         codeInfo.deviceId === null ||
-        sourceInfo.deviceId !== codeInfo.deviceId
+        src.info.deviceId !== codeInfo.deviceId
       ) {
         throw new TryCoreError(
           "ERR_CROSS_DEVICE_UNSUPPORTED",
-          `graduate refused: source device ${String(sourceInfo.deviceId)} differs from codeRoot device ${String(codeInfo?.deviceId ?? null)}`,
+          `graduate refused: source device ${String(src.info.deviceId)} differs from codeRoot device ${String(codeInfo?.deviceId ?? null)}`,
         );
       }
       // 6. Re-check immediately before mutation.
@@ -380,12 +565,12 @@ export class LifecycleService {
       }
 
       // --- Mutations start here ---
-      await this.#detachHost(sessions);
+      await this.#detachHost("graduate", prepared);
       let movedVia: GraduateResult["movedVia"];
       try {
         movedVia = await this.#moveDirectory(layout, sourcePath, targetPath);
       } catch (error) {
-        if (sessions.workspaces.length > 0) {
+        if (prepared.closure.workspaces.length > 0) {
           try {
             await this.#host.openDirectoryWorkspace({ cwd: sourcePath });
           } catch {
@@ -426,22 +611,18 @@ export class LifecycleService {
   // -------------------------------------------------------------------------
 
   async renameEntry(input: { readonly targetPath: string; readonly newBasename: string }): Promise<RenameResult> {
-    const roots = await this.#allowedRoots();
-    const targetPath = assertInsideRoots(input.targetPath, roots, "rename source");
+    const located = await this.#locateDirectChild(input.targetPath, "rename source", this.#roots, "dir");
     const newBasename = assertValidEntryName(input.newBasename);
-    const newPath = assertInsideRoots(joinPosix(dirnamePosix(targetPath), newBasename), roots, "rename target");
-    if (newPath === targetPath) throw new TryCoreError("ERR_TARGET_EXISTS", "New name equals current name");
+    const newPath = joinPosix(located.realParent, newBasename);
+    if (newPath === located.location) throw new TryCoreError("ERR_TARGET_EXISTS", "New name equals current name");
 
-    return this.#locks.runExclusive([`path:${targetPath}`, `path:${newPath}`], async () => {
-      const info = await assertLeafNotSymlink(this.#fs, targetPath, "rename");
-      if (!info.isDirectory) throw new TryCoreError("ERR_NOT_A_DIRECTORY", `Not a directory: ${targetPath}`);
+    return this.#locks.runExclusive([`path:${located.location}`, `path:${newPath}`], async () => {
+      const src = await this.#locateDirectChild(input.targetPath, "rename source", this.#roots, "dir");
+      const targetPath = src.location;
       if (await this.#fs.lexists(newPath)) {
         throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
       }
-      const snapshot = await this.#observeComplete("rename");
-      const real = (await this.#realpathOr(targetPath)) ?? targetPath;
-      const sessions = collectSessionsForPaths(snapshot, await this.#aliasPathsFor(targetPath, real));
-      assertNoActiveSessions(sessions, "rename");
+      const prepared = await this.#prepareMutation("rename", [src.entryPath, targetPath], targetPath, false);
       const layout = await this.#git.inspectLayout(targetPath);
       this.#assertMovableLayout(layout, "rename");
       await assertLeafNotSymlink(this.#fs, targetPath, "rename");
@@ -449,11 +630,11 @@ export class LifecycleService {
         throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
       }
 
-      await this.#detachHost(sessions);
+      await this.#detachHost("rename", prepared);
       try {
         await this.#moveDirectory(layout, targetPath, newPath);
       } catch (error) {
-        if (sessions.workspaces.length > 0) {
+        if (prepared.closure.workspaces.length > 0) {
           try {
             await this.#host.openDirectoryWorkspace({ cwd: targetPath });
           } catch {
@@ -463,7 +644,7 @@ export class LifecycleService {
         throw new TryCoreError("ERR_MOVE_FAILED", `rename failed: ${errorMessage(error)}`);
       }
       let workspaceId: string | null = null;
-      if (sessions.workspaces.length > 0) {
+      if (prepared.closure.workspaces.length > 0) {
         try {
           workspaceId = (await this.#openCanonical(newPath, {})).workspaceId;
         } catch {
@@ -488,21 +669,24 @@ export class LifecycleService {
     }
     const processed: CleanupResult["processed"][number][] = [];
     const blocked: CleanupResult["blocked"][number][] = [];
-    const roots = await this.#allowedRoots();
+    const roots = (await this.#rootSets()).all;
     for (const rawPath of [...new Set(input.targetPaths)]) {
       try {
         const targetPath = assertInsideRoots(rawPath, roots, "cleanup path");
-        const outcome = await this.#locks.runExclusive([`path:${targetPath}`], () =>
-          this.#cleanupOne(targetPath, input.mode, input.forceDirty === true),
-        );
+        const lockKey = await this.#lockKeyFor(targetPath);
+        const run = (): Promise<{ outcome: CleanupResult["processed"][number]["outcome"]; trashedTo?: string }> =>
+          this.#locks.runExclusive([lockKey], () => this.#cleanupOne(targetPath, input.mode, input.forceDirty === true));
+        const needsFence = input.mode === "stow" || input.mode === "unlink_alias";
+        const outcome = needsFence ? await this.#stowFence.runExclusive([STOW_FENCE_KEY], run) : await run();
         processed.push({ path: targetPath, ...outcome });
       } catch (error) {
         blocked.push({
           path: rawPath,
           code: isTryCoreError(error) ? error.code : "ERR_UNKNOWN",
-          reason: isTryCoreError(error) && error.details.length > 0
-            ? `${error.message}: ${error.details.join("; ")}`
-            : errorMessage(error),
+          reason:
+            isTryCoreError(error) && error.details.length > 0
+              ? `${error.message}: ${error.details.join("; ")}`
+              : errorMessage(error),
         });
       }
     }
@@ -514,40 +698,14 @@ export class LifecycleService {
     mode: CleanupMode,
     forceDirty: boolean,
   ): Promise<{ outcome: CleanupResult["processed"][number]["outcome"]; trashedTo?: string }> {
-    if (mode === "unlink_alias") {
-      await assertLeafIsSymlink(this.#fs, targetPath);
-      const snapshot = await this.#observeComplete("unlink_alias");
-      // Only sessions bound to the alias path itself: the code target stays untouched.
-      const sessions = collectSessionsForPaths(snapshot, [targetPath]);
-      assertNoActiveSessions(sessions, "unlink_alias");
-      await this.#detachHost(sessions);
-      await assertLeafIsSymlink(this.#fs, targetPath);
-      await this.#fs.unlink(targetPath);
-      return { outcome: "unlinked" };
-    }
+    if (mode === "unlink_alias") return this.#unlinkAlias(targetPath);
+    if (mode === "stow") return this.#manualStow(targetPath);
 
-    if (mode === "stow") {
-      const lst = await this.#fs.lstatEntry(targetPath);
-      if (lst === null) throw new TryCoreError("ERR_NOT_FOUND", `stow: path does not exist: ${targetPath}`);
-      const real = await this.#realpathOr(targetPath);
-      const snapshot = await this.#observeComplete("stow");
-      const sessions = collectSessionsForPaths(
-        snapshot,
-        real === null ? [targetPath] : await this.#aliasPathsFor(targetPath, real),
-      );
-      assertNoActiveSessions(sessions, "stow");
-      await this.#detachHost(sessions);
-      return { outcome: "stowed" };
-    }
-
-    // trash / hard_delete
-    const info = await assertLeafNotSymlink(this.#fs, targetPath, mode);
-    if (!info.isDirectory) throw new TryCoreError("ERR_NOT_A_DIRECTORY", `Not a directory: ${targetPath}`);
-    const snapshot = await this.#observeComplete(mode);
-    const real = (await this.#realpathOr(targetPath)) ?? targetPath;
-    const sessions = collectSessionsForPaths(snapshot, await this.#aliasPathsFor(targetPath, real));
-    assertNoActiveSessions(sessions, mode);
-    const layout = await this.#git.inspectLayout(targetPath);
+    // trash / hard_delete: direct child directories only.
+    const src = await this.#locateDirectChild(targetPath, mode, this.#roots, "dir");
+    const location = src.location;
+    const prepared = await this.#prepareMutation(mode, [src.entryPath, location], location, true);
+    const layout = await this.#git.inspectLayout(location);
     if (layout.kind === "repo_with_linked_worktrees") {
       throw new TryCoreError("ERR_UNSUPPORTED_GIT_LAYOUT", `${mode} refused: repository owns linked worktrees`);
     }
@@ -557,13 +715,153 @@ export class LifecycleService {
         `${mode} refused: ${layout.isDirty === null ? "unknown" : "uncommitted"} git changes (pass forceDirty to override)`,
       );
     }
-    await assertLeafNotSymlink(this.#fs, targetPath, mode);
-    await this.#detachHost(sessions);
+    await assertLeafNotSymlink(this.#fs, location, mode);
+    await this.#detachHost(mode, prepared);
     if (mode === "trash") {
-      const { trashedTo } = await this.#fs.moveToTrash(targetPath, this.#trashRoot);
+      const { trashedTo } = await this.#fs.moveToTrash(location, this.#trashRoot);
       return { outcome: "trashed", trashedTo };
     }
-    await this.#fs.removeRecursive(targetPath);
+    await this.#fs.removeRecursive(location);
     return { outcome: "deleted" };
   }
+
+  /**
+   * Removes ONLY a symlink that is a direct child of the canonical triesRoot.
+   * Sessions bound (by raw cwd) to the alias itself must be quiet. A legacy
+   * project rooted at the alias is unregistered only when its whole closure
+   * has zero workspaces and zero active / attention agents (re-confirmed).
+   */
+  async #unlinkAlias(targetPath: string): Promise<{ outcome: "unlinked" }> {
+    const link = await this.#locateDirectChild(targetPath, "unlink_alias", [this.#triesRoot], "symlink");
+    const anchors = [...new Set([link.location, link.entryPath])];
+    const snapshot = await this.#observeComplete("unlink_alias");
+    const resolved = await resolveSnapshotPaths(this.#fs, snapshot, anchors);
+    const closure = collectSessionClosure(snapshot, anchors, resolved, { rawAnchors: true });
+    const rawWithin = (path: string): boolean =>
+      isAbsolutePosix(path) && keysWithin([normalizePosix(path)], anchors);
+    const directWorkspaces = closure.workspaces.filter((w) => rawWithin(w.cwd));
+    const directIds = new Set(directWorkspaces.map((w) => w.workspaceId));
+    const directAgents = closure.agents.filter(
+      (a) => rawWithin(a.cwd) || (a.workspaceId !== null && directIds.has(a.workspaceId)),
+    );
+    const blockers = describeActivityBlockers(directWorkspaces, directAgents, { includePins: false });
+    if (blockers.length > 0) {
+      throw new TryCoreError(
+        "ERR_ACTIVE_SESSION",
+        "unlink_alias refused: active session(s) use the alias path",
+        blockers.map((b) => b.detail),
+      );
+    }
+
+    // Re-check immediately before mutation and unlink the link itself only.
+    const again = await this.#locateDirectChild(targetPath, "unlink_alias", [this.#triesRoot], "symlink");
+    await this.#fs.unlink(again.location);
+
+    // Empty legacy shell projects only (never a projectId that still owns workspaces).
+    const shells = closure.projects.filter((p) => rawWithin(p.rootPath));
+    if (shells.length > 0 && closure.workspaces.length === 0 && agentsQuiet(closure.agents)) {
+      const snapshot2 = await observeHostSafely(this.#host);
+      if (snapshot2.observationComplete) {
+        const resolved2 = await resolveSnapshotPaths(this.#fs, snapshot2, anchors);
+        const closure2 = collectSessionClosure(snapshot2, anchors, resolved2, { rawAnchors: true });
+        if (closure2.workspaces.length === 0 && agentsQuiet(closure2.agents)) {
+          for (const project of closure2.projects.filter((p) => rawWithin(p.rootPath))) {
+            await this.#host.unregisterProjectKeepFiles(project.projectId);
+          }
+        }
+      }
+    }
+    return { outcome: "unlinked" };
+  }
+
+  /**
+   * Explicit user stow (caller holds `STOW_FENCE_KEY` + path lock): whole
+   * projectId safety (tries containment, managed, pins, archiving, scripts,
+   * terminals, busy / attention / permission agents) then the shared two-phase
+   * archive -> re-observe -> unregister flow. Any ineligible project blocks the
+   * whole request with zero mutations.
+   */
+  async #manualStow(targetPath: string): Promise<{ outcome: "stowed" }> {
+    const target = await this.#locateDirectChild(targetPath, "stow", this.#roots, "any");
+    const anchors =
+      target.realPath === null
+        ? [...new Set([target.location, target.entryPath])]
+        : await this.#aliasPathsFor([target.location, target.entryPath], target.realPath);
+    const snapshot = await this.#observeComplete("stow");
+    const resolved = await resolveSnapshotPaths(this.#fs, snapshot, anchors);
+    const closure = collectSessionClosure(snapshot, anchors, resolved);
+    const agentBlockers = describeActivityBlockers([], closure.agents);
+    if (closure.projectIds.length === 0) {
+      if (agentBlockers.length > 0) {
+        throw new TryCoreError(
+          "ERR_ACTIVE_SESSION",
+          "stow refused: active session(s) detected",
+          agentBlockers.map((b) => b.detail),
+        );
+      }
+      return { outcome: "stowed" };
+    }
+
+    const triesRoots = await resolveTriesRoots(this.#fs, this.#triesRoot);
+    const evaluate: StowEvaluator = async (snap, only) =>
+      evaluateAutoStow({
+        snapshot: snap,
+        triesRoots,
+        nowMs: this.#now(),
+        idleThresholdMs: 1,
+        diskProbes: new Map(),
+        resolvedPaths: await resolveSnapshotPaths(this.#fs, snap, triesRoots),
+        mode: "manual",
+        ...(only !== undefined ? { onlyProjectIds: only } : {}),
+      });
+    // Whole-closure precheck (zero mutations on any blocker, including loose agents).
+    const pre = await evaluate(snapshot, closure.projectIds);
+    const preSkipped: StowExecutionResult["skipped"][number][] = pre.decisions
+      .filter((d) => !d.eligible)
+      .map((d) => ({ projectId: d.projectId, reasons: d.reasons, details: d.details, stage: "precheck" as const }));
+    if (preSkipped.length > 0) {
+      throw stowFailure({ stowedProjectIds: [], archivedWorkspaceIds: [], skipped: preSkipped });
+    }
+    if (agentBlockers.length > 0) {
+      throw new TryCoreError(
+        "ERR_ACTIVE_SESSION",
+        "stow refused: active session(s) detected",
+        agentBlockers.map((b) => b.detail),
+      );
+    }
+    const result = await runTwoPhaseStow(this.#host, evaluate, closure.projectIds, { requireAll: true });
+    if (result.skipped.length > 0) throw stowFailure(result);
+    return { outcome: "stowed" };
+  }
+}
+
+function stowFailure(result: StowExecutionResult): TryCoreError {
+  const reasons = new Set(result.skipped.flatMap((s) => s.reasons));
+  const lateStage = result.skipped.some((s) => s.stage !== "precheck" || s.reasons.length === 0);
+  const activity = [
+    "pinned",
+    "archiving",
+    "workspace_busy",
+    "running_scripts",
+    "active_terminals",
+    "agent_running",
+    "agent_requires_attention",
+    "agent_pending_permission",
+  ] as const;
+  let code: TryErrorCode;
+  if (lateStage) code = "ERR_CONCURRENT_HOST_CHANGE";
+  else if (reasons.has("managed_worktree")) code = "ERR_MANAGED_WORKTREE";
+  else if (activity.some((r) => reasons.has(r))) code = "ERR_ACTIVE_SESSION";
+  else if (reasons.has("outside_tries_root")) code = "ERR_PATH_OUTSIDE_SANDBOX";
+  else if (reasons.has("observation_incomplete") || reasons.has("disk_probe_incomplete")) {
+    code = "ERR_OBSERVATION_INCOMPLETE";
+  } else code = "ERR_ACTIVE_SESSION";
+  return new TryCoreError(
+    code,
+    `stow refused for ${result.skipped.length} project(s)`,
+    result.skipped.flatMap((s) => [
+      `${s.projectId} [${s.stage}] ${s.reasons.join(",") || "-"}`,
+      ...s.details.map((d) => `  ${d}`),
+    ]),
+  );
 }
