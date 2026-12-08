@@ -184,3 +184,98 @@ declare module "@getpaseo/plugin/server" {
       handler: (payload: unknown, ctx: PluginHandlerContext & { signal: AbortSignal }) => Promise<void>): () => void;
   }
 }
+
+declare module "node:test" {
+  export function test(name: string, options: {skip: boolean | string}, fn: () => Promise<void>): Promise<void>;
+}
+declare module "node:fs/promises" {
+  export function cp(from: string, to: string, options: {recursive: boolean; filter(path: string): boolean}): Promise<void>;
+}
+
+declare module "react" {
+  export type SetState<T> = (next: T | ((previous: T) => T)) => void;
+  export function useState<T>(initial: T): [T, SetState<T>];
+  export function useEffect(effect: () => void | (() => void), dependencies?: readonly unknown[]): void;
+  export function useRef<T>(initial: T): { current: T };
+}
+declare module "react/jsx-runtime" {
+  export namespace JSX {
+    interface Element {}
+    interface IntrinsicAttributes {key?: string | number}
+    interface ElementChildrenAttribute {children: unknown}
+  }
+}
+declare module "react-native" {
+  type Props = {children?: unknown; style?: object; selectable?: boolean; accessibilityRole?: string; accessibilityLabel?: string;
+    onLayout?(e: {nativeEvent: {layout: {y: number}}}): void; accessibilityState?: object; disabled?: boolean; onPress?(): void};
+  export function Text(props: Props): import("react/jsx-runtime").JSX.Element;
+  export const View: typeof Text, Pressable: typeof Text;
+  export interface TextInput { focus(): void }
+  export interface ScrollView {scrollTo(options: {y: number; animated: boolean}): void}
+}
+declare module "@getpaseo/plugin/client" {
+  import type { Contract, Definition } from "@getpaseo/plugin";
+  export function useRpc<I,O>(contract: Contract<I,O>): (input: I) => Promise<O>;
+  export function useSettings<S>(definition: Definition<S>): (
+    { status: "ready"; values: S; revision: string } | { status: "loading" } | { status: "error" | "invalid"; error: string }
+  ) & { saving: boolean; saveError: string | null; save(values: S, revision: string): Promise<boolean> };
+  interface Messages<K extends string> {resources: {en: Record<K,string>}; message(key: K): object}
+  export function defineTranslations<K extends string>(def: {resources: {en: Record<K,string>; "zh-CN": Record<K,string>}}): Messages<K>;
+  export function useTranslation<K extends string>(messages: Messages<K>): {t(key: K): string; locale: string};
+  export interface PluginHostProps {
+    host: {id: string; label: string}; layout: {compact: boolean; platform: "web" | "android" | "ios"};
+    theme: {colors: Record<"foreground" | "foregroundMuted" | "border" | "accent" | "accentForeground" | "surface0" | "surface1" | "surface2" | "statusWarning" | "statusDanger" | "statusSuccess", string>};
+  }
+  export interface PluginSurfaceProps extends PluginHostProps {
+    navigation?: {openWorkspace(input: {workspaceId: string; serverId?: string}): void; openAgent(input: {agentId: string; serverId?: string}): void}
+  }
+  interface Location {screenId: string; params?: Record<string,string>}
+  export interface PluginScreenProps extends PluginSurfaceProps { params: Record<string,string> }
+  export interface PluginPopoverProps extends PluginHostProps {close(): void; openScreen(input: Location): void}
+  export interface PluginSidebarItemProps extends PluginHostProps {
+    currentScreen: Location | null; openScreen(input: Location): void; openPopover(component: Component<PluginPopoverProps>): void
+  }
+  type Component<P> = (props: P) => unknown;
+  type Cleanup = () => void | Promise<void>;
+  interface CommandContext {rpc<I,O>(contract: Contract<I,O>, input: I): Promise<O>; openScreen(input: Location): void}
+  interface WorkspaceContext extends CommandContext { workspace: {directory: string} }
+  interface Item<P> {id: string; title: object | string; Component: Component<P>}
+  export interface PluginClientContext extends CommandContext {
+    i18n: { t<K extends string>(messages: Messages<K>, key: K): string };
+    addScreen(item: Item<PluginScreenProps>): Cleanup;
+    addSidebarHeaderItem(item: Item<PluginSidebarItemProps>): Cleanup;
+    addSettingsScreen(item: Item<PluginSurfaceProps> & {icon: string}): Cleanup;
+    addCommandCenterItem(item: {id: string; title: object; icon: string} & (
+      {context: "global"; onSelect(ctx: CommandContext): void} | {context: "workspace"; onSelect(ctx: WorkspaceContext): void}
+    )): Cleanup;
+    addSlashCommand(item: {name: string; context: "workspace" | "agent"; description: object; argumentHint: object;
+      onSubmit(ctx: WorkspaceContext & {args: string}): void}): Cleanup;
+  }
+}
+declare module "@getpaseo/plugin/client/ui" {
+  type Element = import("react/jsx-runtime").JSX.Element;
+  type Box = {children?: unknown};
+  export function ScrollView(props: Box & {ref?: {current: import("react-native").ScrollView | null}; keyboardShouldPersistTaps?: string; contentContainerStyle?: object}): Element;
+  export function TextInput(props: {autoFocus?: boolean; accessibilityLabel?: string; placeholder?: string; placeholderTextColor?: string;
+    ref?: {current: import("react-native").TextInput | null}; style?: object; value: string; onChangeText(text: string): void;
+    submitBehavior?: string; onKeyPress?(e: {nativeEvent: {key: string}; preventDefault(): void}): void}): Element;
+  export function Modal(props: Box & {title: string; open: boolean; onOpenChange(value: boolean): void}): Element;
+  export namespace Modal {function Content(props: Box): Element}
+  export function useToast(): {show(message: string, options?: {variant?: string}): void};
+  export function SidebarRow(props: {icon: string; label: string; active: boolean; onPress(): void; trailing?: unknown}): Element;
+  export function SettingsSection(props: Box & {title: string}): Element;
+  export function SettingsRow(props: Box & {label: string}): Element;
+  export function SettingsCard(props: Box): Element;
+  export function SettingsInput(props: {label: string; initialValue: string; onChangeText(text: string): void}): Element;
+  export function SettingsSwitch(props: {label: string; value: boolean; onValueChange(value: boolean): void}): Element;
+  export function SettingsSelect<T extends string>(props: {label: string; value: T; options: readonly {value: T; label: string}[]; onValueChange(value: T): void}): Element;
+  export function SettingsAction(props: {label: string; hint?: string; actionLabel: string; disabled?: boolean; error?: string | null; onPress(): void}): Element;
+}
+declare module "node:module" {
+  type LoadResult = {format: string; source: unknown; shortCircuit?: boolean};
+  type Load = (url: string, context: object) => LoadResult;
+  export function registerHooks(hooks: {
+    resolve(specifier: string, context: ResolveContext, next: Resolve): {url: string; shortCircuit?: boolean};
+    load(url: string, context: object, next: Load): LoadResult;
+  }): void;
+}
