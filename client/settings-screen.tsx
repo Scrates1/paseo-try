@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Text } from "react-native";
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { ScrollView, SettingsSection, SettingsCard, SettingsInput, SettingsRow, SettingsSwitch, SettingsSelect, SettingsAction, useToast } from "@getpaseo/plugin/client/ui";
@@ -9,7 +9,7 @@ import { useTryRpc } from "./use-try-rpc.ts";
 
 const useTrySettings = () => useSettings(trySettings);
 type Ready = Extract<ReturnType<typeof useTrySettings>, { status: "ready" }>;
-function Form({ state }: { state: Ready }) {
+function Form({ state, isScreenMounted }: { state: Ready; isScreenMounted(): boolean }) {
   const { t } = useText(), toast = useToast(), { submit, busy } = useSubmission();
   const [draft, setDraft] = useState(state.values);
   const [roots, setRoots] = useState(JSON.stringify(draft.extraCodeRoots));
@@ -17,8 +17,9 @@ function Form({ state }: { state: Ready }) {
   const { sweepNow } = useTryRpc();
   const [report, setReport] = useState("");
   function sweep(dryRun: boolean) {
-    return submit(async () => {
+    return submit(async isMounted => {
       const res = await sweepNow({ dryRun });
+      if (!isMounted()) return;
       if (!res.observationComplete) { setReport(t("ERR_OBSERVATION_INCOMPLETE")); return; }
       setReport(dryRun ? [t("preview") + " · " + res.candidates.length, ...res.candidates.map(p => p.projectRootPath)].join("\n")
         : t("stowed") + " · " + (res.execution?.stowedProjectIds.length ?? 0) + " / " + t("skipped") + " · " + (res.execution?.skipped.length ?? 0));
@@ -37,7 +38,8 @@ function Form({ state }: { state: Ready }) {
       <SettingsAction label={t("settings")} actionLabel={t("save")} disabled={busy || state.saving} error={state.saveError}
         onPress={() => submit(async () => {
           const values = trySettings.schema.parse({ ...draft, extraCodeRoots: JSON.parse(roots || "[]"), autoArchiveIdleHours: Number(hours) });
-          if (await state.save(values, state.revision)) toast.show(t("saved"));
+          const saved = await state.save(values, state.revision);
+          if (saved && isScreenMounted()) toast.show(t("saved"));
         })} />
     </SettingsCard></SettingsSection>
     <SettingsSection title={t("sweep")}><SettingsCard>
@@ -48,7 +50,12 @@ function Form({ state }: { state: Ready }) {
   </ScrollView>;
 }
 export function SettingsScreen({ theme }: PluginSurfaceProps) {
+  const screenMountedRef = useRef(true);
+  useEffect(() => {
+    screenMountedRef.current = true;
+    return () => { screenMountedRef.current = false; };
+  }, []);
   const state = useTrySettings(), { t } = useText();
-  return state.status === "ready" ? <Form key={state.revision} state={state} />
+  return state.status === "ready" ? <Form key={state.revision} state={state} isScreenMounted={() => screenMountedRef.current} />
     : <Text style={{ color: theme.colors.foreground }}>{state.status === "loading" ? t("loading") : state.error}</Text>;
 }

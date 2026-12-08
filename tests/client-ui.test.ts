@@ -13,9 +13,9 @@ import type { Catalog } from "../client/use-try-rpc.ts";
 type Props = Record<string, any>;
 type Element = { type: string | ((props: any) => unknown); props: Props; key?: string };
 type Cell = { value?: any; deps?: readonly unknown[]; cleanup?: () => void };
-let active: { cells: Cell[]; cursor: number } | undefined;
-let dirty = false;
-let effects: (() => void)[] = [];
+type Root = { dirty: boolean; effects: (() => void)[]; postUnmountUpdates: number };
+type Slot = { cells: Cell[]; cursor: number; mounted: boolean; root: Root };
+let active: Slot | undefined;
 function cell() {
   if (!active) throw Error("hook outside component");
   return active.cells[active.cursor++] ??= {};
@@ -24,14 +24,20 @@ const hooks = {
   useState(value: unknown) {
     const c = cell();
     if (!("value" in c)) c.value = value;
-    return [c.value, (next: unknown) => { const value = typeof next === "function" ? next(c.value) : next; dirty ||= !Object.is(c.value, value); c.value = value; }];
+    const owner = active!;
+    return [c.value, (next: unknown) => {
+      if (!owner.mounted) { owner.root.postUnmountUpdates++; return; }
+      const value = typeof next === "function" ? next(c.value) : next;
+      owner.root.dirty ||= !Object.is(c.value, value);
+      c.value = value;
+    }];
   },
   useRef(value: unknown) { const c = cell(); return c.value ??= {current: value}; },
   useEffect(effect: () => void | (() => void), deps: unknown[]) {
     const c = cell();
     if (c.deps && deps?.every((v, i) => Object.is(c.deps![i], v))) return;
     c.deps = deps;
-    effects.push(() => { c.cleanup?.(); c.cleanup = effect() || undefined; });
+    active!.root.effects.push(() => { c.cleanup?.(); c.cleanup = effect() || undefined; });
   },
 };
 
@@ -84,15 +90,28 @@ const {SettingsScreen} = await import("../client/settings-screen.tsx");
 const {SidebarHeader, TryQuickPopover} = await import("../client/sidebar-header.tsx");
 
 function mount(component: Element["type"], props: Props) {
-  const slots = new Map<string, Cell[]>();
+  const root: Root = {dirty: false, effects: [], postUnmountUpdates: 0};
+  const slots = new Map<string, Slot>();
+  const visited = new Set<string>();
+  let mounted = true;
+  function dispose(id: string, slot: Slot) {
+    slot.mounted = false;
+    slots.delete(id);
+    for (const cell of slot.cells) cell.cleanup?.();
+  }
+  function assertNoLateUpdates() {
+    assert.equal(root.postUnmountUpdates, 0, "setState called after component unmount");
+  }
   let nodes: Element[] = [];
   function visit(child: any, path: string) {
     if (Array.isArray(child)) { child.forEach((v, i) => visit(v, path + "/" + (v?.key ?? i))); return; }
     if (!child || typeof child !== "object") return;
     if (typeof child.type === "function") {
       const id = path + "/" + child.type.name + "/" + (child.key ?? "");
-      if (!slots.has(id)) slots.set(id, []);
-      active = { cells: slots.get(id)!, cursor: 0 };
+      visited.add(id);
+      if (!slots.has(id)) slots.set(id, { cells: [], cursor: 0, mounted: true, root });
+      active = slots.get(id)!;
+      active.cursor = 0;
       const element = child.type(child.props);
       active = undefined;
       visit(element, id);
@@ -102,18 +121,32 @@ function mount(component: Element["type"], props: Props) {
       visit(child.props.trailing, path + "/trailing");
     }
   }
-  function render() { dirty = false; nodes = []; effects = []; visit(jsx(component, props), "root"); effects.forEach(run => run()); }
+  function render() {
+    assert.ok(mounted);
+    assertNoLateUpdates();
+    root.dirty = false; nodes = []; visited.clear(); root.effects = [];
+    visit(jsx(component, props), "root");
+    for (const [id, slot] of slots) if (!visited.has(id)) dispose(id, slot);
+    for (const effect of root.effects) effect();
+  }
   render();
   return {
     async settle() {
       for (let i = 0; i < 10; i++) {
         await new Promise(resolve => setTimeout(resolve, 0));
-        if (!dirty) return;
+        assertNoLateUpdates();
+        if (!mounted || !root.dirty) return;
         render();
       }
       throw Error("Unstable component");
     },
-    render,
+    render, assertNoLateUpdates,
+    unmount() {
+      mounted = false; nodes = [];
+      for (const [id, slot] of slots) dispose(id, slot);
+      assertNoLateUpdates();
+    },
+    all(type: string) { return nodes.filter(n => n.type === type).map(n => n.props); },
     buttons() { return nodes.filter(n => n.type === "Pressable").map(n => n.props); },
     find(type: string, label?: string) {
       const node = nodes.find(n => n.type === type && (label === undefined || (n.props.accessibilityLabel ?? n.props.actionLabel ?? n.props.label) === label));
@@ -314,4 +347,157 @@ test("command preset previews a clean graduation name and reports both warnings 
   assert.deepEqual(sent("try.lifecycle.graduate"), [{sourcePath: props.params.graduatePath, targetName: "library"}]);
   assert.deepEqual(toastLog, ["alias warning", "open warning"]);
   assert.deepEqual(opened, [{workspaceId: "new", serverId: "host"}]);
+});
+
+function pending<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return {promise, resolve, reject};
+}
+
+for (const [surface, label, component] of [
+  ["screen", "Open", TryScreen], ["popover", "demo", TryQuickPopover],
+] as const) test(surface + " ignores a late execute result and a detached press handler", async () => {
+  const navigation: string[] = [];
+  const props = {...setup(), navigation: {openWorkspace: () => navigation.push("workspace"), openAgent: () => navigation.push("agent")},
+    close: () => navigation.push("close"), openScreen: () => navigation.push("screen")};
+  const request = pending<Props>();
+  handlers[exec] = () => request.promise;
+  const ui = mount(component, props); await ui.settle();
+  const press = ui.find("Pressable", label).onPress;
+  const running = press();
+  assert.equal(sent(exec).length, 1);
+  ui.unmount();
+  request.resolve({workspaceId: "w", warning: "late warning"});
+  await running;
+  await press();
+  assert.equal(sent(exec).length, 1);
+  assert.deepEqual(navigation, []);
+  assert.deepEqual(toastLog, []);
+  ui.assertNoLateUpdates();
+});
+
+test("unmounted submission suppresses a late RPC error", async () => {
+  const ui = mount(TryScreen, setup()); await ui.settle();
+  const request = pending<Props>();
+  handlers[exec] = () => request.promise;
+  const running = ui.find("Pressable", "Open").onPress();
+  ui.unmount(); request.reject(Error("offline")); await running;
+  assert.deepEqual(toastLog, []);
+  ui.assertNoLateUpdates();
+});
+
+for (const leaveScreen of [false, true]) test("save resolves after " + (leaveScreen ? "settings closes" : "the form revision changes"), async () => {
+  const props = setup(), request = pending<boolean>();
+  const save = state.save, revision = state.revision;
+  try {
+    state.save = () => request.promise;
+    const ui = mount(SettingsScreen, props);
+    const saving = ui.find("SettingsAction", "Save").onPress();
+    state.revision = "r8"; ui.render();
+    if (leaveScreen) ui.unmount();
+    request.resolve(true); await saving;
+    assert.deepEqual(toastLog, leaveScreen ? [] : ["Settings saved"]);
+    ui.assertNoLateUpdates();
+  } finally { state.save = save; state.revision = revision; }
+});
+
+test("new graduation command replaces an in-flight cleanup modal", async () => {
+  const props = setup(), ui = mount(TryScreen, props); await ui.settle();
+  ui.find("Pressable", "🗑️ Clean up").onPress(); ui.render();
+  const request = pending<Props>(); handlers[cleanup] = () => request.promise;
+  const cleaning = ui.find("Pressable", "Apply").onPress();
+  props.params.graduatePath = "/fixture/2026-12-08-library///"; ui.render(); await ui.settle();
+  assert.deepEqual(ui.all("Modal").map(m => m.title), ["🎓 Graduate"]);
+  assert.equal(ui.find("TextInput", "Target project name").value, "library");
+  request.resolve({processed: [{path: item.entryPath}], blocked: []}); await cleaning;
+  assert.equal(sent(catalogRPC).length, 1);
+  ui.assertNoLateUpdates();
+});
+
+test("command graduation replaces rename and prunes only the moved path, then rename clears the other mark", async () => {
+  const other = {...item, id: "try:two", entryPath: "/fixture/two", realPath: "/fixture/two", basename: "two"};
+  const props = setup({...base, entries: [entry, {...entry, item: other}]});
+  const ui = mount(TryScreen, props); await ui.settle();
+  for (const pressable of ui.buttons().filter(b => b.accessibilityLabel === "Select")) pressable.onPress();
+  ui.render(); ui.find("Pressable", "Clean up selected · 2");
+  ui.find("Pressable", "✏️ Rename").onPress(); ui.render();
+  props.params.graduatePath = item.entryPath; ui.render(); await ui.settle();
+  assert.deepEqual(ui.all("Modal").map(m => m.title), ["🎓 Graduate"]);
+  handlers["try.lifecycle.graduate"] = () => ({workspaceId: null});
+  // Keep the catalog response stale to prove the successful mutation itself prunes the mark.
+  const confirm = ui.buttons().filter(b => b.accessibilityLabel === "🎓 Graduate").pop();
+  assert.ok(confirm); await confirm.onPress(); await ui.settle();
+  ui.find("Pressable", "Clean up selected · 1");
+  const renames = ui.buttons().filter(b => b.accessibilityLabel === "✏️ Rename");
+  renames[1].onPress(); ui.render();
+  ui.find("TextInput", "Target project name").onChangeText("renamed"); ui.render();
+  handlers["try.lifecycle.rename"] = () => ({});
+  await ui.find("Pressable", "Save").onPress(); await ui.settle();
+  assert.deepEqual(sent("try.lifecycle.rename"), [{targetPath: other.entryPath, newBasename: "renamed"}]);
+  assert.ok(!ui.has("Pressable", "Clear selection"));
+});
+
+test("catalog refresh replaces a marked directory with its live alias for batch cleanup", async () => {
+  const ui = mount(TryScreen, setup()); await ui.settle();
+  ui.find("Pressable", "Select").onPress(); ui.render();
+  const alias = {...item, tier: "code", id: "code:demo", realPath: "/code/demo", isSymlink: true};
+  handlers[catalogRPC] = () => ({...base, entries: [{...entry, item: alias}]});
+  await ui.find("Pressable", "🧹 Stow idle experiments · 2").onPress(); await ui.settle();
+  ui.find("Pressable", "Selected"); ui.find("Pressable", "Clean up selected · 1").onPress(); ui.render();
+  ui.find("Pressable", "Remove alias only and keep project files");
+  for (const label of ["Move to recoverable trash", "Permanently delete files", "Stow and keep files"]) {
+    assert.ok(!ui.has("Pressable", label));
+  }
+  handlers[cleanup] = () => ({processed: [], blocked: []});
+  await ui.find("Pressable", "Apply").onPress(); await ui.settle();
+  assert.deepEqual(sent(cleanup), [{mode: "unlink_alias", targetPaths: [alias.entryPath], forceDirty: false}]);
+  ui.find("Modal").onOpenChange(false); ui.render();
+  ui.find("Pressable", "Clear selection").onPress(); ui.render();
+  assert.ok(!ui.has("Pressable", "Clean up selected · 1"));
+  ui.find("Pressable", "Select");
+});
+
+test("hidden selections survive filtered or truncated results and expire on a complete catalog", async () => {
+  const ui = mount(TryScreen, setup()); await ui.settle();
+  ui.find("Pressable", "Select").onPress(); ui.render();
+  handlers[catalogRPC] = () => ({...base, entries: []});
+  ui.find("TextInput").onChangeText("hidden"); ui.render(); await ui.settle();
+  ui.find("Pressable", "Clear selection");
+  ui.find("Pressable", "Projects").onPress(); ui.render();
+  ui.find("TextInput").onChangeText(""); ui.render(); await ui.settle();
+  ui.find("Pressable", "Clear selection");
+  const page = Array.from({length: 80}, (_, n) => ({...entry, item: {...item, id: String(n), entryPath: "/fixture/" + n}}));
+  handlers[catalogRPC] = () => ({...base, entries: page});
+  ui.find("Pressable", "All").onPress(); ui.render(); await ui.settle();
+  ui.find("Pressable", "Clear selection");
+  handlers[catalogRPC] = () => ({...base, entries: []});
+  await ui.find("Pressable", "🧹 Stow idle experiments · 2").onPress(); await ui.settle();
+  assert.ok(!ui.has("Pressable", "Clear selection"));
+});
+
+test("a late catalog response cannot replace newer search results", async () => {
+  const ui = mount(TryQuickPopover, setup()); await ui.settle();
+  const first = pending<Props>(), second = pending<Props>();
+  handlers[catalogRPC] = input => input.query === "a" ? first.promise : second.promise;
+  ui.find("TextInput").onChangeText("a"); ui.render();
+  ui.find("TextInput").onChangeText("ab"); ui.render();
+  assert.deepEqual(sent(catalogRPC).map(r => r.query), ["", "a", "ab"]);
+  second.resolve({...base, entries: [{...entry, item: {...item, basename: "ab match"}}]}); await ui.settle();
+  ui.find("Pressable", "ab match");
+  first.resolve({...base, entries: [{...entry, item: {...item, basename: "stale match"}}]}); await ui.settle();
+  ui.find("Pressable", "ab match");
+  assert.ok(!ui.has("Pressable", "stale match"));
+});
+
+for (const field of ["graduatedFromTryName", "basename"]) test("highlights only the matching " + field, async () => {
+  const project = {...item, basename: "current", graduatedFromTryName: "2026-12-08-former"};
+  const start = field === "basename" ? 0 : 11;
+  const props = setup({...base, entries: [{...entry, item: project, matchedField: field, highlightPositions: [start, start + 1]}]});
+  props.theme.colors = {accent: "blue", foregroundMuted: "gray"};
+  const ui = mount(TryScreen, props); await ui.settle();
+  const spans = ui.all("Text"), hits = spans.filter(p => p.style?.fontWeight === "bold");
+  assert.deepEqual(hits.map(p => [p.children, p.style.color]), [[field === "basename" ? "cu" : "fo", "blue"]]);
+  assert.ok(spans.some(p => p.children === "2026-12-08-" && p.style.color === "gray"));
 });

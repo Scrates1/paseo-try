@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Pressable, Text } from "react-native";
 import type { PluginHostProps, PluginScreenProps } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
@@ -17,18 +17,29 @@ export function Button({ label, onPress, colors, selected, disabled }: {
 }
 
 export function useSubmission() {
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const isMounted = () => mountedRef.current;
   const submittingRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const toast = useToast(), { t } = useText();
-  async function submit(work: () => Promise<void>) {
-    if (submittingRef.current) return;
+  async function submit(work: (isMounted: () => boolean) => Promise<void>) {
+    if (submittingRef.current || !isMounted()) return;
     submittingRef.current = true;
     setBusy(true);
-    try { await work(); }
-    catch (error) { toast.show(errorText(error, t), { variant: "error" }); }
-    finally { submittingRef.current = false; setBusy(false); }
+    try {
+      await work(isMounted);
+    } catch (error) {
+      if (isMounted()) toast.show(errorText(error, t), { variant: "error" });
+    } finally {
+      submittingRef.current = false;
+      if (isMounted()) setBusy(false);
+    }
   }
-  return { busy, submit };
+  return { busy, submit, isMounted };
 }
 
 export function navigate(navigation: PluginScreenProps["navigation"], serverId: string, workspaceId: string,
