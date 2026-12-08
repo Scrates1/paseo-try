@@ -1,0 +1,13 @@
+{
+  "name": "paseo-try",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Search-is-create experiment launcher for Paseo with a clean-room try-core engine.",
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}
