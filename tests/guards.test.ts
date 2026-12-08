@@ -5,7 +5,6 @@ import {
   assertInsideRoots,
   assertLeafIsSymlink,
   assertLeafNotSymlink,
-  collectSessionsForPaths,
   describeActivityBlockers,
   isTryCoreError,
 } from "../shared/try-core/guards.ts";
@@ -17,6 +16,7 @@ import {
   joinPosix,
   normalizePosix,
 } from "../shared/try-core/posix-path.ts";
+import { collectSessionClosure } from "../shared/try-core/session-graph.ts";
 import { MemoryFs, makeAgent, makeProject, makeWorkspace } from "./fakes.ts";
 
 describe("posix-path", () => {
@@ -98,7 +98,7 @@ describe("guards: leaf symlink and session protection", () => {
         makeAgent({ agentId: "a2", cwd: "/x", workspaceId: "w1", pendingPermissionCount: 2 }),
       ],
     };
-    const sessions = collectSessionsForPaths(snapshot, ["/w/tries/link", "/w/code/foo"]);
+    const sessions = collectSessionClosure(snapshot, ["/w/tries/link", "/w/code/foo"]);
     assert.deepEqual(sessions.workspaces.map((w) => w.workspaceId), ["w1"]);
     assert.deepEqual(sessions.agents.map((a) => a.agentId), ["a1", "a2"]);
     assert.deepEqual(sessions.projects.map((p) => p.projectId), ["p1"]);

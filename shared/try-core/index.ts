@@ -6,6 +6,7 @@
 export * from "./types.ts";
 export * from "./posix-path.ts";
 export * from "./guards.ts";
+export * from "./session-graph.ts";
 export * from "./naming.ts";
 export * from "./scorer.ts";
 export * from "./intent-parser.ts";

@@ -433,5 +433,11 @@ export interface StowExecutionResult {
     readonly projectId: string;
     readonly reasons: readonly AutoStowBlockReason[];
     readonly details: readonly string[];
+    /**
+     * Where the project stopped: `precheck` (no mutation), `archive` (phase A
+     * failed), `confirm` (phase B re-check found new workspaces / activity:
+     * project NOT unregistered) or `unregister` (host call failed).
+     */
+    readonly stage: "precheck" | "archive" | "confirm" | "unregister";
   }[];
 }

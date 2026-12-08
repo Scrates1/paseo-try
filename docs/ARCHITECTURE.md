@@ -108,7 +108,8 @@ paseo-try/
 │   │   ├── index.ts               # 内核统一导出门面
 │   │   ├── types.ts               # 领域模型与抽象端口 (FilesystemPort / GitPort / WorkspaceHostPort)
 │   │   ├── posix-path.ts          # 纯字符串 POSIX 路径归一化/拼接/isStrictSubpath 沙箱校验
-│   │   ├── guards.ts              # TryCoreError、AsyncLockRegistry、路径沙箱、末级软链拦截、活跃会话保护
+│   │   ├── guards.ts              # TryCoreError、AsyncLockRegistry、STOW_FENCE_KEY、路径沙箱、末级软链拦截、活跃会话保护
+│   │   ├── session-graph.ts       # raw + realpath 双键归一、整 projectId 会话传递闭包、项目成员分组
 │   │   ├── naming.ts              # YYYY-MM-DD 前缀、重名递增 (-2 / 尾号+1)、slug 清洗
 │   │   ├── scorer.ts              # 时间衰减 × 词边界紧密度 Fuzzy 打分与精确高亮位置
 │   │   ├── intent-parser.ts       # 单框输入意图识别（搜索/新建/Git URL/PR/Worktree）
@@ -481,12 +482,15 @@ sequenceDiagram
 
 1. **目录边界沙箱（Path Containment Invariant）**：
    - 所有写操作（`create` / `rename` / `graduate` / `trash` / `hard_delete` / `unlink_alias` / `stow`）必须先经纯字符串 `isStrictSubpath` 校验入口路径，并对 `realpath` 解析结果再次校验，确保严格位于 `triesRoot` / `codeRoot` / `extraCodeRoots`（含其 canonical 真实路径）子树内部；
+   - **直接一级子项约束**：`graduate` / `rename` / `trash` / `hard_delete` / `stow` 只接受允许根的直接一级项目目录——`realpath(dirname(target))` 必须等于某个已解析 realpath 的允许根（`unlink_alias` 必须等于 `realpath(triesRoot)`），变更始终作用于 `realParent/basename`，从而阻断中间父级软链逃逸（如 `tries/jump -> /etc`）以及经转正软链误操作仓库子目录（如 `tries/2026-11-01-foo/packages`）；允许根自身为软链时先解析其 realpath 再做包含判定；
    - 严禁操作根目录本身、`/`，严禁路径包含 `..` 段、空字节或控制字符，严禁目录名包含 `/`、`\` 或以 `.` 开头。
 2. **末级软链变更拦截（Leaf-Symlink Mutation Guard）**：
    - 变更前立即重新 `lstat`：若为软链，**硬拒绝** `graduate`、`rename`、`trash`、`hard_delete`；
-   - 软链只允许打开其 `realPath`，或使用专属 **`unlink_alias`** 清理模式：校验 `lstat(entryPath).isSymbolicLink()` 后仅 `unlink(entryPath)` 删除软链本身，**绝不触碰 `codeRoot` 中的目标目录**。
+   - 软链只允许打开其 `realPath`，或使用专属 **`unlink_alias`** 清理模式：校验 `lstat(entryPath).isSymbolicLink()` 后仅 `unlink(entryPath)` 删除软链本身，**绝不触碰 `codeRoot` 中的目标目录**；仅当按原始软链路径直接使用它的会话全部空闲时才执行，且旧项目记录只有在其整 `projectId` 闭包下 0 个工作区、0 个活跃/待关注 Agent（重新观测确认）时才作为空壳注销，否则只删软链、绝不注销仍挂有工作区的 `projectId`。
 3. **活跃会话物理互斥（Active-Session Mutation Guard）**：
    - 宿主观测不完整时一律 fail-closed（`ERR_OBSERVATION_INCOMPLETE`）；
+   - **整 `projectId` 会话闭包**（`shared/try-core/session-graph.ts`）：对全部 `project.rootPath`、`workspace.cwd`、`agent.cwd` 做原始路径 + best-effort `realpath` 双键归一，计算「路径 ↔ 已匹配 projectId ↔ 这些 projectId 下的全部兄弟工作区 ↔ 按 workspaceId 或 canonical cwd 绑定的全部 Agent」的传递闭包，Catalog / Lifecycle / AutoStow 共用；
+   - 闭包内存在 Paseo 托管 worktree（`ERR_MANAGED_WORKTREE`）或 cwd 不在目标目录内的兄弟工作区（`ERR_SHARED_PROJECT`，如外部 `~/.paseo/worktrees/*` 或 `codeRoot` 工作区）时，`graduate` / `rename` / `trash` / `hard_delete` 一律在任何宿主变更前硬拒绝；归档后再次观测，若出现新工作区或活跃 Agent 则中止（`ERR_CONCURRENT_HOST_CHANGE`）且绝不注销项目，只注销根目录位于目标内的项目；
    - 跨全部 `aliasPaths`（含 tries 旧软链路径与子目录）合并宿主工作区与 Agent：存在运行中/初始化中 Agent、`requiresAttention`（含 idle）、待批权限、非 `done` 工作区、运行中脚本、活跃终端或归档中工作区时，**硬性拒绝** `Graduate`、`Rename`、`Trash/Delete` 与 `Stow`；Paseo 托管 worktree 一律拒绝（`ERR_MANAGED_WORKTREE`）。
 4. **非破坏性默认清理（Recoverable-First Cleanup）**：
    - 收纳器在代码层面**不持有**任何 `removeRecursive` 或 `moveToTrash` 调用（磁盘只读，仅调用 `archiveWorkspace` 与 `unregisterProjectKeepFiles`），从架构上杜绝“后台自动删代码”的可能；
@@ -496,7 +500,7 @@ sequenceDiagram
    - 所有预检失败都发生在**注销任何宿主工作区之前**；迁移失败时尽力在原路径重新打开工作区并返回 `ERR_MOVE_FAILED`。
 6. **并发幂等与锁隔离**：
    - `AsyncLockRegistry` 对同一路径的生命周期变更维护进程内 FIFO 互斥锁，多键按字典序排序加锁避免死锁，并支持可选 `AbortSignal` 取消与超时；
-   - 显式收纳使用**独立的 `stowFenceLocks` 注册表**（`STOW_FENCE_KEY`），与生命周期写锁严格分离，避免 Hook 内自锁。
+   - 显式收纳（`AutoStowService.stowProjects` 与 `cleanupEntries({ mode: "stow" })` 手动收纳、`unlink_alias`）使用**独立的 `stowFenceLocks` 注册表**（`STOW_FENCE_KEY`），与生命周期写锁严格分离，避免 Hook 内自锁；手动收纳与后台候选共享同一套整 `projectId` 阻断矩阵（不含闲置时长阈值）与两阶段执行器 `runTwoPhaseStow`：任一项目不合格则零变更，阶段 B 重新观测发现新工作区即中止注销。
 
 ---
 
