@@ -1,0 +1,167 @@
+import * as fs from "node:fs/promises";
+import { basename, join, sep } from "node:path";
+import { homedir } from "node:os";
+import { execFile } from "node:child_process";
+import type { FilesystemPort, GitPort, GitLayoutInspection, RawDirEntry, ShallowActivityProbe } from "../shared/try-core/types.ts";
+
+function codeOf(error: unknown) {
+  return error && typeof error === "object" && "code" in error ? error.code : undefined;
+}
+
+function missing(error: unknown) {
+  return codeOf(error) === "ENOENT" || codeOf(error) === "ENOTDIR";
+}
+
+async function ifPresent<T>(read: Promise<T>): Promise<T | null> {
+  try { return await read; }
+  catch (error) { if (missing(error)) return null; throw error; }
+}
+
+function posix(path: string) { return path.split(sep).join("/"); }
+
+function git(args: string[], timeout = 30_000): Promise<string> {
+  return new Promise((resolve, reject) => execFile("git", args, {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, timeout, encoding: "utf8",
+  }, (error, stdout) => error ? reject(error) : resolve(stdout)));
+}
+
+export class NodeFsGitAdapter implements FilesystemPort, GitPort {
+  readonly home: string;
+  constructor(home = homedir()) { this.home = home; }
+
+  expand(path: string) {
+    if (path === "~") return posix(this.home);
+    return posix(path.startsWith("~/") ? join(this.home, path.slice(2)) : path);
+  }
+
+  async exists(path: string) { return (await ifPresent(fs.stat(this.expand(path)))) !== null; }
+  async lexists(path: string) { return (await ifPresent(fs.lstat(this.expand(path)))) !== null; }
+  async lstatEntry(path: string) {
+    const stat = await ifPresent(fs.lstat(this.expand(path)));
+    return stat && { isSymlink: stat.isSymbolicLink(), isDirectory: stat.isDirectory(), isFile: stat.isFile(),
+      deviceId: stat.dev, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
+  }
+
+  async probeShallowActivity(dir: string): Promise<ShallowActivityProbe> {
+    const path = this.expand(dir);
+    let maxMtimeMs: number | null = null;
+    let probedCount = 0;
+    let children = 0;
+    let complete = true;
+    const sample = async (file: string, optional = false) => {
+      probedCount++;
+      try {
+        const stat = await fs.lstat(file);
+        maxMtimeMs = Math.max(maxMtimeMs ?? -Infinity, stat.mtimeMs);
+        return stat;
+      } catch (error) {
+        if (!optional || !missing(error)) complete = false;
+        return null;
+      }
+    };
+    await sample(path);
+    for (const name of ["index", "HEAD", "FETCH_HEAD"]) await sample(join(path, ".git", name), true);
+    const dirs = [path];
+    try {
+      for (const dir of dirs) {
+        if (children >= 64) break;
+        for (const name of await fs.readdir(dir)) {
+          if (name === ".git") continue;
+          if (children >= 64) break;
+          children++;
+          const child = join(dir, name);
+          if ((await sample(child))?.isDirectory() && dir === path) dirs.push(child);
+        }
+      }
+    } catch { complete = false; }
+    return { path, maxMtimeMs, complete, probedCount };
+  }
+
+  async listEntries(root: string): Promise<RawDirEntry[]> {
+    const entries: RawDirEntry[] = [];
+    for (const name of await fs.readdir(this.expand(root))) {
+      const entryPath = posix(join(this.expand(root), name));
+      let isSymlink = false;
+      try {
+        const leaf = await fs.lstat(entryPath);
+        isSymlink = leaf.isSymbolicLink();
+        const realPath = await this.realpath(entryPath);
+        const stat = isSymlink ? await fs.stat(realPath) : leaf;
+        const isDirectory = stat.isDirectory();
+        const marker = isDirectory ? await ifPresent(fs.lstat(join(realPath, ".git"))) : null;
+        const probe = isDirectory ? await this.probeShallowActivity(realPath) : null;
+        entries.push({ name, entryPath, realPath, isDirectory, isSymlink, deviceId: stat.dev,
+          mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, brokenSymlink: false,
+          gitKind: marker?.isDirectory() ? "dir" : marker?.isFile() ? "file" : "none",
+          shallowActivityMs: probe?.maxMtimeMs ?? null, diskProbeComplete: probe?.complete ?? false });
+      } catch {
+        entries.push({ name, entryPath, realPath: null, isDirectory: false, isSymlink,
+          deviceId: null, mtimeMs: 0, ctimeMs: 0, brokenSymlink: true, gitKind: null,
+          shallowActivityMs: null, diskProbeComplete: false });
+      }
+    }
+    return entries;
+  }
+
+  async mkdir(path: string) { await fs.mkdir(this.expand(path), { recursive: true }); }
+  async touch(path: string, ms = Date.now()) { await fs.utimes(this.expand(path), ms / 1000, ms / 1000); }
+  async rename(from: string, to: string) { await fs.rename(this.expand(from), this.expand(to)); }
+  async symlink(target: string, link: string) { await fs.symlink(this.expand(target), this.expand(link)); }
+  async unlink(path: string) { await fs.unlink(this.expand(path)); }
+  async removeRecursive(path: string) { await fs.rm(this.expand(path), { recursive: true }); }
+  async realpath(path: string) { return posix(await fs.realpath(this.expand(path))); }
+
+  async moveToTrash(path: string, trash: string) {
+    await this.mkdir(trash);
+    const prefix = basename(path) + "-" + Date.now() + "-";
+    for (let seq = 0; ; seq++) {
+      const trashedTo = posix(join(this.expand(trash), prefix + seq));
+      // Reserve the destination atomically. Lifecycle cleanup moves directories.
+      try { await fs.mkdir(trashedTo); }
+      catch (error) { if (codeOf(error) === "EEXIST") continue; throw error; }
+      try { await this.rename(path, trashedTo); }
+      catch (error) { await fs.rmdir(trashedTo); throw error; }
+      return { trashedTo };
+    }
+  }
+
+  async inspectLayout(input: string): Promise<GitLayoutInspection> {
+    const dir = this.expand(input);
+    const marker = await ifPresent(fs.lstat(join(dir, ".git")));
+    if (!marker) return { kind: "non_git", isRepo: false, isWorktree: false, isDirty: null, mainRepoRoot: null, worktreeCount: 0 };
+    const unsupported: GitLayoutInspection = { kind: "submodule_or_unsupported", isRepo: true,
+      isWorktree: false, isDirty: null, mainRepoRoot: null, worktreeCount: 0 };
+    if (!marker.isDirectory() && !marker.isFile()) return unsupported;
+    const run = (...args: string[]) => git(["-C", dir, ...args]);
+    const revPath = async (flag: string) => this.realpath((await run("rev-parse", "--path-format=absolute", flag)).replace(/\n$/, ""));
+    if (await revPath("--show-toplevel") !== await this.realpath(dir)) return unsupported;
+    if (await this.lexists(join(dir, ".gitmodules")) || (await run("rev-parse", "--show-superproject-working-tree")).trim()) return unsupported;
+    const listing = await run("worktree", "list", "--porcelain", "-z");
+    const roots = listing.split("\0\0").map(record => record.split("\0")[0])
+      .filter(line => line.startsWith("worktree ")).map(line => line.slice(9));
+    if (!roots.length) return unsupported;
+    const linked = await revPath("--git-dir") !== await revPath("--git-common-dir");
+    if (!linked && !marker.isDirectory()) return unsupported;
+    return { kind: linked ? "linked_worktree" : roots.length > 1 ? "repo_with_linked_worktrees" : "standalone_repo",
+      isRepo: true, isWorktree: linked, isDirty: (await run("status", "--porcelain", "--untracked-files=normal")).length > 0,
+      mainRepoRoot: linked ? await this.realpath(roots[0]) : null, worktreeCount: roots.length };
+  }
+
+  async initRepository(dir: string) { await git(["-C", this.expand(dir), "init"]); }
+  async cloneRepository({ remoteUrl, targetDir, prNumber }: Parameters<GitPort["cloneRepository"]>[0]) {
+    const target = this.expand(targetDir);
+    await git(["clone", "--", remoteUrl, target], 180_000);
+    if (prNumber !== undefined) {
+      const branch = "pr-" + prNumber;
+      await git(["-C", target, "fetch", "origin", "pull/" + prNumber + "/head:" + branch], 120_000);
+      await git(["-C", target, "checkout", branch]);
+    }
+    return { branch: (await git(["-C", target, "branch", "--show-current"])).trim() || null };
+  }
+  async addWorktree({ repoDir, targetDir, branchName }: Parameters<GitPort["addWorktree"]>[0]) {
+    await git(["-C", this.expand(repoDir), "worktree", "add", "-b", branchName, "--", this.expand(targetDir)]);
+  }
+  async moveWorktree({ mainRepoRoot, oldWorktreeDir, newWorktreeDir }: Parameters<GitPort["moveWorktree"]>[0]) {
+    await git(["-C", this.expand(mainRepoRoot), "worktree", "move", "--", this.expand(oldWorktreeDir), this.expand(newWorktreeDir)]);
+  }
+}
