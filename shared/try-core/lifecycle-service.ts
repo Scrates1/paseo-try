@@ -21,10 +21,13 @@ import {
   assertNoActiveSessions,
   assertObservationComplete,
   assertValidEntryName,
+  containsProtectedRoot,
   describeActivityBlockers,
   errorMessage,
   isTryCoreError,
   normalizeRoot,
+  pathVariants,
+  resolveProtectedRoots,
 } from "./guards.ts";
 import type { TryErrorCode } from "./guards.ts";
 import { parseRemote } from "./intent-parser.ts";
@@ -186,6 +189,18 @@ export class LifecycleService {
     return { all: [...new Set([...base, ...cleanReal])].filter((r) => r !== "/"), real: cleanReal };
   }
 
+  #protectedRoots(): Promise<string[]> {
+    return resolveProtectedRoots(this.#fs, [...this.#roots, this.#trashRoot]);
+  }
+
+  async #assertUnprotected(label: string, path: string): Promise<void> {
+    const protectedRoots = await this.#protectedRoots();
+    const variants = await pathVariants(this.#fs, path);
+    if (variants.some((variant) => containsProtectedRoot(variant, protectedRoots))) {
+      throw new TryCoreError("ERR_PATH_OUTSIDE_SANDBOX", `${label} contains a protected root: ${path}`);
+    }
+  }
+
   /**
    * Resolves a DIRECT child of one of `base` roots:
    * string containment, then `realpath(dirname(target))` must equal a canonical
@@ -208,6 +223,7 @@ export class LifecycleService {
       );
     }
     const location = joinPosix(realParent, basenamePosix(entryPath));
+    await this.#assertUnprotected(label, entryPath);
     let info: LstatInfo;
     let realPath: string | null;
     if (leaf === "dir") {
@@ -252,6 +268,7 @@ export class LifecycleService {
   async #resolveCanonicalDir(targetPath: string, label: string): Promise<CanonicalDir> {
     const roots = (await this.#rootSets()).all;
     const entryPath = assertInsideRoots(targetPath, roots, label);
+    await this.#assertUnprotected(label, entryPath);
     const lst = await this.#fs.lstatEntry(entryPath);
     if (lst === null) throw new TryCoreError("ERR_NOT_FOUND", `${label} does not exist: ${entryPath}`);
     let realPath: string;
@@ -428,6 +445,7 @@ export class LifecycleService {
       const name = await resolveUniqueNameAsync(desired, (n) => this.#fs.lexists(joinPosix(this.#triesRoot, n)));
       assertValidEntryName(name);
       const target = assertInsideRoots(joinPosix(this.#triesRoot, name), [this.#triesRoot], "new try");
+      await this.#assertUnprotected("new try", target);
       await this.#fs.mkdir(target);
       let warning: string | null = null;
       if (this.#autoGitInit) {
@@ -466,6 +484,7 @@ export class LifecycleService {
       await this.#fs.mkdir(this.#triesRoot);
       const name = await resolveUniqueNameAsync(desired, (n) => this.#fs.lexists(joinPosix(this.#triesRoot, n)));
       const target = assertInsideRoots(joinPosix(this.#triesRoot, name), [this.#triesRoot], "clone target");
+      await this.#assertUnprotected("clone target", target);
       await this.#git.cloneRepository({
         remoteUrl: url,
         targetDir: target,
@@ -503,6 +522,7 @@ export class LifecycleService {
       await this.#fs.mkdir(this.#triesRoot);
       const name = await resolveUniqueNameAsync(desired, (n) => this.#fs.lexists(joinPosix(this.#triesRoot, n)));
       const target = assertInsideRoots(joinPosix(this.#triesRoot, name), [this.#triesRoot], "worktree target");
+      await this.#assertUnprotected("worktree target", target);
       const rest = name.slice(date.length + 1);
       const topicPart = rest.startsWith(`${repoSlug}-`) ? rest.slice(repoSlug.length + 1) : rest;
       const branchName = `try/${date}-${topicPart}`;
@@ -534,6 +554,7 @@ export class LifecycleService {
       const src = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
       const sourcePath = src.location;
       // 2. Target occupancy via lstat (dangling symlinks count as occupied).
+      await this.#assertUnprotected("graduate target", joinPosix(this.#codeRoot, targetName));
       if (await this.#fs.lexists(targetGuess)) {
         throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${targetGuess}`);
       }
@@ -546,6 +567,7 @@ export class LifecycleService {
       if (!(await this.#fs.lexists(this.#codeRoot))) await this.#fs.mkdir(this.#codeRoot);
       const codeReal = (await this.#realpathOr(this.#codeRoot)) ?? this.#codeRoot;
       const targetPath = assertInsideRoots(joinPosix(codeReal, targetName), [codeReal], "graduate target");
+      await this.#assertUnprotected("graduate target", targetPath);
       const codeInfo = await this.#fs.lstatEntry(codeReal);
       if (
         codeInfo === null ||
@@ -619,6 +641,7 @@ export class LifecycleService {
     return this.#locks.runExclusive([`path:${located.location}`, `path:${newPath}`], async () => {
       const src = await this.#locateDirectChild(input.targetPath, "rename source", this.#roots, "dir");
       const targetPath = src.location;
+      await this.#assertUnprotected("rename target", newPath);
       if (await this.#fs.lexists(newPath)) {
         throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
       }
@@ -674,10 +697,12 @@ export class LifecycleService {
       try {
         const targetPath = assertInsideRoots(rawPath, roots, "cleanup path");
         const lockKey = await this.#lockKeyFor(targetPath);
-        const run = (): Promise<{ outcome: CleanupResult["processed"][number]["outcome"]; trashedTo?: string }> =>
-          this.#locks.runExclusive([lockKey], () => this.#cleanupOne(targetPath, input.mode, input.forceDirty === true));
-        const needsFence = input.mode === "stow" || input.mode === "unlink_alias";
-        const outcome = needsFence ? await this.#stowFence.runExclusive([STOW_FENCE_KEY], run) : await run();
+        const outcome = await this.#locks.runExclusive([lockKey], () => {
+          const run = () => this.#cleanupOne(targetPath, input.mode, input.forceDirty === true);
+          return input.mode === "stow" || input.mode === "unlink_alias"
+            ? this.#stowFence.runExclusive([STOW_FENCE_KEY], run)
+            : run();
+        });
         processed.push({ path: targetPath, ...outcome });
       } catch (error) {
         blocked.push({
@@ -807,6 +832,7 @@ export class LifecycleService {
       evaluateAutoStow({
         snapshot: snap,
         triesRoots,
+        protectedRoots: await this.#protectedRoots(),
         nowMs: this.#now(),
         idleThresholdMs: 1,
         diskProbes: new Map(),
