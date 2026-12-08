@@ -4,6 +4,9 @@
  */
 
 import {
+  basenamePosix,
+  dirnamePosix,
+  joinPosix,
   hasControlChars,
   isAbsolutePosix,
   isSameOrSubpath,
@@ -225,6 +228,41 @@ export function normalizeRoot(rootPath: string, label: string): string {
     throw new TryCoreError("ERR_INVALID_INPUT", `${label} must be an absolute non-root path`);
   }
   return normalizePosix(rootPath);
+}
+
+/** Resolve even a future destination through its nearest existing parent. */
+async function projectedRealpath(fs: Pick<FilesystemPort, "realpath">, path: string): Promise<string> {
+  let parent = path;
+  const suffix: string[] = [];
+  while (parent !== "/") {
+    try {
+      return joinPosix(await fs.realpath(parent), ...suffix.reverse());
+    } catch {
+      suffix.push(basenamePosix(parent));
+      parent = dirnamePosix(parent);
+    }
+  }
+  return path;
+}
+
+/** Include the leaf's own location as well as its referent when it is a link. */
+export async function pathVariants(fs: Pick<FilesystemPort, "realpath">, path: string): Promise<string[]> {
+  const parent = await projectedRealpath(fs, dirnamePosix(path));
+  const location = joinPosix(parent, basenamePosix(path));
+  try {
+    return [path, location, normalizePosix(await fs.realpath(location))];
+  } catch {
+    return [path, location];
+  }
+}
+
+export async function resolveProtectedRoots(fs: Pick<FilesystemPort, "realpath">, roots: readonly string[]): Promise<string[]> {
+  const variants = await Promise.all(roots.map((root) => pathVariants(fs, normalizeRoot(root, "protected root"))));
+  return [...new Set(variants.flat())];
+}
+
+export function containsProtectedRoot(path: string, protectedRoots: readonly string[]): boolean {
+  return protectedRoots.some((root) => isSameOrSubpath(path, root));
 }
 
 /** Returns the root strictly containing `targetPath`, or `null`. */

@@ -4,7 +4,7 @@
  * live state merge and C6 unified activity computation.
  */
 
-import { errorMessage, isAgentBusy, normalizeRoot } from "./guards.ts";
+import { containsProtectedRoot, errorMessage, isAgentBusy, normalizeRoot, resolveProtectedRoots } from "./guards.ts";
 import { stripDatePrefix } from "./naming.ts";
 import { basenamePosix, isStrictSubpath, normalizePosix } from "./posix-path.ts";
 import { collectSessionClosure, resolveSnapshotPaths } from "./session-graph.ts";
@@ -92,6 +92,7 @@ function maxOf(values: readonly (number | null | undefined)[]): number {
 
 export interface BuildCatalogInput {
   readonly roots: readonly CatalogRoot[];
+  readonly protectedRoots?: readonly string[];
   readonly entriesByRoot: ReadonlyMap<string, readonly RawDirEntry[]>;
   readonly snapshot: HostSnapshot | null;
   readonly rootErrors?: readonly { readonly rootPath: string; readonly message: string }[];
@@ -104,21 +105,21 @@ export function buildCatalog(input: BuildCatalogInput): CatalogSnapshot {
   const snapshot = input.snapshot ?? emptyHostSnapshot(false, ["no host snapshot"]);
   const codeRootPaths = input.roots.filter((r) => r.tier === "code").map((r) => r.path);
   const tryRootPaths = input.roots.filter((r) => r.tier === "try").map((r) => r.path);
-  const allRootPaths = new Set(input.roots.map((r) => r.path));
+  const protectedRoots = input.protectedRoots ?? input.roots.map((r) => r.path);
   const quarantined: RawDirEntry[] = [];
   const groups = new Map<string, GroupedEntry[]>();
 
   for (const root of input.roots) {
     for (const entry of input.entriesByRoot.get(root.path) ?? []) {
       if (entry.name.startsWith(".")) continue;
+      if (containsProtectedRoot(entry.entryPath, protectedRoots)) continue;
+      if (entry.realPath !== null && containsProtectedRoot(entry.realPath, protectedRoots)) continue;
       if (entry.brokenSymlink || entry.realPath === null) {
         quarantined.push(entry);
         continue;
       }
       if (!entry.isDirectory) continue;
       const key = normalizePosix(entry.realPath);
-      // Nested roots (e.g. triesRoot inside codeRoot): never list a root as an item.
-      if (allRootPaths.has(key) || allRootPaths.has(normalizePosix(entry.entryPath))) continue;
       const list = groups.get(key) ?? [];
       list.push({ entry, tier: root.tier });
       groups.set(key, list);
@@ -228,10 +229,12 @@ export interface CatalogServiceDeps {
 export class CatalogService {
   readonly #deps: CatalogServiceDeps;
   readonly #roots: readonly CatalogRoot[];
+  readonly #protectedRoots: readonly string[];
 
   constructor(deps: CatalogServiceDeps, config: CatalogRootConfig) {
     this.#deps = deps;
     this.#roots = resolveCatalogRoots(config);
+    this.#protectedRoots = this.#roots.map((root) => root.path).concat(config.trashRoot ?? []);
   }
 
   get roots(): readonly CatalogRoot[] {
@@ -251,6 +254,7 @@ export class CatalogService {
     }
     const snapshot = await observeHostSafely(this.#deps.host);
     const resolvedPaths = await resolveSnapshotPaths(this.#deps.fs, snapshot);
-    return buildCatalog({ roots: this.#roots, entriesByRoot, snapshot, rootErrors, resolvedPaths });
+    const protectedRoots = await resolveProtectedRoots(this.#deps.fs, this.#protectedRoots);
+    return buildCatalog({ protectedRoots, roots: this.#roots, entriesByRoot, snapshot, rootErrors, resolvedPaths });
   }
 }

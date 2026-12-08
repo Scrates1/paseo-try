@@ -244,6 +244,7 @@ export interface WorkspaceHostPort {
 // ---------------------------------------------------------------------------
 
 export interface CatalogRootConfig {
+  readonly trashRoot?: string;
   readonly triesRoot: string;
   readonly codeRoot: string;
   readonly extraCodeRoots?: readonly string[];

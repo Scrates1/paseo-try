@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { AutoStowService } from "../shared/try-core/auto-stow.ts";
 import { CatalogService, findCatalogItemByPath } from "../shared/try-core/catalog-service.ts";
 import { AsyncLockRegistry, STOW_FENCE_KEY, isTryCoreError } from "../shared/try-core/guards.ts";
 import type { TryErrorCode } from "../shared/try-core/guards.ts";
@@ -787,5 +788,108 @@ describe("regression B2: whole-projectId sibling closure", () => {
     assert.deepEqual(item.workspaces.map((w) => w.workspaceId).sort(), ["ws-main", "ws-wt"]);
     assert.deepEqual(item.agents.map((a) => a.agentId), ["ag-wt"]);
     assert.equal(item.aggregateState, "running");
+  });
+});
+
+describe("cross-registry lock order", () => {
+  it("allows an open hook to acquire the stow fence while cleanup waits for the path", async () => {
+    const { fs, host, svc } = setup();
+    const path = `${TRIES}/experiment`;
+    fs.addDir(path);
+    const open = host.openDirectoryWorkspace.bind(host);
+    let cleanup: ReturnType<typeof svc.cleanupEntries> | undefined;
+    host.openDirectoryWorkspace = async (input) => {
+      await Promise.resolve();
+      cleanup = svc.cleanupEntries({ targetPaths: [path], mode: "stow" });
+      // Exercise the actual contention point before entering the host hook.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(svc.locks.pendingCount(`path:${path}`), 1);
+      return svc.stowFenceLocks.runExclusive([STOW_FENCE_KEY], () => open(input));
+    };
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        (async () => {
+          assert.equal((await svc.openExisting({ path })).cwd, path);
+          assert.ok(cleanup);
+          assert.equal((await cleanup).processed[0]?.outcome, "stowed");
+        })(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("open and stow deadlocked")), 500);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+});
+
+describe("nested protected roots", () => {
+  it("refuses every lifecycle mutation of a nested code root and still catalogs its projects", async () => {
+    const { fs, git, host } = setup();
+    const codeRoot = `${TRIES}/code`;
+    const app = `${codeRoot}/my-app`;
+    fs.addFile(`${app}/README.md`);
+    const config = { triesRoot: TRIES, codeRoot, trashRoot: TRASH };
+    const svc = new LifecycleService({ fs, git, host }, config);
+    for (const mode of ["hard_delete", "trash", "stow", "unlink_alias"] as const) {
+      const result = await svc.cleanupEntries({ targetPaths: [codeRoot], mode });
+      assert.equal(result.blocked[0]?.code, "ERR_PATH_OUTSIDE_SANDBOX", mode);
+      assert.deepEqual(result.processed, []);
+    }
+    await expectCode(svc.graduate({ sourcePath: codeRoot, targetName: "moved" }), "ERR_PATH_OUTSIDE_SANDBOX");
+    await expectCode(svc.renameEntry({ targetPath: codeRoot, newBasename: "moved" }), "ERR_PATH_OUTSIDE_SANDBOX");
+    assert.deepEqual(hostMutations(host), []);
+    assert.ok(await fs.exists(`${app}/README.md`));
+    const catalog = await new CatalogService({ fs }, config).scan();
+    assert.deepEqual(catalog.items.map((item) => [item.realPath, item.tier]), [[app, "code"]]);
+  });
+
+  it("rejects new destinations reserved for missing roots through a symlinked parent", async () => {
+    const { fs, git, host } = setup();
+    const alias = "/w/tries-alias";
+    fs.addSymlink(alias, TRIES);
+    fs.addDir(`${TRIES}/source`);
+    git.layouts.set(`${TRIES}/source`, layout({}));
+    const name = "2026-12-08-source-wt";
+    const svc = new LifecycleService({ fs, git, host, now: () => NOW }, {
+      triesRoot: TRIES,
+      codeRoot: CODE,
+      extraCodeRoots: [`${alias}/${name}/subdir`],
+      trashRoot: `${CODE}/reserved`,
+    });
+    const code = "ERR_PATH_OUTSIDE_SANDBOX";
+    await expectCode(svc.createNewTry({ query: "source-wt" }), code);
+    await expectCode(svc.cloneRepo({ remoteUrl: "https://github.com/owner/repo", slug: "source-wt" }), code);
+    await expectCode(svc.cutWorktree({ sourceRepoPath: `${TRIES}/source` }), code);
+    await expectCode(svc.graduate({ sourcePath: `${TRIES}/source`, targetName: "reserved" }), code);
+    assert.ok(await fs.exists(`${TRIES}/source`));
+    assert.equal(await fs.lexists(`${TRIES}/${name}`), false);
+    assert.equal(await fs.lexists(`${CODE}/reserved`), false);
+    assert.deepEqual(hostMutations(host), []);
+  });
+
+  it("protects ancestors, aliases and future destinations for extra code and trash roots", async () => {
+    const { fs, git, host } = setup();
+    fs.addDir(`${TRIES}/container/deep`);
+    fs.addSymlink(EXTRA, `${TRIES}/container/deep`);
+    fs.addSymlink(`${TRIES}/alias`, `${TRIES}/container`);
+    fs.addDir(`${TRIES}/safe`);
+    const config = { triesRoot: TRIES, codeRoot: CODE, extraCodeRoots: [EXTRA], trashRoot: `${TRIES}/future/trash` };
+    const svc = new LifecycleService({ fs, git, host }, config);
+    for (const path of [`${TRIES}/container`, `${TRIES}/alias`]) {
+      const result = await svc.cleanupEntries({ targetPaths: [path], mode: "unlink_alias" });
+      assert.equal(result.blocked[0]?.code, "ERR_PATH_OUTSIDE_SANDBOX");
+      await expectCode(svc.openExisting({ path }), "ERR_PATH_OUTSIDE_SANDBOX");
+    }
+    await expectCode(svc.renameEntry({ targetPath: `${TRIES}/safe`, newBasename: "future" }), "ERR_PATH_OUTSIDE_SANDBOX");
+    const catalog = await new CatalogService({ fs }, config).scan();
+    assert.deepEqual(catalog.items.map((item) => item.realPath), [`${TRIES}/safe`]);
+    host.projects = [makeProject("protected", `${TRIES}/alias`), makeProject("safe", `${TRIES}/safe`)];
+    const auto = new AutoStowService({ fs, host, now: () => NOW }, { ...config, idleThresholdMs: 1 });
+    assert.deepEqual((await auto.computeCandidates()).candidates.map((plan) => plan.projectId), ["safe"]);
+    assert.deepEqual((await auto.stowProjects(["protected"])).stowedProjectIds, []);
+    assert.deepEqual(hostMutations(host), []);
   });
 });

@@ -14,6 +14,8 @@ import {
   AsyncLockRegistry,
   STOW_FENCE_KEY,
   TryCoreError,
+  containsProtectedRoot,
+  resolveProtectedRoots,
   describeActivityBlockers,
   errorMessage,
   normalizeRoot,
@@ -38,6 +40,7 @@ export interface AutoStowEvaluationInput {
   readonly snapshot: HostSnapshot;
   /** Configured triesRoot plus its canonical realpath when different. */
   readonly triesRoots: readonly string[];
+  readonly protectedRoots?: readonly string[];
   readonly nowMs: number;
   readonly idleThresholdMs: number;
   /** C6 disk probes keyed by normalized absolute path (ignored in manual mode). */
@@ -72,6 +75,10 @@ function insideAnyRoot(path: string, roots: readonly string[]): boolean {
   return isAbsolutePosix(path) && roots.some((root) => isStrictSubpath(root, path));
 }
 
+function protectsMember(paths: readonly string[], roots: readonly string[], resolved?: ResolvedPathMap): boolean {
+  return paths.some((path) => containsProtectedRoot(path, roots) || containsProtectedRoot(resolved?.get(path) ?? path, roots));
+}
+
 /** Evaluates one whole project; every blocker is collected independently. */
 export function evaluateProjectStow(members: ProjectMembers, input: AutoStowEvaluationInput): AutoStowDecision {
   const mode = input.mode ?? "auto";
@@ -85,6 +92,10 @@ export function evaluateProjectStow(members: ProjectMembers, input: AutoStowEval
 
   if (!input.snapshot.observationComplete) {
     block("observation_incomplete", "host observation incomplete (fail closed)");
+  }
+
+  if (protectsMember(paths, input.protectedRoots ?? input.triesRoots, input.resolvedPaths)) {
+    block("outside_tries_root", "project or workspace contains a protected root");
   }
 
   // Containment: project root and every member workspace must live inside triesRoot.
@@ -307,6 +318,9 @@ export async function resolveTriesRoots(fs: Pick<FilesystemPort, "realpath">, tr
 }
 
 export interface AutoStowConfig {
+  readonly codeRoot?: string;
+  readonly extraCodeRoots?: readonly string[];
+  readonly trashRoot?: string;
   readonly triesRoot: string;
   readonly idleThresholdMs: number;
 }
@@ -325,6 +339,7 @@ export class AutoStowService {
   readonly #fence: AsyncLockRegistry;
   readonly #now: () => number;
   readonly #triesRoot: string;
+  readonly #protectedRoots: readonly string[];
   readonly #idleThresholdMs: number;
 
   constructor(deps: AutoStowDeps, config: AutoStowConfig) {
@@ -334,6 +349,10 @@ export class AutoStowService {
     this.#fence = deps.fenceLocks ?? new AsyncLockRegistry();
     this.#now = deps.now ?? (() => Date.now());
     this.#triesRoot = normalizeRoot(config.triesRoot, "triesRoot");
+    const roots = [this.#triesRoot, ...(config.extraCodeRoots ?? [])];
+    if (config.codeRoot !== undefined) roots.push(config.codeRoot);
+    if (config.trashRoot !== undefined) roots.push(config.trashRoot);
+    this.#protectedRoots = roots;
     this.#idleThresholdMs = config.idleThresholdMs;
   }
 
@@ -344,12 +363,14 @@ export class AutoStowService {
   /** Read-only: realpaths every host path and C6-probes projects inside triesRoot. */
   async #evaluate(snapshot: HostSnapshot, onlyProjectIds?: readonly string[]): Promise<AutoStowReport> {
     const triesRoots = await resolveTriesRoots(this.#fs, this.#triesRoot);
+    const protectedRoots = await resolveProtectedRoots(this.#fs, this.#protectedRoots);
     const diskProbes = new Map<string, ShallowActivityProbe>();
     const resolvedPaths = await resolveSnapshotPaths(this.#fs, snapshot, triesRoots);
     if (snapshot.observationComplete) {
       const only = onlyProjectIds === undefined ? null : new Set(onlyProjectIds);
       for (const members of collectProjectMembers(snapshot, resolvedPaths)) {
         if (only !== null && !only.has(members.project.projectId)) continue;
+        if (protectsMember(members.paths, protectedRoots, resolvedPaths)) continue;
         if (!members.paths.every((p) => insideAnyRoot(p, triesRoots))) continue;
         for (const path of members.paths) {
           if (diskProbes.has(path)) continue;
@@ -364,6 +385,7 @@ export class AutoStowService {
     return evaluateAutoStow({
       snapshot,
       triesRoots,
+      protectedRoots,
       nowMs: this.#now(),
       idleThresholdMs: this.#idleThresholdMs,
       diskProbes,
