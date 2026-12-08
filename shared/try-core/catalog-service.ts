@@ -4,9 +4,10 @@
  * live state merge and C6 unified activity computation.
  */
 
-import { containsProtectedRoot, errorMessage, isAgentBusy, normalizeRoot, resolveProtectedRoots } from "./guards.ts";
+import { configuredRoots, containsProtectedRoot, errorMessage, isAgentBusy, owningTier, resolveRootTopology } from "./guards.ts";
+import type { RootTopology, TypedRoot } from "./guards.ts";
 import { stripDatePrefix } from "./naming.ts";
-import { basenamePosix, isStrictSubpath, normalizePosix } from "./posix-path.ts";
+import { basenamePosix, normalizePosix } from "./posix-path.ts";
 import { collectSessionClosure, resolveSnapshotPaths } from "./session-graph.ts";
 import type { ResolvedPathMap } from "./session-graph.ts";
 import type {
@@ -44,18 +45,15 @@ export async function observeHostSafely(host: WorkspaceHostPort | null | undefin
 
 /** Ordered, deduplicated scan roots: tries first, then code, then extra code roots. */
 export function resolveCatalogRoots(config: CatalogRootConfig): CatalogRoot[] {
-  const roots: CatalogRoot[] = [];
-  const seen = new Set<string>();
-  const push = (path: string, tier: ProjectTier, label: string): void => {
-    const normalized = normalizeRoot(path, label);
-    if (seen.has(normalized)) return;
-    seen.add(normalized);
-    roots.push({ path: normalized, tier });
-  };
-  push(config.triesRoot, "try", "triesRoot");
-  push(config.codeRoot, "code", "codeRoot");
-  for (const extra of config.extraCodeRoots ?? []) push(extra, "code", "extraCodeRoots[]");
-  return roots;
+  return scanRoots(configuredRoots(config));
+}
+
+function scanRoots(configured: readonly TypedRoot[]): CatalogRoot[] {
+  const scan = new Map<string, CatalogRoot>();
+  for (const { path, tier } of configured) {
+    if (tier !== "trash") scan.set(path, { path, tier });
+  }
+  return [...scan.values()];
 }
 
 export function computeAggregateState(
@@ -92,6 +90,7 @@ function maxOf(values: readonly (number | null | undefined)[]): number {
 
 export interface BuildCatalogInput {
   readonly roots: readonly CatalogRoot[];
+  readonly topology?: RootTopology;
   readonly protectedRoots?: readonly string[];
   readonly entriesByRoot: ReadonlyMap<string, readonly RawDirEntry[]>;
   readonly snapshot: HostSnapshot | null;
@@ -103,17 +102,17 @@ export interface BuildCatalogInput {
 /** Pure catalog construction from raw scan results and a host snapshot. */
 export function buildCatalog(input: BuildCatalogInput): CatalogSnapshot {
   const snapshot = input.snapshot ?? emptyHostSnapshot(false, ["no host snapshot"]);
-  const codeRootPaths = input.roots.filter((r) => r.tier === "code").map((r) => r.path);
-  const tryRootPaths = input.roots.filter((r) => r.tier === "try").map((r) => r.path);
-  const protectedRoots = input.protectedRoots ?? input.roots.map((r) => r.path);
+  const roots = input.topology?.roots ?? input.roots;
+  const protectedRoots = input.topology?.ancestorProtectedPaths ?? input.protectedRoots ?? roots.map((root) => root.path);
+  const excluded = (path: string) => containsProtectedRoot(path, protectedRoots) || owningTier(path, roots) === "trash";
   const quarantined: RawDirEntry[] = [];
   const groups = new Map<string, GroupedEntry[]>();
 
   for (const root of input.roots) {
     for (const entry of input.entriesByRoot.get(root.path) ?? []) {
       if (entry.name.startsWith(".")) continue;
-      if (containsProtectedRoot(entry.entryPath, protectedRoots)) continue;
-      if (entry.realPath !== null && containsProtectedRoot(entry.realPath, protectedRoots)) continue;
+      if (excluded(entry.entryPath)) continue;
+      if (entry.realPath !== null && excluded(entry.realPath)) continue;
       if (entry.brokenSymlink || entry.realPath === null) {
         quarantined.push(entry);
         continue;
@@ -130,22 +129,21 @@ export function buildCatalog(input: BuildCatalogInput): CatalogSnapshot {
   for (const [realPath, grouped] of groups) {
     const codeEntries = grouped.filter((g) => g.tier === "code");
     const tryEntries = grouped.filter((g) => g.tier === "try");
-    const insideCodeRoot =
-      codeRootPaths.some((root) => isStrictSubpath(root, realPath)) &&
-      !tryRootPaths.some((root) => isStrictSubpath(root, realPath));
-    const tier: ProjectTier = codeEntries.length > 0 || insideCodeRoot ? "code" : "try";
+    const owner = owningTier(realPath, roots);
+    const insideCodeRoot = owner === "code" || (owner === null && codeEntries.length > 0);
+    const tier: ProjectTier = insideCodeRoot ? "code" : "try";
 
     const graduatedAlias = tier === "code" ? tryEntries.find((g) => g.entry.isSymlink) : undefined;
     let primary: GroupedEntry;
     let basename: string;
-    if (codeEntries.length > 0) {
+    if (tier === "code" && codeEntries.length > 0) {
       primary = codeEntries.find((g) => !g.entry.isSymlink) ?? (codeEntries[0] as GroupedEntry);
       basename = primary.entry.name;
     } else if (tier === "code") {
       primary = grouped[0] as GroupedEntry;
       basename = basenamePosix(realPath);
     } else {
-      primary = grouped.find((g) => !g.entry.isSymlink) ?? (grouped[0] as GroupedEntry);
+      primary = tryEntries.find((g) => !g.entry.isSymlink) ?? tryEntries[0] ?? grouped[0];
       basename = primary.entry.name;
     }
     const entryEntry = graduatedAlias ?? primary;
@@ -229,12 +227,12 @@ export interface CatalogServiceDeps {
 export class CatalogService {
   readonly #deps: CatalogServiceDeps;
   readonly #roots: readonly CatalogRoot[];
-  readonly #protectedRoots: readonly string[];
+  readonly #configuredRoots: readonly TypedRoot[];
 
   constructor(deps: CatalogServiceDeps, config: CatalogRootConfig) {
     this.#deps = deps;
-    this.#roots = resolveCatalogRoots(config);
-    this.#protectedRoots = this.#roots.map((root) => root.path).concat(config.trashRoot ?? []);
+    this.#configuredRoots = configuredRoots(config);
+    this.#roots = scanRoots(this.#configuredRoots);
   }
 
   get roots(): readonly CatalogRoot[] {
@@ -254,7 +252,7 @@ export class CatalogService {
     }
     const snapshot = await observeHostSafely(this.#deps.host);
     const resolvedPaths = await resolveSnapshotPaths(this.#deps.fs, snapshot);
-    const protectedRoots = await resolveProtectedRoots(this.#deps.fs, this.#protectedRoots);
-    return buildCatalog({ protectedRoots, roots: this.#roots, entriesByRoot, snapshot, rootErrors, resolvedPaths });
+    const topology = await resolveRootTopology(this.#deps.fs, this.#configuredRoots);
+    return buildCatalog({ topology, roots: this.#roots, entriesByRoot, snapshot, rootErrors, resolvedPaths });
   }
 }

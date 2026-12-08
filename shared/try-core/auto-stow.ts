@@ -15,13 +15,16 @@ import {
   STOW_FENCE_KEY,
   TryCoreError,
   containsProtectedRoot,
-  resolveProtectedRoots,
+  configuredRoots,
+  owningTier,
+  resolveRootTopology,
+  pathVariants,
   describeActivityBlockers,
   errorMessage,
   normalizeRoot,
 } from "./guards.ts";
-import type { LockAcquireOptions } from "./guards.ts";
-import { isAbsolutePosix, isStrictSubpath, normalizePosix } from "./posix-path.ts";
+import type { LockAcquireOptions, RootTopology, TypedRoot } from "./guards.ts";
+import { normalizePosix } from "./posix-path.ts";
 import { collectProjectMembers, resolveSnapshotPaths } from "./session-graph.ts";
 import type { ProjectMembers, ResolvedPathMap } from "./session-graph.ts";
 import type {
@@ -40,6 +43,7 @@ export interface AutoStowEvaluationInput {
   readonly snapshot: HostSnapshot;
   /** Configured triesRoot plus its canonical realpath when different. */
   readonly triesRoots: readonly string[];
+  readonly topology?: RootTopology;
   readonly protectedRoots?: readonly string[];
   readonly nowMs: number;
   readonly idleThresholdMs: number;
@@ -71,12 +75,8 @@ function finiteMax(values: readonly (number | null | undefined)[]): number | nul
   return best;
 }
 
-function insideAnyRoot(path: string, roots: readonly string[]): boolean {
-  return isAbsolutePosix(path) && roots.some((root) => isStrictSubpath(root, path));
-}
-
-function protectsMember(paths: readonly string[], roots: readonly string[], resolved?: ResolvedPathMap): boolean {
-  return paths.some((path) => containsProtectedRoot(path, roots) || containsProtectedRoot(resolved?.get(path) ?? path, roots));
+function isTryPath(path: string, topology: RootTopology): boolean {
+  return owningTier(path, topology.roots) === "try" && !containsProtectedRoot(path, topology.ancestorProtectedPaths);
 }
 
 /** Evaluates one whole project; every blocker is collected independently. */
@@ -94,17 +94,16 @@ export function evaluateProjectStow(members: ProjectMembers, input: AutoStowEval
     block("observation_incomplete", "host observation incomplete (fail closed)");
   }
 
-  if (protectsMember(paths, input.protectedRoots ?? input.triesRoots, input.resolvedPaths)) {
-    block("outside_tries_root", "project or workspace contains a protected root");
-  }
-
-  // Containment: project root and every member workspace must live inside triesRoot.
-  if (project.rootPath === "" || !insideAnyRoot(project.rootPath, input.triesRoots)) {
-    block("outside_tries_root", `project root ${project.rootPath || "<unknown>"} is not inside triesRoot`);
+  const topology = input.topology ?? {
+    roots: input.triesRoots.map((path) => ({ path, tier: "try" as const })),
+    ancestorProtectedPaths: input.protectedRoots ?? input.triesRoots,
+  };
+  if (!isTryPath(project.rootPath, topology)) {
+    block("outside_tries_root", `project root ${project.rootPath || "<unknown>"} is not an eligible try path`);
   }
   for (const ws of workspaces) {
-    if (!insideAnyRoot(ws.cwd, input.triesRoots)) {
-      block("outside_tries_root", `workspace ${ws.workspaceId} cwd ${ws.cwd} is not inside triesRoot`);
+    if (!isTryPath(ws.cwd, topology)) {
+      block("outside_tries_root", `workspace ${ws.workspaceId} cwd ${ws.cwd} is not an eligible try path`);
     }
     if (ws.isPaseoManagedWorktree) {
       block("managed_worktree", `workspace ${ws.workspaceId} is a Paseo-managed worktree`);
@@ -115,8 +114,8 @@ export function evaluateProjectStow(members: ProjectMembers, input: AutoStowEval
       const resolved = input.resolvedPaths.get(path);
       if (resolved === undefined || resolved === null) {
         block("disk_probe_incomplete", `cannot resolve canonical path of ${path}`);
-      } else if (!insideAnyRoot(resolved, input.triesRoots)) {
-        block("outside_tries_root", `${path} resolves outside triesRoot (${resolved})`);
+      } else if (!isTryPath(resolved, topology)) {
+        block("outside_tries_root", `${path} resolves to an ineligible try path (${resolved})`);
       }
     }
   }
@@ -307,14 +306,8 @@ export async function runTwoPhaseStow(
 
 /** Configured triesRoot plus its canonical realpath (best effort). */
 export async function resolveTriesRoots(fs: Pick<FilesystemPort, "realpath">, triesRoot: string): Promise<string[]> {
-  const roots = new Set<string>([normalizePosix(triesRoot)]);
-  try {
-    const real = normalizePosix(await fs.realpath(triesRoot));
-    if (real !== "/") roots.add(real);
-  } catch {
-    // Missing triesRoot: nothing can be inside it anyway.
-  }
-  return [...roots];
+  const paths = await pathVariants(fs, normalizeRoot(triesRoot, "triesRoot"));
+  return [...new Set(paths.filter((path) => path !== "/"))];
 }
 
 export interface AutoStowConfig {
@@ -338,8 +331,7 @@ export class AutoStowService {
   readonly #host: WorkspaceHostPort;
   readonly #fence: AsyncLockRegistry;
   readonly #now: () => number;
-  readonly #triesRoot: string;
-  readonly #protectedRoots: readonly string[];
+  readonly #configuredRoots: readonly TypedRoot[];
   readonly #idleThresholdMs: number;
 
   constructor(deps: AutoStowDeps, config: AutoStowConfig) {
@@ -348,11 +340,7 @@ export class AutoStowService {
     this.#host = deps.host;
     this.#fence = deps.fenceLocks ?? new AsyncLockRegistry();
     this.#now = deps.now ?? (() => Date.now());
-    this.#triesRoot = normalizeRoot(config.triesRoot, "triesRoot");
-    const roots = [this.#triesRoot, ...(config.extraCodeRoots ?? [])];
-    if (config.codeRoot !== undefined) roots.push(config.codeRoot);
-    if (config.trashRoot !== undefined) roots.push(config.trashRoot);
-    this.#protectedRoots = roots;
+    this.#configuredRoots = configuredRoots(config);
     this.#idleThresholdMs = config.idleThresholdMs;
   }
 
@@ -362,16 +350,18 @@ export class AutoStowService {
 
   /** Read-only: realpaths every host path and C6-probes projects inside triesRoot. */
   async #evaluate(snapshot: HostSnapshot, onlyProjectIds?: readonly string[]): Promise<AutoStowReport> {
-    const triesRoots = await resolveTriesRoots(this.#fs, this.#triesRoot);
-    const protectedRoots = await resolveProtectedRoots(this.#fs, this.#protectedRoots);
+    const topology = await resolveRootTopology(this.#fs, this.#configuredRoots);
+    const triesRoots = topology.roots.filter((root) => root.tier === "try").map((root) => root.path);
     const diskProbes = new Map<string, ShallowActivityProbe>();
     const resolvedPaths = await resolveSnapshotPaths(this.#fs, snapshot, triesRoots);
     if (snapshot.observationComplete) {
       const only = onlyProjectIds === undefined ? null : new Set(onlyProjectIds);
       for (const members of collectProjectMembers(snapshot, resolvedPaths)) {
         if (only !== null && !only.has(members.project.projectId)) continue;
-        if (protectsMember(members.paths, protectedRoots, resolvedPaths)) continue;
-        if (!members.paths.every((p) => insideAnyRoot(p, triesRoots))) continue;
+        const eligiblePaths = members.paths.every(
+          (path) => isTryPath(path, topology) && isTryPath(resolvedPaths.get(path) ?? "", topology),
+        );
+        if (!eligiblePaths) continue;
         for (const path of members.paths) {
           if (diskProbes.has(path)) continue;
           try {
@@ -385,7 +375,7 @@ export class AutoStowService {
     return evaluateAutoStow({
       snapshot,
       triesRoots,
-      protectedRoots,
+      topology,
       nowMs: this.#now(),
       idleThresholdMs: this.#idleThresholdMs,
       diskProbes,

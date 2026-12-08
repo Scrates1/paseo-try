@@ -16,6 +16,7 @@ import {
 } from "./posix-path.ts";
 import type {
   AutoStowBlockReason,
+  CatalogRootConfig,
   FilesystemPort,
   HostProjectRecord,
   HostSnapshot,
@@ -245,20 +246,82 @@ async function projectedRealpath(fs: Pick<FilesystemPort, "realpath">, path: str
   return path;
 }
 
-/** Include the leaf's own location as well as its referent when it is a link. */
-export async function pathVariants(fs: Pick<FilesystemPort, "realpath">, path: string): Promise<string[]> {
+/** Keep the leaf's physical location even when its referent is missing. */
+export async function pathVariants(
+  fs: Pick<FilesystemPort, "realpath">,
+  path: string,
+): Promise<[raw: string, location: string, realPath: string] | [raw: string, location: string]> {
   const parent = await projectedRealpath(fs, dirnamePosix(path));
   const location = joinPosix(parent, basenamePosix(path));
   try {
-    return [path, location, normalizePosix(await fs.realpath(location))];
+    return [path, location, normalizePosix(await fs.realpath(path))];
   } catch {
     return [path, location];
   }
 }
 
+export interface TypedRoot {
+  readonly path: string;
+  readonly tier: "try" | "code" | "trash";
+}
+
+export interface RootTopology {
+  /** Only complete configured roots and their equivalent paths can own descendants. */
+  readonly roots: readonly TypedRoot[];
+  /** Includes the locations of symlinks traversed on the way to a root. */
+  readonly ancestorProtectedPaths: readonly string[];
+}
+
+export function configuredRoots(config: Partial<CatalogRootConfig> & { triesRoot: string }): TypedRoot[] {
+  const roots: TypedRoot[] = [{ tier: "try", path: normalizeRoot(config.triesRoot, "triesRoot") }];
+  if (config.codeRoot !== undefined) roots.push({ tier: "code", path: normalizeRoot(config.codeRoot, "codeRoot") });
+  for (const path of config.extraCodeRoots ?? []) roots.push({ tier: "code", path: normalizeRoot(path, "extraCodeRoots[]") });
+  if (config.trashRoot !== undefined) roots.push({ tier: "trash", path: normalizeRoot(config.trashRoot, "trashRoot") });
+  return roots;
+}
+
+export async function resolveRootTopology(
+  fs: Pick<FilesystemPort, "realpath">,
+  configured: readonly TypedRoot[],
+): Promise<RootTopology> {
+  const prefixes = new Map<string, string[]>();
+  const ancestors = new Set<string>();
+  const roots: TypedRoot[] = [];
+  for (const root of configured) {
+    let prefix = "/";
+    for (const segment of root.path.slice(1).split("/")) {
+      prefix = joinPosix(prefix, segment);
+      if (prefixes.has(prefix)) continue;
+      const variants = await pathVariants(fs, prefix);
+      prefixes.set(prefix, variants);
+      for (const path of variants) ancestors.add(path);
+    }
+    for (const path of new Set(prefixes.get(root.path))) roots.push({ path, tier: root.tier });
+  }
+  return { roots, ancestorProtectedPaths: [...ancestors] };
+}
+
+const ROOT_PRIORITY = { try: 0, code: 1, trash: 2 } as const;
+
+/** All matching roots are strict prefixes of one path, so length orders them by depth. */
+export function owningTier(path: string, roots: readonly TypedRoot[]): TypedRoot["tier"] | null {
+  let best: TypedRoot | null = null;
+  for (const root of roots) {
+    if (!isStrictSubpath(root.path, path)) continue;
+    if (
+      best === null ||
+      root.path.length > best.path.length ||
+      (root.path.length === best.path.length && ROOT_PRIORITY[root.tier] > ROOT_PRIORITY[best.tier])
+    ) {
+      best = root;
+    }
+  }
+  return best?.tier ?? null;
+}
+
 export async function resolveProtectedRoots(fs: Pick<FilesystemPort, "realpath">, roots: readonly string[]): Promise<string[]> {
-  const variants = await Promise.all(roots.map((root) => pathVariants(fs, normalizeRoot(root, "protected root"))));
-  return [...new Set(variants.flat())];
+  const configured = roots.map((root) => ({ path: normalizeRoot(root, "protected root"), tier: "try" as const }));
+  return [...(await resolveRootTopology(fs, configured)).ancestorProtectedPaths];
 }
 
 export function containsProtectedRoot(path: string, protectedRoots: readonly string[]): boolean {

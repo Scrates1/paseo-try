@@ -9,9 +9,9 @@
  * sub-directories can never be moved, trashed, deleted or unlinked.
  */
 
-import { evaluateAutoStow, resolveTriesRoots, runTwoPhaseStow } from "./auto-stow.ts";
+import { evaluateAutoStow, runTwoPhaseStow } from "./auto-stow.ts";
 import type { StowEvaluator } from "./auto-stow.ts";
-import { observeHostSafely, resolveCatalogRoots } from "./catalog-service.ts";
+import { observeHostSafely } from "./catalog-service.ts";
 import {
   AsyncLockRegistry,
   STOW_FENCE_KEY,
@@ -21,21 +21,22 @@ import {
   assertNoActiveSessions,
   assertObservationComplete,
   assertValidEntryName,
+  configuredRoots,
   containsProtectedRoot,
   describeActivityBlockers,
   errorMessage,
   isTryCoreError,
   normalizeRoot,
   pathVariants,
-  resolveProtectedRoots,
+  owningTier,
+  resolveRootTopology,
 } from "./guards.ts";
-import type { TryErrorCode } from "./guards.ts";
+import type { TypedRoot, TryErrorCode } from "./guards.ts";
 import { parseRemote } from "./intent-parser.ts";
 import { formatDatePrefix, resolveUniqueNameAsync, slugify, stripDatePrefix } from "./naming.ts";
 import {
   basenamePosix,
   dirnamePosix,
-  hasControlChars,
   isAbsolutePosix,
   joinPosix,
   normalizePosix,
@@ -140,6 +141,7 @@ export class LifecycleService {
   readonly #triesRoot: string;
   readonly #codeRoot: string;
   readonly #roots: readonly string[];
+  readonly #configuredRoots: readonly TypedRoot[];
   readonly #trashRoot: string;
   readonly #autoGitInit: boolean;
   readonly #leaveSymlink: boolean;
@@ -154,8 +156,8 @@ export class LifecycleService {
       throw new TryCoreError("ERR_INVALID_INPUT", "stowFenceLocks must be a registry separate from locks");
     }
     this.#now = deps.now ?? (() => Date.now());
-    const roots = resolveCatalogRoots(config);
-    this.#roots = roots.map((r) => r.path);
+    this.#configuredRoots = configuredRoots(config);
+    this.#roots = [...new Set(this.#configuredRoots.filter((r) => r.tier !== "trash").map((r) => r.path))];
     this.#triesRoot = normalizeRoot(config.triesRoot, "triesRoot");
     this.#codeRoot = normalizeRoot(config.codeRoot, "codeRoot");
     this.#trashRoot = normalizeRoot(config.trashRoot, "trashRoot");
@@ -177,27 +179,25 @@ export class LifecycleService {
 
   /** Configured roots plus canonical realpaths (missing roots keep their configured path). */
   async #rootSets(base: readonly string[] = this.#roots): Promise<RootSets> {
-    const real: string[] = [];
+    const real = new Set<string>();
+    const all = new Set<string>();
     for (const root of base) {
-      try {
-        real.push(normalizePosix(await this.#fs.realpath(root)));
-      } catch {
-        real.push(root);
-      }
+      const variants = await pathVariants(this.#fs, root);
+      for (const path of variants) all.add(path);
+      // The last variant is the realpath, or the projected location for a missing root.
+      real.add(variants[variants.length - 1]);
     }
-    const cleanReal = [...new Set(real)].filter((r) => r !== "/");
-    return { all: [...new Set([...base, ...cleanReal])].filter((r) => r !== "/"), real: cleanReal };
+    real.delete("/");
+    all.delete("/");
+    return { all: [...all], real: [...real] };
   }
 
-  #protectedRoots(): Promise<string[]> {
-    return resolveProtectedRoots(this.#fs, [...this.#roots, this.#trashRoot]);
-  }
-
-  async #assertUnprotected(label: string, path: string): Promise<void> {
-    const protectedRoots = await this.#protectedRoots();
-    const variants = await pathVariants(this.#fs, path);
-    if (variants.some((variant) => containsProtectedRoot(variant, protectedRoots))) {
-      throw new TryCoreError("ERR_PATH_OUTSIDE_SANDBOX", `${label} contains a protected root: ${path}`);
+  async #assertUnprotected(label: string, path: string, variants?: readonly string[]): Promise<void> {
+    const topology = await resolveRootTopology(this.#fs, this.#configuredRoots);
+    for (const variant of variants ?? await pathVariants(this.#fs, path)) {
+      if (containsProtectedRoot(variant, topology.ancestorProtectedPaths) || owningTier(variant, topology.roots) === "trash") {
+        throw new TryCoreError("ERR_PATH_OUTSIDE_SANDBOX", `${label} is protected or belongs to trash: ${variant}`);
+      }
     }
   }
 
@@ -223,13 +223,12 @@ export class LifecycleService {
       );
     }
     const location = joinPosix(realParent, basenamePosix(entryPath));
-    await this.#assertUnprotected(label, entryPath);
+    const realPath = await this.#realpathOr(location);
+    await this.#assertUnprotected(label, entryPath, [entryPath, location, realPath ?? location]);
     let info: LstatInfo;
-    let realPath: string | null;
     if (leaf === "dir") {
       info = await assertLeafNotSymlink(this.#fs, location, label);
       if (!info.isDirectory) throw new TryCoreError("ERR_NOT_A_DIRECTORY", `${label} is not a directory: ${location}`);
-      realPath = await this.#realpathOr(location);
       if (realPath !== location) {
         throw new TryCoreError("ERR_PATH_OUTSIDE_SANDBOX", `${label} resolves unexpectedly (${String(realPath)})`);
       }
@@ -240,7 +239,6 @@ export class LifecycleService {
       if (leaf === "symlink" && !info.isSymlink) {
         throw new TryCoreError("ERR_NOT_A_SYMLINK", `${label} only removes symlinks: ${location}`);
       }
-      realPath = info.isSymlink ? await this.#realpathOr(location) : location;
       if (leaf === "any" && realPath !== null && realPath !== location) {
         const allReal = (await this.#rootSets()).real;
         if (!allReal.includes(dirnamePosix(realPath))) {
@@ -268,15 +266,12 @@ export class LifecycleService {
   async #resolveCanonicalDir(targetPath: string, label: string): Promise<CanonicalDir> {
     const roots = (await this.#rootSets()).all;
     const entryPath = assertInsideRoots(targetPath, roots, label);
-    await this.#assertUnprotected(label, entryPath);
+    const variants = await pathVariants(this.#fs, entryPath);
+    await this.#assertUnprotected(label, entryPath, variants);
     const lst = await this.#fs.lstatEntry(entryPath);
     if (lst === null) throw new TryCoreError("ERR_NOT_FOUND", `${label} does not exist: ${entryPath}`);
-    let realPath: string;
-    try {
-      realPath = normalizePosix(await this.#fs.realpath(entryPath));
-    } catch (error) {
-      throw new TryCoreError("ERR_BROKEN_SYMLINK", `${label} cannot be resolved: ${errorMessage(error)}`);
-    }
+    const [, , realPath] = variants;
+    if (realPath === undefined) throw new TryCoreError("ERR_BROKEN_SYMLINK", `${label} cannot be resolved: ${entryPath}`);
     assertInsideRoots(realPath, roots, `${label} (resolved)`);
     const info = await this.#fs.lstatEntry(realPath);
     if (info === null) throw new TryCoreError("ERR_BROKEN_SYMLINK", `${label} target vanished: ${realPath}`);
@@ -466,14 +461,8 @@ export class LifecycleService {
       OpenOptions,
   ): Promise<OpenResult> {
     const url = input.remoteUrl;
-    if (
-      typeof url !== "string" ||
-      url.length === 0 ||
-      url.startsWith("-") ||
-      /\s/.test(url) ||
-      hasControlChars(url) ||
-      parseRemote(url) === null
-    ) {
+    const parsed = typeof url === "string" && !/\s/.test(url) ? parseRemote(url) : null;
+    if (parsed === null) {
       throw new TryCoreError("ERR_INVALID_INPUT", `Unsupported remote URL: ${JSON.stringify(url)}`);
     }
     if (input.prNumber !== undefined && (!Number.isInteger(input.prNumber) || input.prNumber <= 0)) {
@@ -486,7 +475,7 @@ export class LifecycleService {
       const target = assertInsideRoots(joinPosix(this.#triesRoot, name), [this.#triesRoot], "clone target");
       await this.#assertUnprotected("clone target", target);
       await this.#git.cloneRepository({
-        remoteUrl: url,
+        remoteUrl: parsed.remoteUrl,
         targetDir: target,
         ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
       });
@@ -758,7 +747,9 @@ export class LifecycleService {
    */
   async #unlinkAlias(targetPath: string): Promise<{ outcome: "unlinked" }> {
     const link = await this.#locateDirectChild(targetPath, "unlink_alias", [this.#triesRoot], "symlink");
-    const anchors = [...new Set([link.location, link.entryPath])];
+    const triesRootVariants = await pathVariants(this.#fs, this.#triesRoot);
+    const name = basenamePosix(link.location);
+    const anchors = [...new Set([link.entryPath, link.location, ...triesRootVariants.map((root) => joinPosix(root, name))])];
     const snapshot = await this.#observeComplete("unlink_alias");
     const resolved = await resolveSnapshotPaths(this.#fs, snapshot, anchors);
     const closure = collectSessionClosure(snapshot, anchors, resolved, { rawAnchors: true });
@@ -808,13 +799,24 @@ export class LifecycleService {
    */
   async #manualStow(targetPath: string): Promise<{ outcome: "stowed" }> {
     const target = await this.#locateDirectChild(targetPath, "stow", this.#roots, "any");
-    const anchors =
-      target.realPath === null
-        ? [...new Set([target.location, target.entryPath])]
-        : await this.#aliasPathsFor([target.location, target.entryPath], target.realPath);
+    const topology = await resolveRootTopology(this.#fs, this.#configuredRoots);
+    if (
+      target.realPath === null ||
+      [target.entryPath, target.location, target.realPath].some((path) => owningTier(path, topology.roots) !== "try")
+    ) {
+      throw new TryCoreError("ERR_PATH_OUTSIDE_SANDBOX", `stow target does not belong to triesRoot: ${targetPath}`);
+    }
+    const anchors = await this.#aliasPathsFor([target.location, target.entryPath], target.realPath);
     const snapshot = await this.#observeComplete("stow");
     const resolved = await resolveSnapshotPaths(this.#fs, snapshot, anchors);
     const closure = collectSessionClosure(snapshot, anchors, resolved);
+    const memberPaths = [...closure.projects.map((p) => p.rootPath), ...closure.workspaces.map((w) => w.cwd)];
+    for (const path of anchorKeys(memberPaths, resolved)) {
+      const owner = owningTier(path, topology.roots);
+      if (owner === "code" || owner === "trash") {
+        throw new TryCoreError("ERR_PATH_OUTSIDE_SANDBOX", `outside_tries_root: stow member ${path} belongs to ${owner}`);
+      }
+    }
     const agentBlockers = describeActivityBlockers([], closure.agents);
     if (closure.projectIds.length === 0) {
       if (agentBlockers.length > 0) {
@@ -827,16 +829,15 @@ export class LifecycleService {
       return { outcome: "stowed" };
     }
 
-    const triesRoots = await resolveTriesRoots(this.#fs, this.#triesRoot);
     const evaluate: StowEvaluator = async (snap, only) =>
       evaluateAutoStow({
         snapshot: snap,
-        triesRoots,
-        protectedRoots: await this.#protectedRoots(),
+        triesRoots: [this.#triesRoot],
+        topology: await resolveRootTopology(this.#fs, this.#configuredRoots),
         nowMs: this.#now(),
         idleThresholdMs: 1,
         diskProbes: new Map(),
-        resolvedPaths: await resolveSnapshotPaths(this.#fs, snap, triesRoots),
+        resolvedPaths: await resolveSnapshotPaths(this.#fs, snap),
         mode: "manual",
         ...(only !== undefined ? { onlyProjectIds: only } : {}),
       });

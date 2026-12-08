@@ -457,3 +457,42 @@ describe("regression B2: whole projectId with an external managed worktree", () 
     assert.deepEqual(hostMutations(host), []);
   });
 });
+
+describe("stow ownership under nested and overlapping roots", () => {
+  it("requires both paths of every project and workspace to belong to the try root", async () => {
+    const fs = new MemoryFs();
+    const host = new FakeHost();
+    const code = `${TRIES}/code`;
+    const extra = `${TRIES}/extra`;
+    const trash = `${TRIES}/trash`;
+    const alias = `${TRIES}/2026-11-01-my-app`;
+    for (const dir of [code, extra, trash]) fs.addDir(`${dir}/my-app`);
+    fs.addDir(ROOT);
+    fs.addDir(`${TRIES}/safe`);
+    fs.addSymlink(alias, `${code}/my-app`);
+    fs.addSymlink(`${code}/outgoing`, ROOT);
+    const paths = [`${code}/my-app`, `${extra}/my-app`, `${trash}/my-app`, alias, `${code}/outgoing`, ROOT];
+    host.projects = [...paths.map((path) => makeProject(path, path)), makeProject("safe", `${TRIES}/safe`)];
+    host.workspaces = [makeWorkspace({ projectId: ROOT, workspaceId: "sibling", cwd: alias })];
+    const svc = new AutoStowService({ fs, host, now: () => NOW }, {
+      triesRoot: TRIES, codeRoot: code, extraCodeRoots: [extra], trashRoot: trash, idleThresholdMs: THRESHOLD,
+    });
+    const report = await svc.computeCandidates();
+    assert.deepEqual(report.candidates.map((p) => p.projectId), ["safe"]);
+    for (const id of paths) assert.ok(reasonsOf(report, id).includes("outside_tries_root"), id);
+    const result = await svc.stowProjects(paths);
+    assert.deepEqual(result.stowedProjectIds, []);
+    assert.equal(result.skipped.length, paths.length);
+    assert.deepEqual(hostMutations(host), []);
+  });
+
+  it("uses code over try for equally deep roots reached through different names", async () => {
+    const fs = new MemoryFs();
+    fs.addDir(ROOT);
+    fs.addSymlink(CODE, TRIES);
+    const host = new FakeHost();
+    host.projects = [makeProject("app", ROOT)];
+    const svc = new AutoStowService({ fs, host }, { triesRoot: TRIES, codeRoot: CODE, idleThresholdMs: 1 });
+    assert.ok(reasonsOf(await svc.computeCandidates(), "app").includes("outside_tries_root"));
+  });
+});
