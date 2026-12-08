@@ -9,7 +9,8 @@ function codeOf(error: unknown) {
 }
 
 function missing(error: unknown) {
-  return codeOf(error) === "ENOENT" || codeOf(error) === "ENOTDIR";
+  const code = codeOf(error);
+  return code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP";
 }
 
 async function ifPresent<T>(read: Promise<T>): Promise<T | null> {
@@ -51,18 +52,23 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
     const sample = async (file: string, optional = false) => {
       probedCount++;
       try {
-        const stat = await fs.lstat(file);
+        const stat = file === path ? await fs.stat(file) : await fs.lstat(file);
         maxMtimeMs = Math.max(maxMtimeMs ?? -Infinity, stat.mtimeMs);
         return stat;
       } catch (error) {
-        if (!optional || !missing(error)) complete = false;
+        if (!optional || !missing(error) || codeOf(error) === "ELOOP") complete = false;
         return null;
       }
     };
-    await sample(path);
-    for (const name of ["index", "HEAD", "FETCH_HEAD"]) await sample(join(path, ".git", name), true);
+    if (!(await sample(path))?.isDirectory()) return { path, maxMtimeMs, complete: false, probedCount };
     const dirs = [path];
     try {
+      // Never traverse a nested .git symlink to probe metadata outside the directory.
+      const marker = await ifPresent(fs.lstat(join(path, ".git")));
+      if (marker?.isSymbolicLink()) complete = false;
+      if (marker?.isDirectory()) {
+        for (const name of ["index", "HEAD", "FETCH_HEAD"]) await sample(join(path, ".git", name), true);
+      }
       for (const dir of dirs) {
         if (children >= 64) break;
         for (const name of await fs.readdir(dir)) {
@@ -133,18 +139,38 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
       isWorktree: false, isDirty: null, mainRepoRoot: null, worktreeCount: 0 };
     if (!marker.isDirectory() && !marker.isFile()) return unsupported;
     const run = (...args: string[]) => git(["-C", dir, ...args]);
-    const revPath = async (flag: string) => this.realpath((await run("rev-parse", "--path-format=absolute", flag)).replace(/\n$/, ""));
-    if (await revPath("--show-toplevel") !== await this.realpath(dir)) return unsupported;
-    if (await this.lexists(join(dir, ".gitmodules")) || (await run("rev-parse", "--show-superproject-working-tree")).trim()) return unsupported;
-    const listing = await run("worktree", "list", "--porcelain", "-z");
-    const roots = listing.split("\0\0").map(record => record.split("\0")[0])
-      .filter(line => line.startsWith("worktree ")).map(line => line.slice(9));
-    if (!roots.length) return unsupported;
-    const linked = await revPath("--git-dir") !== await revPath("--git-common-dir");
-    if (!linked && !marker.isDirectory()) return unsupported;
-    return { kind: linked ? "linked_worktree" : roots.length > 1 ? "repo_with_linked_worktrees" : "standalone_repo",
-      isRepo: true, isWorktree: linked, isDirty: (await run("status", "--porcelain", "--untracked-files=normal")).length > 0,
-      mainRepoRoot: linked ? await this.realpath(roots[0]) : null, worktreeCount: roots.length };
+    const revPath = async (flag: string) => {
+      const path = (await run("rev-parse", "--path-format=absolute", flag)).replace(/\n$/, "");
+      return ifPresent(this.realpath(path));
+    };
+
+    let fallback = unsupported;
+    try {
+      if (await revPath("--show-toplevel") !== await this.realpath(dir)) return unsupported;
+      if (await this.lexists(join(dir, ".gitmodules")) || (await run("rev-parse", "--show-superproject-working-tree")).trim()) return unsupported;
+      const listing = await run("worktree", "list", "--porcelain", "-z");
+      const roots = listing.split("\0\0").map(record => record.split("\0")[0])
+        .filter(line => line.startsWith("worktree ")).map(line => line.slice(9));
+      if (!roots.length) return unsupported;
+      const gitDir = await revPath("--git-dir");
+      const commonDir = await revPath("--git-common-dir");
+      if (!gitDir || !commonDir) return unsupported;
+      const linked = gitDir !== commonDir;
+      if (!linked && !marker.isDirectory()) return unsupported;
+      const mainRepoRoot = linked ? await ifPresent(this.realpath(roots[0])) : null;
+      if (linked && !mainRepoRoot) return unsupported;
+      const kind = linked ? "linked_worktree" : roots.length > 1 ? "repo_with_linked_worktrees" : "standalone_repo";
+      const layout: GitLayoutInspection = { kind, isRepo: true, isWorktree: linked, mainRepoRoot,
+        worktreeCount: roots.length, isDirty: null };
+      // A broken index cannot remove the protection on a known main repository.
+      if (kind === "repo_with_linked_worktrees") fallback = layout;
+      return { ...layout, isDirty: (await run("status", "--porcelain", "--untracked-files=normal")).length > 0 };
+    } catch (error) {
+      // Git ran but could not interpret its metadata. Spawn and I/O failures
+      // still propagate so forceDirty cannot bypass a missing inspection tool.
+      if (typeof codeOf(error) === "number") return fallback;
+      throw error;
+    }
   }
 
   async initRepository(dir: string) { await git(["-C", this.expand(dir), "init"]); }
