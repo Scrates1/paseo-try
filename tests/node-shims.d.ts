@@ -92,6 +92,7 @@ declare module "node:fs/promises" {
   export function realpath(path: string): Promise<string>;
   export function rename(from: string, to: string): Promise<void>;
   export function utimes(path: string, atime: number, mtime: number): Promise<void>;
+  export const lutimes: typeof utimes;
   export function symlink(target: string, link: string): Promise<void>;
   export function unlink(path: string): Promise<void>;
   export function rmdir(path: string): Promise<void>;

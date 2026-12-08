@@ -85,7 +85,7 @@ export default function contribute(server: PluginServerContext, options: HostOpt
     const opts = { spawnAgent: input.spawnAgent ? { providerModel: config.shiftEnterAgentProfile } : undefined };
     switch (input.action) {
       case "open": return lifecycle.openExisting({ path: input.targetPath, ...opts });
-      case "create": return lifecycle.createNewTry({ query: input.query, ...opts });
+      case "create": return lifecycle.createNewTry({ query: input.query ?? "untitled", ...opts });
       case "cut_worktree": return lifecycle.cutWorktree({ ...input, ...opts });
       case "clone":
       case "checkout_pr": {
@@ -107,7 +107,10 @@ export default function contribute(server: PluginServerContext, options: HostOpt
   });
   server.handle(tryCleanupRpc, async (input, ctx) => {
     bindRuntime(ctx.paseo);
-    return tryCleanupRpc.output.parse(await (await services(ctx.paseo)).lifecycle.cleanupEntries(input));
+    const { lifecycle } = await services(ctx.paseo);
+    const result = await lifecycle.cleanupEntries(input);
+    if (input.mode === "stow") await scheduler.refresh();
+    return tryCleanupRpc.output.parse(result);
   });
   server.handle(trySweepNowRpc, async ({ dryRun = true, projectIds }, ctx) => {
     bindRuntime(ctx.paseo);
@@ -117,9 +120,10 @@ export default function contribute(server: PluginServerContext, options: HostOpt
     const candidates = report.candidates.filter(plan => !selected || selected.has(plan.projectId));
     const decisions = report.decisions.filter(d => !selected || selected.has(d.projectId));
     // An explicit stow rechecks eligibility under the dedicated fence.
-    const execution = dryRun === false
-      ? await sweep.stowProjects(report.observationComplete ? projectIds ?? candidates.map(p => p.projectId) : [])
+    const execution = dryRun === false && report.observationComplete
+      ? await sweep.stowProjects(projectIds ?? candidates.map(p => p.projectId))
       : null;
+    if (execution) await scheduler.refresh();
     return trySweepNowRpc.output.parse({ dryRun, observationComplete: report.observationComplete, candidates, decisions, execution });
   });
   return () => { scheduler.close(); for (const remove of hooks) remove(); };

@@ -26,7 +26,7 @@ function workspace(cwd: string) {
     workspaceKind: "directory" as const, status: "done" as const, archivingAt: null, activityAt: old, statusEnteredAt: old, scripts: [] };
 }
 type Api = PaseoRuntimeApi;
-function harness(root: string, intervalMs?: number) {
+function harness(root: string, intervalMs?: number, setup = contribute) {
   const triesRoot = join(root, "tries"), codeRoot = join(root, "code"), trashRoot = join(root, "trash");
   const values = trySettings.schema.parse({ triesRoot, codeRoot, trashRoot, extraCodeRoots: [], autoGitInit: false });
   const calls: string[] = [];
@@ -50,12 +50,16 @@ function harness(root: string, intervalMs?: number) {
     config: { get: async () => ({ config: { agentProfiles: [{ id: "default", provider: "mock", model: "model" }] } }) },
     providers: { snapshot: async () => ({ entries: [] }) },
   };
+  const settingsIds: string[] = [];
   const server: PluginServerContext = {
-    registerSettings: def => ({ read: async () => ({ status: "ready", values: def.schema.parse(values) }) }),
+    registerSettings(def) {
+      settingsIds.push(def.id);
+      return { read: async () => ({ status: "ready", values: def.schema.parse(values) }) };
+    },
     addHook(name, fn) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle(contract, fn) { handlers.set(contract.name, async value => contract.output.parse(await fn(contract.input.parse(value), { paseo: api }))); },
   };
-  const close = contribute(server, { home: root, paseoHome: root, paseoBin: join(root, "mock-cli"), intervalMs,
+  const close = setup(server, { home: root, paseoHome: root, paseoBin: join(root, "mock-cli"), intervalMs,
     runCli: async (_bin, args) => { calls.push(args.join(" ")); } });
   function hook(name: string, signal = AbortSignal.timeout(1000)) {
     const handler = hooks.get(name);
@@ -67,7 +71,7 @@ function harness(root: string, intervalMs?: number) {
     assert.ok(handler);
     return contract.output.parse(await handler(input));
   }
-  return { invoke, api, calls, close, hook, root, triesRoot, codeRoot, trashRoot, values, observations: () => observations };
+  return { invoke, api, calls, close, hook, hooks, handlers, settingsIds, root, triesRoot, codeRoot, trashRoot, values, observations: () => observations };
 }
 type Harness = ReturnType<typeof harness>;
 async function plugin(testCase: (h: Harness) => Promise<void>, intervalMs?: number) {
@@ -138,6 +142,11 @@ test("looping and dangling children are quarantined and an occupied graduate tar
   await fs.symlink("loop", join(h.triesRoot, "loop"));
   registered(h, src);
   const fsPort = new NodeFsGitAdapter(h.root);
+  assert.equal(await fsPort.exists("~/tries/loop"), false);
+  assert.equal(await fsPort.lexists("~/tries/loop"), true);
+  assert.ok((await fsPort.lstatEntry("~/tries/loop"))?.isSymlink);
+  assert.equal(await fsPort.lexists("~/tries/loop/child"), false);
+  assert.equal(await fsPort.lstatEntry("~/tries/loop/child"), null);
   assert.equal(await fsPort.lexists("~/code/taken"), true);
   assert.equal(await fsPort.exists("~/code/taken"), false);
   for (const [root, name] of [[h.triesRoot, "loop"], [h.codeRoot, "taken"]]) {
@@ -325,6 +334,27 @@ test("real Paseo compiler builds a standalone server bundle without local depend
   const result = await compileDirectoryPlugin(copy, "0.15.2");
   assert.equal(result.manifest.id, "paseo-try");
   assert.ok(result.serverBundle?.length > 0);
+  const { evaluateBundle } = await import(join(modules, "@getpaseo/server/dist/server/server/plugins/bundle-evaluator.js"));
+  const { pluginHookRegistry } = await import(join(modules, "@getpaseo/plugin/dist/server/lifecycle.js"));
+  const setup = evaluateBundle(result.serverBundle);
+  const h = harness(root, 5, setup);
+  assert.equal(typeof h.close, "function");
+  try {
+    assert.deepEqual(h.settingsIds, ["try"]);
+    assert.deepEqual([...h.handlers.keys()].sort(), [
+      "try.catalog.query", "try.intent.execute", "try.lifecycle.cleanup", "try.lifecycle.graduate",
+      "try.lifecycle.rename", "try.sweeper.run",
+    ]);
+    assert.deepEqual([...h.hooks.keys()].sort(), ["agent.create.before", "agent.open.before", "workspace.create.before"]);
+    for (const name of h.hooks.keys()) assert.equal(pluginHookRegistry[name].waits, true);
+    await h.hook("agent.open.before");
+    for (let i = 0; h.observations() === 0 && i < 50; i++) await delay(10);
+    assert.ok(h.observations() > 0);
+  } finally { h.close(); }
+  assert.equal(h.hooks.size, 0);
+  const stoppedAt = h.observations();
+  await delay(30);
+  assert.equal(h.observations(), stoppedAt);
 }));
 test("clone and PR checkout execute against an isolated Git remote, then trash preserves the clone", () => plugin(async h => {
   const origin = join(h.root, "origin");
@@ -374,3 +404,154 @@ test("disabled background discovery avoids host reads and plugin cleanup stops f
   assert.equal(h.observations(), finalCount);
   assert.deepEqual(h.calls, []);
 }, 5));
+
+test("missing and empty create queries open dated untitled tries", () => plugin(async h => {
+  for (const input of [{ action: "create" }, { action: "create", query: "" }]) {
+    const result = await h.invoke(rpc.tryExecuteIntentRpc, input);
+    assert.match(result.cwd.slice(h.triesRoot.length), /^\/\d{4}-\d{2}-\d{2}-untitled(?:-2)?$/);
+    assert.ok(result.createdNew && (await fs.stat(result.cwd)).isDirectory());
+  }
+}));
+
+test("a missing project listing returns an incomplete sweep decision and skips execution", () => plugin(async h => {
+  let attempts = 0;
+  h.api.projects.list = async () => { attempts++; throw new Error("project listing unavailable"); };
+  h.api.workspaces.list = async () => ({ entries: [workspace(h.triesRoot)], pageInfo: done });
+  for (const dryRun of [true, false]) {
+    const report = await h.invoke(rpc.trySweepNowRpc, { dryRun });
+    assert.equal(report.observationComplete, false);
+    assert.deepEqual(report.candidates, []);
+    assert.equal(report.decisions[0].projectRootPath, "");
+    assert.ok(report.decisions[0].reasons.includes("observation_incomplete"));
+    assert.equal(report.execution, null);
+  }
+  assert.equal(attempts, 2);
+  assert.deepEqual(h.calls, []);
+}));
+
+test("a probe follows the root alias and blocks stow after the target directory changes", () => plugin(async h => {
+  const real = join(h.triesRoot, "real"), alias = join(h.triesRoot, "alias");
+  await fs.mkdir(real);
+  await fs.symlink(real, alias);
+  await fs.lutimes(alias, 1, 1);
+  await fs.utimes(real, 1, 1);
+  registered(h, alias);
+  const adapter = new NodeFsGitAdapter(h.root);
+  assert.equal((await h.invoke(rpc.trySweepNowRpc, {})).candidates.length, 1);
+  const now = Math.floor(Date.now() / 1000);
+  await fs.utimes(real, now, now);
+  const probe = await adapter.probeShallowActivity(alias);
+  assert.ok(probe.complete);
+  assert.equal(probe.maxMtimeMs, now * 1000);
+  const sweep = await h.invoke(rpc.trySweepNowRpc, { dryRun: false });
+  assert.equal(sweep.candidates.length, 0);
+  assert.ok(sweep.decisions[0].reasons.includes("recently_active"));
+  assert.deepEqual(h.calls, []);
+  await fs.rmdir(real);
+  assert.equal((await adapter.probeShallowActivity(alias)).complete, false);
+  await fs.symlink(alias, real);
+  assert.equal((await adapter.probeShallowActivity(alias)).complete, false);
+}));
+
+test("orphaned worktrees and damaged Git markers require forced cleanup and reject moves", () => plugin(async h => {
+  const main = join(h.root, "main"), orphan = join(h.triesRoot, "orphan"), damaged = join(h.triesRoot, "damaged");
+  await fs.mkdir(main);
+  initRepo(main);
+  const adapter = new NodeFsGitAdapter(h.root);
+  await adapter.addWorktree({ repoDir: main, targetDir: orphan, branchName: "topic" });
+  await fs.rm(main, { recursive: true });
+  await fs.mkdir(damaged);
+  await fs.writeFile(join(damaged, ".git"), "invalid git marker");
+  for (const path of [orphan, damaged]) {
+    await fs.writeFile(join(path, "uncommitted"), "keep this");
+    assert.deepEqual(await adapter.inspectLayout(path), { kind: "submodule_or_unsupported", isRepo: true,
+      isWorktree: false, isDirty: null, mainRepoRoot: null, worktreeCount: 0 });
+    await assert.rejects(h.invoke(rpc.tryGraduateRpc, { sourcePath: path, targetName: "moved" }), { code: "ERR_UNSUPPORTED_GIT_LAYOUT" });
+    await assert.rejects(h.invoke(rpc.tryRenameRpc, { targetPath: path, newBasename: "renamed" }), { code: "ERR_UNSUPPORTED_GIT_LAYOUT" });
+    const cleanup = (forceDirty: boolean) => h.invoke(rpc.tryCleanupRpc, { targetPaths: [path], mode: "trash", forceDirty });
+    const blocked = await cleanup(false);
+    assert.equal(blocked.blocked[0].code, "ERR_DIRTY_WORKTREE");
+    assert.deepEqual(blocked.processed, []);
+    const forced = await cleanup(true);
+    assert.deepEqual(forced.blocked, []);
+    const moved = forced.processed[0];
+    assert.ok(moved.outcome === "trashed" && moved.trashedTo);
+    assert.equal(await fs.readFile(join(moved.trashedTo, "uncommitted"), "utf8"), "keep this");
+    assert.equal(await adapter.lexists(path), false);
+  }
+}));
+
+for (const mode of ["sweep", "cleanup"] as const) {
+  test(mode + " refreshes the cached count before returning", () => plugin(async h => {
+    const dir = join(h.triesRoot, "idle");
+    await fs.mkdir(dir);
+    await fs.utimes(dir, 1, 1);
+    const remaining = join(h.triesRoot, "other");
+    await fs.mkdir(remaining);
+    await fs.utimes(remaining, 1, 1);
+    registered(h, dir);
+    const list = h.api.projects.list;
+    const other = { projectId: "other", projectRootPath: remaining, projectKind: "directory" as const, projectDisplayName: "other" };
+    let afterUnregister = 0;
+    h.api.projects.list = async () => {
+      if (h.calls.length === 0) return { projects: [...(await list()).projects, other] };
+      afterUnregister++;
+      return { projects: [other] };
+    };
+    h.api.workspaces.archive = async () => {
+      h.api.workspaces.list = async () => ({ entries: [], pageInfo: done });
+      return { archivedAt: old, error: null };
+    };
+    if (mode === "sweep") {
+      const result = await h.invoke(rpc.trySweepNowRpc, { dryRun: false, projectIds: ["p"] });
+      assert.deepEqual(result.execution?.stowedProjectIds, ["p"]);
+    } else {
+      const result = await h.invoke(rpc.tryCleanupRpc, { mode: "stow", targetPaths: [dir] });
+      assert.equal(result.processed[0].outcome, "stowed");
+    }
+    assert.equal(afterUnregister, 1);
+    assert.equal((await h.invoke(rpc.tryCatalogQueryRpc, {})).idleCandidateCount, 1);
+  }));
+}
+
+test("a refresh requested during a background observation publishes the post-stow count", () => fixture(async root => {
+  const { SweeperScheduler } = await import("../server/sweeper-scheduler.ts");
+  let scanning!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { scanning = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const plan = { projectId: "p", projectRootPath: root, archiveWorkspaceIds: [], unregisterProjectAfterArchive: true as const };
+  let candidates = [plan];
+  let reads = 0;
+  const scheduler = new SweeperScheduler(async () => ({
+    async computeCandidates() {
+      const snapshot = candidates;
+      if (++reads === 1) { scanning(); await resume; }
+      return { candidates: snapshot, decisions: [], observationComplete: true };
+    },
+  }));
+  try {
+    const before = scheduler.tick();
+    await entered;
+    candidates = [];
+    const after = scheduler.refresh();
+    release();
+    await Promise.all([before, after]);
+    assert.equal(reads, 2);
+    assert.equal(scheduler.idleCandidateCount, 0);
+  } finally { release(); scheduler.close(); }
+}));
+
+test("a broken index on a main repo preserves linked worktree protection even for forced cleanup", () => plugin(async h => {
+  const main = join(h.triesRoot, "main"), linked = join(h.triesRoot, "linked");
+  await fs.mkdir(main);
+  initRepo(main);
+  const adapter = new NodeFsGitAdapter(h.root);
+  await adapter.addWorktree({ repoDir: main, targetDir: linked, branchName: "topic" });
+  await fs.writeFile(join(main, ".git/index"), "invalid index");
+  const layout = await adapter.inspectLayout(main);
+  assert.equal(layout.kind, "repo_with_linked_worktrees");
+  assert.equal(layout.isDirty, null);
+  const result = await h.invoke(rpc.tryCleanupRpc, { mode: "hard_delete", targetPaths: [main], forceDirty: true });
+  assert.equal(result.blocked[0].code, "ERR_UNSUPPORTED_GIT_LAYOUT");
+  assert.equal(git(linked, "branch", "--show-current"), "topic");
+}));

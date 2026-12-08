@@ -69,7 +69,7 @@ export const tryExecuteIntentRpc = defineRpc({
   name: "try.intent.execute",
   input: z.discriminatedUnion("action", [
     z.object({ action: z.literal("open"), targetPath: text, spawnAgent }),
-    z.object({ action: z.literal("create"), query: text, spawnAgent }),
+    z.object({ action: z.literal("create"), query: string.optional(), spawnAgent }),
     z.object({ action: z.literal("clone"), remoteUrl: text, slug: text.optional(), spawnAgent }),
     z.object({ action: z.literal("checkout_pr"), remoteUrl: text, slug: text.optional(), prNumber, spawnAgent }),
     z.object({ action: z.literal("cut_worktree"), sourceRepoPath: text, topic: nullableText.optional(), spawnAgent }),
@@ -100,7 +100,7 @@ export const trySweepNowRpc = defineRpc({
   name: "try.sweeper.run",
   input: z.object({ dryRun: flag.default(true), projectIds: z.array(text).optional() }),
   output: z.object({ dryRun: flag, observationComplete: flag, candidates: z.array(plan),
-    decisions: z.array(z.object({ projectId: text, projectRootPath: text, eligible: flag, reasons, details: strings,
+    decisions: z.array(z.object({ projectId: text, projectRootPath: string, eligible: flag, reasons, details: strings,
       effectiveActivityMs: timestamp, idleMs: timestamp, plan: plan.nullable() })),
     execution: z.object({ stowedProjectIds: strings, archivedWorkspaceIds: strings,
       skipped: z.array(z.object({ projectId: text, reasons, details: strings, stage: z.enum(["precheck", "archive", "confirm", "unregister"]) })) }).nullable() }),
