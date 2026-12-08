@@ -893,3 +893,158 @@ describe("nested protected roots", () => {
     assert.deepEqual(hostMutations(host), []);
   });
 });
+
+describe("configured root ownership and protected path prefixes", () => {
+  it("blocks manual stow of nested code, extra code, trash, graduated aliases and mixed projects", async () => {
+    const { fs, git, host } = setup();
+    const code = `${TRIES}/code`;
+    const extra = `${TRIES}/extra`;
+    const trash = `${TRIES}/trash`;
+    const alias = `${TRIES}/2026-11-01-my-app`;
+    const experiment = `${TRIES}/experiment`;
+    const paths = [`${code}/my-app`, `${extra}/my-app`, `${trash}/my-app`];
+    for (const path of [...paths, experiment]) fs.addDir(path);
+    fs.addSymlink(alias, paths[0]);
+    const svc = new LifecycleService({ fs, git, host }, {
+      triesRoot: TRIES, codeRoot: code, extraCodeRoots: [extra], trashRoot: trash,
+    });
+    for (const path of [...paths, alias]) {
+      const result = await svc.cleanupEntries({ targetPaths: [path], mode: "stow" });
+      assert.equal(result.blocked[0]?.code, "ERR_PATH_OUTSIDE_SANDBOX", path);
+    }
+    host.projects = [makeProject("mixed", experiment)];
+    host.workspaces = [makeWorkspace({ projectId: "mixed", workspaceId: "sibling", cwd: alias, pinnedAt: NOW })];
+    const mixed = await svc.cleanupEntries({ targetPaths: [experiment], mode: "stow" });
+    assert.equal(mixed.blocked[0]?.code, "ERR_PATH_OUTSIDE_SANDBOX");
+    assert.deepEqual(hostMutations(host), []);
+  });
+
+  it("excludes trashed directories and their aliases while permitting projects under a deeper code root", async () => {
+    const { fs, git, host } = setup();
+    const trashRoot = `${TRIES}/future/trash`;
+    const codeRoot = `${trashRoot}/code`;
+    const config = { triesRoot: TRIES, codeRoot, trashRoot };
+    const svc = new LifecycleService({ fs, git, host }, config);
+    const victim = `${TRIES}/victim`;
+    fs.addDir(victim);
+    fs.addDir(`${codeRoot}/live`);
+    const result = await svc.cleanupEntries({ targetPaths: [victim], mode: "trash" });
+    const trashed = result.processed[0]?.trashedTo;
+    assert.ok(trashed);
+    const ghost = `${TRIES}/ghost`;
+    fs.addSymlink(ghost, trashed);
+    const outgoing = `${trashRoot}/outgoing`;
+    fs.addSymlink(outgoing, `${codeRoot}/live`);
+    for (const path of [trashed, ghost, outgoing]) {
+      await expectCode(svc.openExisting({ path }), "ERR_PATH_OUTSIDE_SANDBOX");
+      await expectCode(svc.cutWorktree({ sourceRepoPath: path }), "ERR_PATH_OUTSIDE_SANDBOX");
+    }
+    const catalog = await new CatalogService({ fs }, config).scan();
+    assert.deepEqual(catalog.items.map((item) => item.realPath), [`${codeRoot}/live`]);
+    assert.equal((await svc.openExisting({ path: `${codeRoot}/live` })).cwd, `${codeRoot}/live`);
+  });
+
+  it("gives trash priority when code and trash roots resolve to the same directory", async () => {
+    const { fs, git, host } = setup();
+    fs.addSymlink(TRASH, CODE);
+    const live = `${TRIES}/live`;
+    const victim = `${CODE}/victim`;
+    fs.addDir(live);
+    fs.addDir(victim);
+    fs.addSymlink(`${TRIES}/ghost`, victim);
+    fs.addSymlink(`${CODE}/outgoing`, live);
+    const config = { triesRoot: TRIES, codeRoot: CODE, trashRoot: TRASH };
+    const svc = new LifecycleService({ fs, git, host }, config);
+    for (const path of [victim, `${TRIES}/ghost`, `${CODE}/outgoing`]) {
+      await expectCode(svc.openExisting({ path }), "ERR_PATH_OUTSIDE_SANDBOX");
+    }
+    const { items } = await new CatalogService({ fs }, config).scan();
+    assert.deepEqual(items.map((item) => item.aliasPaths), [[live]]);
+  });
+
+  it("protects the physical carrier of an intermediate symlink in a configured root", async () => {
+    const { fs, git, host } = setup();
+    const physical = "/private/tmp/tries";
+    const box = `${physical}/box`;
+    const external = "/private/tmp/external";
+    fs.addDir(box);
+    fs.addDir(`${external}/code`);
+    fs.addSymlink("/tmp", "/private/tmp");
+    fs.addSymlink(`${box}/jump`, external);
+    const extra = "/tmp/tries/box/jump/code";
+    const config = { triesRoot: "/tmp/tries", codeRoot: CODE, extraCodeRoots: [extra], trashRoot: TRASH };
+    const svc = new LifecycleService({ fs, git, host }, config);
+    for (const mode of ["hard_delete", "trash", "stow", "unlink_alias"] as const) {
+      const result = await svc.cleanupEntries({ targetPaths: [box], mode });
+      assert.equal(result.blocked[0]?.code, "ERR_PATH_OUTSIDE_SANDBOX", mode);
+      assert.deepEqual(result.processed, []);
+    }
+    await expectCode(svc.renameEntry({ targetPath: box, newBasename: "moved" }), "ERR_PATH_OUTSIDE_SANDBOX");
+    await expectCode(svc.graduate({ sourcePath: box, targetName: "moved" }), "ERR_PATH_OUTSIDE_SANDBOX");
+    assert.equal(await fs.realpath(extra), `${external}/code`);
+    assert.deepEqual(hostMutations(host), []);
+    fs.addDir(`${physical}/safe`);
+    const { items } = await new CatalogService({ fs }, config).scan();
+    assert.deepEqual(items.map((item) => item.realPath), [`${physical}/safe`]);
+  });
+
+  it("classifies graduated aliases by their deepest physical root even when the code scan fails", async () => {
+    for (const codeRoot of [`${TRIES}/code`, "/w/code-link"]) {
+      const { fs } = setup();
+      const real = codeRoot === "/w/code-link" ? "/w/real-code" : codeRoot;
+      fs.addDir(`${real}/org/app`);
+      fs.addDir(`${real}/app`);
+      if (real !== codeRoot) fs.addSymlink(codeRoot, real);
+      fs.listFailures.add(codeRoot);
+      const aliases = ["2026-11-01-sub", "2026-11-01-app"];
+      const targets = [`${real}/org/app`, `${real}/app`];
+      aliases.forEach((name, i) => fs.addSymlink(`${TRIES}/${name}`, targets[i]));
+      const catalog = await new CatalogService({ fs }, { triesRoot: TRIES, codeRoot }).scan();
+      assert.deepEqual(catalog.rootErrors.map((error) => error.rootPath), [codeRoot]);
+      aliases.forEach((name, i) => {
+        const item = findCatalogItemByPath(catalog.items, targets[i]);
+        assert.equal(item?.tier, "code");
+        assert.equal(item?.graduatedFromTryName, name);
+      });
+    }
+  });
+
+  it("matches alias-bound agents and legacy projects through a symlinked tries root", async () => {
+    const triesRoot = "/w/tries-link";
+    const real = "/w/real-tries";
+    const { fs, host, svc } = setup({ triesRoot });
+    fs.addDir(real);
+    fs.addSymlink(triesRoot, real);
+    fs.addDir(`${CODE}/foo`);
+    const name = "2026-11-01-foo";
+    const raw = `${triesRoot}/${name}`;
+    const link = `${real}/${name}`;
+    fs.addSymlink(link, `${CODE}/foo`);
+    host.projects = [makeProject("legacy", raw), makeProject("formal", `${CODE}/foo`)];
+    host.agents = [makeAgent({ agentId: "busy", cwd: raw, workspaceId: null, status: "running" })];
+    const input = { targetPaths: [link], mode: "unlink_alias" } as const;
+    assert.equal((await svc.cleanupEntries(input)).blocked[0]?.code, "ERR_ACTIVE_SESSION");
+    assert.ok(await fs.lexists(link));
+    assert.deepEqual(hostMutations(host), []);
+    host.agents = [];
+    assert.equal((await svc.cleanupEntries(input)).processed[0]?.outcome, "unlinked");
+    assert.deepEqual(hostMutations(host), ["unregister legacy"]);
+    assert.ok(await fs.exists(`${CODE}/foo`));
+  });
+
+  it("passes a normalized GitHub shorthand URL to the git port", async () => {
+    const { git, svc } = setup();
+    const { cwd } = await svc.cloneRepo({ remoteUrl: "gh:owner/repo", slug: "repo" });
+    assert.ok(git.calls.includes(`clone https://github.com/owner/repo.git ${cwd}`));
+  });
+
+  it("validates each optional root before catalog or stow service construction completes", () => {
+    const { fs, host } = setup();
+    for (const invalid of [{ codeRoot: "relative" }, { extraCodeRoots: ["/"] }, { trashRoot: "relative" }]) {
+      const config = { triesRoot: TRIES, codeRoot: CODE, ...invalid };
+      const invalidRoot = (error: unknown) => isTryCoreError(error, "ERR_INVALID_INPUT");
+      assert.throws(() => new CatalogService({ fs }, config), invalidRoot);
+      assert.throws(() => new AutoStowService({ fs, host }, { ...config, idleThresholdMs: 1 }), invalidRoot);
+    }
+  });
+});
