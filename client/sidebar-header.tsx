@@ -21,8 +21,9 @@ export function TryQuickPopover(props: PluginPopoverProps) {
   const reply = useCatalog(query, "all", 6);
   const { executeIntent } = useTryRpc(), { submit, busy } = useSubmission();
   const colors = props.theme.colors;
-  const run = (intent: Intent) => submit(async () => {
+  const run = (intent: Intent) => submit(async isMounted => {
     const res = await executeIntent(intent);
+    if (!isMounted()) return;
     if (res.warning) toast.show(errorText(res.warning, t));
     props.close();
     props.openScreen({ screenId: "try", params: { jumpWorkspaceId: res.workspaceId,
@@ -31,7 +32,7 @@ export function TryQuickPopover(props: PluginPopoverProps) {
   return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6, padding: 12 }}>
     <TextInput autoFocus value={query} onChangeText={setQuery} style={{ color: colors.foreground }}
       accessibilityLabel={t("search")} placeholder={t("search")} />
-    {reply?.error && <Text style={{color: colors.statusDanger}}>{errorText(reply.error, t)}</Text>}
+    {!!reply?.error && <Text style={{color: colors.statusDanger}}>{errorText(reply.error, t)}</Text>}
     {reply?.data?.entries.map(({ item }) => <Button key={item.id} colors={colors} disabled={busy}
       label={item.basename} onPress={() => run({ action: "open", targetPath: item.realPath })} />)}
     <View><Button colors={colors} disabled={busy} label={t("create")} onPress={() => run({ action: "create", query })} /></View>

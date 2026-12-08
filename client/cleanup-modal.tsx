@@ -23,8 +23,9 @@ export function CleanupModal({ items, defaultMode, colors, close, refresh }: {
   }
   function apply(forceDirty: boolean) {
     if ((mode === "hard_delete" && !confirmed) || !targets.length) return;
-    return submit(async () => {
+    return submit(async isMounted => {
       const result = await cleanup({ mode, targetPaths: forceDirty ? dirty : targets, forceDirty });
+      if (!isMounted()) return;
       const done = result.processed.map(p => p.path);
       const rest = remaining.filter(i => !done.includes(i.entryPath));
       setRemaining(rest); refresh(done);
