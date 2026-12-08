@@ -1,0 +1,6 @@
+{
+  "id": "paseo-try",
+  "name": "Paseo Try",
+  "description": "Try-style instant fuzzy project launcher, search-is-create, graduate promotion, and non-destructive idle stow for Paseo",
+  "requirements": { "paseo": ">=0.15.2" }
+}
