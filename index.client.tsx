@@ -20,10 +20,8 @@ export default function contribute(client: PluginClientContext) {
         const res = await ctx.rpc(tryCleanupRpc, { targetPaths: [ctx.workspace.directory], mode: "stow" });
         if (res.blocked.length) throw new Error(res.blocked.map(b => errorText(b.code, k => client.i18n.t(messages, k))).join("\n"));
       } }),
+    client.addSlashCommand({ name: "try", context: "workspace", description: m("search"), argumentHint: m("search"),
+      onSubmit: (ctx: Pick<PluginClientContext, "openScreen"> & { args: string }) => ctx.openScreen({screenId: "try", params: {q: ctx.args, queryNonce: String(Date.now())}}) }),
   ];
-  for (const context of ["workspace", "agent"] as const) {
-    cleanups.push(client.addSlashCommand({ name: "try", context, description: m("search"), argumentHint: m("search"),
-      onSubmit: (ctx: Pick<PluginClientContext, "openScreen"> & { args: string }) => ctx.openScreen({screenId: "try", params: {q: ctx.args, queryNonce: String(Date.now())}}) }));
-  }
   return async () => { for (const remove of cleanups.slice().reverse()) await remove(); };
 }

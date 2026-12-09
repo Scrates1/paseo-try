@@ -176,19 +176,20 @@ const sent = (name: string) => calls.filter(c => c.name === name).map(c => c.inp
 test("client registers every slot and disposes in reverse order", async () => {
   const added: string[] = [], removed: string[] = [], slots: Props[] = [];
   const context = new Proxy({}, {get: (_, method: string) => (slot: Props) => {
+    if (method === "addSlashCommand") assert.ok(!slots.some(other => other.name === slot.name));
     const id = [method, slot.id ?? slot.name, slot.context ?? ""].join("/");
     added.push(id); slots.push(slot); return () => { removed.push(id); };
   }});
   const stop = contribute(context as Parameters<typeof contribute>[0]);
   assert.deepEqual(added, ["addScreen/try/", "addSidebarHeaderItem/launcher/", "addSettingsScreen/settings/",
     "addCommandCenterItem/open/global", "addCommandCenterItem/graduate/workspace", "addCommandCenterItem/stow/workspace",
-    "addSlashCommand/try/workspace", "addSlashCommand/try/agent"]);
+    "addSlashCommand/try/workspace"]);
   const screens: Props[] = [];
   const ctx = {args: "needle", workspace: {directory: "/fixture"}, openScreen: (s: Props) => screens.push(s)};
-  for (const slot of slots.slice(-2)) slot.onSubmit(ctx);
+  slots.at(-1)!.onSubmit(ctx);
   slots[4].onSelect(ctx);
-  assert.deepEqual(screens.slice(0,2).map(s => [s.screenId, s.params.q]), Array(2).fill(["try", "needle"]));
-  assert.equal(screens[2].params.graduatePath, "/fixture");
+  assert.deepEqual([screens[0].screenId, screens[0].params.q], ["try", "needle"]);
+  assert.equal(screens[1].params.graduatePath, "/fixture");
   await stop(); assert.deepEqual(removed, added.reverse());
 });
 
@@ -285,11 +286,11 @@ test("sidebar trailing control opens popover and forwards workspace and agent th
     openPopover(c: unknown) { assert.equal(c, TryQuickPopover); order.push("popover"); }, close() {order.push("close");}};
   const header = mount(SidebarHeader, props); await header.settle();
   assert.equal(header.find("SidebarRow").active, true);
-  header.find("SidebarRow").onPress(); header.find("Pressable", "Quick search").onPress();
+  header.find("SidebarRow").onPress(); header.find("Pressable", "Quick search").onPress({stopPropagation: () => order.push("stop")});
   const pop = mount(TryQuickPopover, props); await pop.settle();
   handlers[exec] = () => ({workspaceId: "w", agentId: "a"});
   await pop.find("Pressable", "demo").onPress();
-  assert.deepEqual(order, ["screen", "popover", "close", "screen"]);
+  assert.deepEqual(order, ["screen", "stop", "popover", "close", "screen"]);
   const params = screens[1].params;
   assert.equal(params.jumpWorkspaceId, "w"); assert.equal(params.jumpAgentId, "a"); assert.ok(params.jumpNonce);
 });

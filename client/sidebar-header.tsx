@@ -12,7 +12,7 @@ export function SidebarHeader(props: PluginSidebarItemProps) {
   const badge = data ? (data.idleCandidateCount ? "🧹 " + data.idleCandidateCount : t("active") + " " + data.stats.activeTryWorkspaces) : "";
   return <SidebarRow icon="Zap" label={["Try", badge].filter(Boolean).join(" · ")} active={props.currentScreen?.screenId === "try"}
     onPress={() => props.openScreen({ screenId: "try" })} trailing={<Button colors={props.theme.colors} label={t("quick")}
-      onPress={() => props.openPopover(TryQuickPopover)} />} />;
+      onPress={event => { event?.stopPropagation?.(); props.openPopover(TryQuickPopover); }} />} />;
 }
 
 export function TryQuickPopover(props: PluginPopoverProps) {
