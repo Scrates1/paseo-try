@@ -67,6 +67,7 @@ declare module "node:url" {
 }
 
 declare module "node:module" {
+  export function createRequire(filename: string): (specifier: string) => unknown;
   export const builtinModules: readonly string[];
   export function isBuiltin(moduleName: string): boolean;
 }

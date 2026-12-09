@@ -7,7 +7,7 @@ import { useText, errorText } from "./i18n.ts";
 export type Colors = PluginHostProps["theme"]["colors"];
 export const row = { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 } as const;
 export function Button({ label, onPress, colors, selected, disabled }: {
-  label: string; onPress(): void; colors: Colors; selected?: boolean; disabled?: boolean;
+  label: string; onPress(event?: { stopPropagation?(): void }): void; colors: Colors; selected?: boolean; disabled?: boolean;
 }) {
   return <Pressable accessibilityRole="button" accessibilityLabel={label} disabled={disabled}
     accessibilityState={{ selected, disabled }} onPress={onPress} style={{ backgroundColor: selected ? colors.accent : colors.surface2,
