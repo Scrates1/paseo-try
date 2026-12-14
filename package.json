@@ -3,11 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "license": "MIT",
   "description": "Search-is-create experiment launcher for Paseo with a clean-room try-core engine.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Scrates1/paseo-try.git"
+  },
   "scripts": {
     "test": "node --experimental-strip-types --test tests/*.test.ts"
   },
   "engines": {
-    "node": ">=22.6.0"
+    "node": ">=22.15.0"
   }
 }

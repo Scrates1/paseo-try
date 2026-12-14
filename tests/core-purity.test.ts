@@ -53,6 +53,8 @@ export function purityViolations(source: string, fileLabel: string): string[] {
       violations.push(`${fileLabel}: React import ${spec}`);
     } else if (!spec.startsWith("./")) {
       violations.push(`${fileLabel}: non-local import ${spec}`);
+    } else if (spec.split("/").includes("..")) {
+      violations.push(`${fileLabel}: parent traversal import ${spec}`);
     } else if (!spec.endsWith(".ts")) {
       violations.push(`${fileLabel}: import without .ts extension ${spec}`);
     }
@@ -73,6 +75,7 @@ describe("core purity (shared/try-core)", () => {
       'import React from "react";',
       'import { View } from "react-native";',
       'export { a } from "../server/x.ts";',
+      'import { a } from "./../contracts.ts";',
       'const m = await import("node:crypto");',
       'import "./side-effect";',
     ];
