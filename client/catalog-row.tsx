@@ -3,6 +3,33 @@ import { Button, row, type Colors } from "./controls.tsx";
 import { useText } from "./i18n.ts";
 import type { Catalog } from "./use-try-rpc.ts";
 
+type AgeUnit = "now" | "minute" | "hour" | "day";
+const ageText: Record<"en" | "zh", Record<AgeUnit, (n: number) => string>> = {
+  en: {
+    now: () => "now",
+    minute: n => n === 1 ? "1 minute ago" : n + " minutes ago",
+    hour: n => n === 1 ? "1 hour ago" : n + " hours ago",
+    day: n => n === 1 ? "yesterday" : n + " days ago",
+  },
+  zh: {
+    now: () => "刚刚",
+    minute: n => n + " 分钟前",
+    hour: n => n + " 小时前",
+    day: n => n === 1 ? "昨天" : n + " 天前",
+  },
+};
+
+/** Pure relative age text. Hermes may ship without Intl.RelativeTimeFormat, so this never touches Intl. */
+export function formatRelativeAge(ageMs: number, locale: string): string {
+  const minutes = Math.floor((Number.isFinite(ageMs) ? Math.max(0, ageMs) : 0) / 60000);
+  const hours = Math.floor(minutes / 60), days = Math.floor(minutes / 1440);
+  const table = ageText[/^zh(?:[-_]|$)/i.test(locale) ? "zh" : "en"];
+  if (minutes === 0) return table.now(0);
+  if (minutes < 60) return table.minute(minutes);
+  if (hours < 24) return table.hour(hours);
+  return table.day(days);
+}
+
 function highlighted(name: string, hits: number[], colors: Colors) {
   const prefix = name.match(/^\d{4}-\d\d-\d\d-/)?.[0].length ?? 0;
   const positions = new Set(hits);
@@ -21,10 +48,7 @@ export function CatalogRow({ entry, colors, marked, selected, open, worktree, gr
   open(agent: boolean): void; worktree(): void; graduate(): void; rename(): void; cleanup(): void; mark(): void;
 }) {
   const { t, locale } = useText(), { item, highlightPositions, matchedField } = entry;
-  const age = Math.max(0, Date.now() - item.effectiveActivityMs);
-  const minutes = Math.floor(age / 60000);
-  const time = new Intl.RelativeTimeFormat(locale, {numeric: "auto"});
-  const since = minutes < 60 ? time.format(-minutes, "minute") : minutes < 1440 ? time.format(-Math.floor(minutes / 60), "hour") : time.format(-Math.floor(minutes / 1440), "day");
+  const since = formatRelativeAge(Date.now() - item.effectiveActivityMs, locale);
   const diff = item.workspaces.reduce((d, w) => ({ additions: d.additions + (w.diffStat?.additions ?? 0),
     deletions: d.deletions + (w.diffStat?.deletions ?? 0) }), { additions: 0, deletions: 0 });
   return <View style={{ padding: 10, gap: 6, backgroundColor: colors.surface1, borderLeftWidth: 3,

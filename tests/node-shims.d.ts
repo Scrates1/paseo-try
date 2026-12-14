@@ -197,7 +197,14 @@ declare module "react" {
   export type SetState<T> = (next: T | ((previous: T) => T)) => void;
   export function useState<T>(initial: T): [T, SetState<T>];
   export function useEffect(effect: () => void | (() => void), dependencies?: readonly unknown[]): void;
+  export function useLayoutEffect(effect: () => void | (() => void), dependencies?: readonly unknown[]): void;
   export function useRef<T>(initial: T): { current: T };
+}
+declare module "node:vm" {
+  export interface Context { [key: string]: unknown }
+  export function createContext<T extends object>(sandbox?: T): T & Context;
+  export function runInContext(code: string, context: Context): unknown;
+  export function runInNewContext(code: string, sandbox?: object): unknown;
 }
 declare module "react/jsx-runtime" {
   export namespace JSX {
@@ -220,7 +227,8 @@ declare module "@getpaseo/plugin/client" {
   export function useSettings<S>(definition: Definition<S>): (
     { status: "ready"; values: S; revision: string } | { status: "loading" } | { status: "error" | "invalid"; error: string }
   ) & { saving: boolean; saveError: string | null; save(values: S, revision: string): Promise<boolean> };
-  interface Messages<K extends string> {resources: {en: Record<K,string>}; message(key: K): object}
+  export type PluginText = object | string;
+  export interface Messages<K extends string> {resources: {en: Record<K,string>}; message(key: K): PluginText}
   export function defineTranslations<K extends string>(def: {resources: {en: Record<K,string>; "zh-CN": Record<K,string>}}): Messages<K>;
   export function useTranslation<K extends string>(messages: Messages<K>): {t(key: K): string; locale: string};
   export interface PluginHostProps {
@@ -240,26 +248,39 @@ declare module "@getpaseo/plugin/client" {
   type Cleanup = () => void | Promise<void>;
   interface CommandContext {rpc<I,O>(contract: Contract<I,O>, input: I): Promise<O>; openScreen(input: Location): void}
   interface WorkspaceContext extends CommandContext { workspace: {directory: string} }
-  interface Item<P> {id: string; title: object | string; Component: Component<P>}
+  interface Item<P> {id: string; title: PluginText; Component: Component<P>}
   export interface PluginClientContext extends CommandContext {
-    i18n: { t<K extends string>(messages: Messages<K>, key: K): string };
+    i18n: { readonly locale: string; t<K extends string>(messages: Messages<K>, key: K): string };
     addScreen(item: Item<PluginScreenProps>): Cleanup;
     addSidebarHeaderItem(item: Item<PluginSidebarItemProps>): Cleanup;
     addSettingsScreen(item: Item<PluginSurfaceProps> & {icon: string}): Cleanup;
-    addCommandCenterItem(item: {id: string; title: object; icon: string} & (
+    addCommandCenterItem(item: {id: string; title: PluginText; icon: string} & (
       {context: "global"; onSelect(ctx: CommandContext): void} | {context: "workspace"; onSelect(ctx: WorkspaceContext): void}
     )): Cleanup;
-    addSlashCommand(item: {name: string; context: "workspace" | "agent"; description: object; argumentHint: object;
+    addSlashCommand(item: {name: string; context: "workspace" | "agent"; description: PluginText; argumentHint: PluginText;
       onSubmit(ctx: WorkspaceContext & {args: string}): void}): Cleanup;
   }
 }
 declare module "@getpaseo/plugin/client/ui" {
   type Element = import("react/jsx-runtime").JSX.Element;
   type Box = {children?: unknown};
-  export function ScrollView(props: Box & {ref?: {current: import("react-native").ScrollView | null}; keyboardShouldPersistTaps?: string; contentContainerStyle?: object}): Element;
+  export type StyleProp<T> = T | readonly StyleProp<T>[] | null | undefined | false;
+  type Dimension = number | `${number}%` | "auto";
+  export interface ViewStyle {
+    flex?: number; flexGrow?: number; flexShrink?: number; flexBasis?: Dimension; flexDirection?: "row" | "column";
+    flexWrap?: "wrap" | "nowrap"; alignItems?: "flex-start" | "flex-end" | "center" | "stretch"; gap?: number;
+    width?: Dimension; height?: Dimension; minHeight?: Dimension; maxHeight?: Dimension;
+    padding?: number; paddingHorizontal?: number; paddingVertical?: number; margin?: number;
+    backgroundColor?: string; borderColor?: string; borderWidth?: number; borderRadius?: number;
+  }
+  export interface TextStyle extends ViewStyle { color?: string; fontSize?: number; fontWeight?: "normal" | "bold" }
+  export function ScrollView(props: Box & {ref?: {current: import("react-native").ScrollView | null}; style?: StyleProp<ViewStyle>;
+    keyboardShouldPersistTaps?: "always" | "never" | "handled" | boolean; contentContainerStyle?: StyleProp<ViewStyle>}): Element;
   export function TextInput(props: {autoFocus?: boolean; accessibilityLabel?: string; placeholder?: string; placeholderTextColor?: string;
-    ref?: {current: import("react-native").TextInput | null}; style?: object; value: string; onChangeText(text: string): void;
-    submitBehavior?: string; onKeyPress?(e: {nativeEvent: {key: string}; preventDefault(): void}): void}): Element;
+    ref?: {current: import("react-native").TextInput | null}; style?: StyleProp<TextStyle>; value: string; onChangeText(text: string): void;
+    blurOnSubmit?: boolean; submitBehavior?: "submit" | "blurAndSubmit" | "newline"; returnKeyType?: "done" | "go" | "next" | "search" | "send";
+    onSubmitEditing?(e: {nativeEvent: {text: string}}): void;
+    onKeyPress?(e: {nativeEvent: {key: string}; preventDefault(): void}): void}): Element;
   export function Modal(props: Box & {title: string; open: boolean; onOpenChange(value: boolean): void}): Element;
   export namespace Modal {function Content(props: Box): Element}
   export function useToast(): {show(message: string, options?: {variant?: string}): void};

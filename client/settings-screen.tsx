@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Text } from "react-native";
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { ScrollView, SettingsSection, SettingsCard, SettingsInput, SettingsRow, SettingsSwitch, SettingsSelect, SettingsAction, useToast } from "@getpaseo/plugin/client/ui";
@@ -51,7 +51,7 @@ function Form({ state, isScreenMounted }: { state: Ready; isScreenMounted(): boo
 }
 export function SettingsScreen({ theme }: PluginSurfaceProps) {
   const screenMountedRef = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     screenMountedRef.current = true;
     return () => { screenMountedRef.current = false; };
   }, []);

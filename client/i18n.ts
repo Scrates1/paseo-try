@@ -1,4 +1,4 @@
-import { defineTranslations, useTranslation } from "@getpaseo/plugin/client";
+import { defineTranslations, useTranslation, type PluginClientContext, type PluginText } from "@getpaseo/plugin/client";
 
 const en = {
   "title": "Paseo Try",
@@ -9,6 +9,8 @@ const en = {
   "code": "Projects",
   "active": "Active experiments",
   "open": "Open",
+  "go": "Go",
+  "agentMode": "Start with Agent",
   "agent": "+ Agent",
   "graduate": "🎓 Graduate",
   "rename": "✏️ Rename",
@@ -94,6 +96,8 @@ const zh = {
   "code": "正式",
   "active": "活跃实验",
   "open": "打开",
+  "go": "前往",
+  "agentMode": "同时启动 Agent",
   "agent": "+ Agent",
   "graduate": "🎓 转正",
   "rename": "✏️ 改名",
@@ -171,10 +175,68 @@ const zh = {
   "ERR_UNSUPPORTED_GIT_LAYOUT": "无法安全移动或删除此 Git 布局。"
 } satisfies typeof en;
 
-export const messages = defineTranslations({ resources: { en, "zh-CN": zh } });
-export const useText = () => useTranslation(messages);
-export function errorText(error: unknown, t: (key: keyof typeof en) => string) {
+export type MessageKey = keyof typeof en;
+type ClientI18n = PluginClientContext["i18n"];
+type SdkMessages = ReturnType<typeof defineTranslations<MessageKey>>;
+
+const hasKey = (key: string): key is MessageKey => Object.prototype.hasOwnProperty.call(en, key);
+const isChinese = (locale: string) => /^zh(?:[-_]|$)/i.test(locale);
+function translate(key: MessageKey, locale: string): string {
+  return isChinese(locale) ? zh[key] : en[key];
+}
+
+// The SDK validates every locale with Intl.getCanonicalLocales. Hermes builds may lack Intl or ship a
+// partial one, so an SDK failure selects a plain-string fallback instead of touching any global.
+let sdkMessages: SdkMessages | null;
+try {
+  sdkMessages = defineTranslations({ resources: { en, "zh-CN": zh } });
+} catch {
+  sdkMessages = null;
+}
+
+const fallbackMessages: SdkMessages = {
+  resources: { en },
+  message(key: MessageKey): PluginText {
+    if (!hasKey(key)) throw new Error("Unknown translation key: " + String(key));
+    return en[key];
+  },
+};
+export const messages: SdkMessages = sdkMessages ?? fallbackMessages;
+
+let localeSource: (() => string) | null = null;
+/** Lets fallback mode follow the host locale. Returns the unbind function used by contribute's cleanup. */
+export function bindClientLocale(i18n: ClientI18n | null | undefined) {
+  const read = () => {
+    const locale = i18n?.locale;
+    return typeof locale === "string" && locale ? locale : "en";
+  };
+  localeSource = read;
+  return () => { if (localeSource === read) localeSource = null; };
+}
+
+const translators = new Map<string, (key: MessageKey) => string>();
+function translator(locale: string) {
+  let t = translators.get(locale);
+  if (!t) translators.set(locale, t = key => translate(key, locale));
+  return t;
+}
+
+export function useText(): { locale: string; t(key: MessageKey): string } {
+  // sdkMessages is fixed at module load, so the hook order never changes between renders.
+  if (sdkMessages) return useTranslation(sdkMessages);
+  const locale = localeSource?.() ?? "en";
+  return { locale, t: translator(locale) };
+}
+
+/** Resolves a message outside React, e.g. in command handlers. */
+export function resolveMessage(i18n: ClientI18n | null | undefined, key: MessageKey): string {
+  if (sdkMessages && i18n) return i18n.t(sdkMessages, key);
+  const locale = i18n?.locale;
+  return translate(key, typeof locale === "string" && locale ? locale : "en");
+}
+
+export function errorText(error: unknown, t: (key: MessageKey) => string) {
   const message = error instanceof Error ? error.message : String(error);
   const code = String((error as { code?: string } | null)?.code ?? message.match(/ERR_[A-Z_]+/)?.[0] ?? "");
-  return code.startsWith("ERR_") && Object.hasOwn(en, code) ? t(code as keyof typeof en) : message;
+  return code.startsWith("ERR_") && hasKey(code) ? t(code) : message;
 }

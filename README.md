@@ -2,7 +2,7 @@
 
 在 Paseo 左侧栏打开 **Try**，用同一个输入框找回已有项目、建立带日期的实验目录，或打开 Git 仓库开始工作。列表把磁盘目录和当前宿主的工作区合在一起，显示最近活动、Agent 状态和 Git 改动。
 
-**Paseo Try is a search-or-create launcher for experiments and long-lived projects.** Open Try from the sidebar, type a name, and select an existing workspace or the proposed action. Shift+Enter starts an Agent alongside the workspace. The quick-search button beside Try opens a compact launcher.
+**Paseo Try is a search-or-create launcher for experiments and long-lived projects.** Open Try from the sidebar, type a name, and select an existing workspace or the proposed action. On web and desktop, Enter opens the selection and Shift+Enter also starts an Agent. On phones, use the **Go** button beside the search box (iOS also accepts the keyboard's Go key) and the **Start with Agent** toggle. A submit made while results are loading runs once, against that search, when the results arrive. The quick-search button beside Try opens a compact launcher whose Go opens the top match and only creates an experiment after a complete, error-free scan finds nothing.
 
 ## 安装与入口
 
@@ -24,7 +24,15 @@ paseo plugin install <path>
 | GitHub PR URL | 克隆仓库并检出 PR | `https://github.com/owner/repo/pull/42` |
 | `wt <repo> [topic]` | 从匹配的正式 Git 仓库创建独立 Worktree | `wt engine parser` |
 
-预测目录名会考虑重名，实际创建时服务端会再次检查。方向键移动选择，Enter 执行，Shift+Enter 同时启动 Agent。Escape 清空搜索和勾选。输入框聚焦时，Alt+N 立即新建，Alt+G 转正，Alt+R 改名，Alt+D 处理当前项或已勾选项。触屏端可直接点选每行动作和「创建并启动 Agent」。
+预测目录名会考虑重名，实际创建时服务端会再次检查。方向键移动选择，Enter 执行，Shift+Enter 同时启动 Agent。Escape 清空搜索和勾选。输入框聚焦时，Alt+N 立即新建，Alt+G 转正，Alt+R 改名，Alt+D 处理当前项或已勾选项。
+
+| 平台 | 执行当前项 | 同时启动 Agent |
+| --- | --- | --- |
+| 网页 / 桌面 | Enter 或输入框旁的「前往」 | Shift+Enter，或打开「同时启动 Agent」后按 Enter |
+| iOS | 键盘上的「前往」键或「前往」按钮 | 打开「同时启动 Agent」后提交 |
+| Android | 「前往」按钮（键盘回车只收起键盘） | 打开「同时启动 Agent」后点「前往」 |
+
+结果仍在加载时提交，会在本次搜索结果返回后执行一次；继续输入或切换筛选会取消这次提交。速查弹窗的「前往」打开第一项，只有在扫描完整、没有目录错误且确实无匹配时才新建实验。触屏端也可直接点选每行动作和「创建并启动 Agent」，窄屏不会自动弹出键盘。
 
 ## 从实验到正式项目
 
