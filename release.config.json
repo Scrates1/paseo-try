@@ -1,0 +1,17 @@
+{
+  "projectName": "paseo-try",
+  "repoSlug": "Scrates1/paseo-try",
+  "archivePrefix": "paseo-try",
+  "changelog": "CHANGELOG.md",
+  "prereleaseMode": "tag-only",
+  "tagPrefix": "",
+  "versionFiles": [
+    {
+      "path": "package.json",
+      "type": "json",
+      "keys": [
+        "version"
+      ]
+    }
+  ]
+}

@@ -18,11 +18,14 @@ async function ifPresent<T>(read: Promise<T>): Promise<T | null> {
   catch (error) { if (missing(error)) return null; throw error; }
 }
 
-function posix(path: string) { return path.split(sep).join("/"); }
+function posix(path: string) {
+  const converted = /^[A-Za-z]:[\\/]/.test(path) ? path.replace(/\\/g, "/") : path.split(sep).join("/");
+  return /^[a-z]:\//.test(converted) ? converted[0]!.toUpperCase() + converted.slice(1) : converted;
+}
 
-function git(args: string[], timeout = 30_000): Promise<string> {
+function git(args: string[], timeout = 30_000, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => execFile("git", args, {
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, timeout, encoding: "utf8",
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, timeout, signal, encoding: "utf8",
   }, (error, stdout) => error ? reject(error) : resolve(stdout)));
 }
 
@@ -110,6 +113,15 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
   }
 
   async mkdir(path: string) { await fs.mkdir(this.expand(path), { recursive: true }); }
+  async mkdirExclusive(path: string) {
+    try {
+      await fs.mkdir(this.expand(path));
+      return true;
+    } catch (error) {
+      if (codeOf(error) === "EEXIST") return false;
+      throw error;
+    }
+  }
   async touch(path: string, ms = Date.now()) { await fs.utimes(this.expand(path), ms / 1000, ms / 1000); }
   async rename(from: string, to: string) { await fs.rename(this.expand(from), this.expand(to)); }
   async symlink(target: string, link: string) { await fs.symlink(this.expand(target), this.expand(link)); }
@@ -174,15 +186,17 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
   }
 
   async initRepository(dir: string) { await git(["-C", this.expand(dir), "init"]); }
-  async cloneRepository({ remoteUrl, targetDir, prNumber }: Parameters<GitPort["cloneRepository"]>[0]) {
+  async cloneRepository({ remoteUrl, targetDir, prNumber, timeoutMs, signal }: Parameters<GitPort["cloneRepository"]>[0]) {
     const target = this.expand(targetDir);
-    await git(["clone", "--", remoteUrl, target], 180_000);
+    const cloneBudget = timeoutMs ?? 180_000;
+    const fetchBudget = timeoutMs !== undefined ? Math.max(1_000, Math.floor(timeoutMs / 2)) : 120_000;
+    await git(["clone", "--", remoteUrl, target], cloneBudget, signal);
     if (prNumber !== undefined) {
       const branch = "pr-" + prNumber;
-      await git(["-C", target, "fetch", "origin", "pull/" + prNumber + "/head:" + branch], 120_000);
-      await git(["-C", target, "checkout", branch]);
+      await git(["-C", target, "fetch", "origin", "pull/" + prNumber + "/head:" + branch], fetchBudget, signal);
+      await git(["-C", target, "checkout", branch], Math.min(30_000, fetchBudget), signal);
     }
-    return { branch: (await git(["-C", target, "branch", "--show-current"])).trim() || null };
+    return { branch: (await git(["-C", target, "branch", "--show-current"], 15_000, signal)).trim() || null };
   }
   async addWorktree({ repoDir, targetDir, branchName }: Parameters<GitPort["addWorktree"]>[0]) {
     await git(["-C", this.expand(repoDir), "worktree", "add", "-b", branchName, "--", this.expand(targetDir)]);

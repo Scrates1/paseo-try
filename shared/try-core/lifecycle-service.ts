@@ -32,12 +32,14 @@ import {
   resolveRootTopology,
 } from "./guards.ts";
 import type { TypedRoot, TryErrorCode } from "./guards.ts";
-import { parseRemote } from "./intent-parser.ts";
+import { prepareCloneDirectory, prepareNewTryDirectory } from "./prepare-dir.ts";
+import type { PrepareContext, PreparedDirectoryResult } from "./prepare-dir.ts";
 import { formatDatePrefix, resolveUniqueNameAsync, slugify, stripDatePrefix } from "./naming.ts";
 import {
   basenamePosix,
   dirnamePosix,
   isAbsolutePosix,
+  isFilesystemRoot,
   joinPosix,
   normalizePosix,
 } from "./posix-path.ts";
@@ -187,9 +189,10 @@ export class LifecycleService {
       // The last variant is the realpath, or the projected location for a missing root.
       real.add(variants[variants.length - 1]);
     }
-    real.delete("/");
-    all.delete("/");
-    return { all: [...all], real: [...real] };
+    return {
+      all: [...all].filter((p) => !isFilesystemRoot(p)),
+      real: [...real].filter((p) => !isFilesystemRoot(p)),
+    };
   }
 
   async #assertUnprotected(label: string, path: string, variants?: readonly string[]): Promise<void> {
@@ -431,28 +434,44 @@ export class LifecycleService {
     });
   }
 
-  /** Creates `triesRoot/YYYY-MM-DD-<slug>` (lexists-based collision avoidance) and opens it. */
+  #prepareContext(): PrepareContext {
+    return {
+      fs: this.#fs,
+      git: this.#git,
+      locks: this.#locks,
+      triesRoot: this.#triesRoot,
+      autoGitInit: this.#autoGitInit,
+      now: this.#now,
+      assertUnprotected: (label, target) => this.#assertUnprotected(label, target),
+    };
+  }
+
+  /** Prepares `triesRoot/YYYY-MM-DD-<slug>` under the shared `create:<root>` lock without opening a workspace. */
+  async prepareNewTryDir(input: {
+    readonly query: string;
+    readonly nowMs?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<PreparedDirectoryResult> {
+    return prepareNewTryDirectory(this.#prepareContext(), input);
+  }
+
+  /** Clones into a fresh dated tries directory under the shared `create:<root>` lock without opening a workspace. */
+  async prepareCloneDir(input: {
+    readonly remoteUrl: string;
+    readonly slug: string;
+    readonly prNumber?: number;
+    readonly nowMs?: number;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
+  }): Promise<PreparedDirectoryResult> {
+    return prepareCloneDirectory(this.#prepareContext(), input);
+  }
+
+  /** Creates `triesRoot/YYYY-MM-DD-<slug>` (lexists/exclusive collision avoidance) and opens it. */
   async createNewTry(input: { readonly query: string; readonly nowMs?: number } & OpenOptions): Promise<OpenResult> {
-    if (typeof input.query !== "string") throw new TryCoreError("ERR_INVALID_INPUT", "query must be a string");
-    const desired = `${formatDatePrefix(input.nowMs ?? this.#now())}-${slugify(input.query)}`;
-    return this.#locks.runExclusive([`create:${this.#triesRoot}`], async () => {
-      await this.#fs.mkdir(this.#triesRoot);
-      const name = await resolveUniqueNameAsync(desired, (n) => this.#fs.lexists(joinPosix(this.#triesRoot, n)));
-      assertValidEntryName(name);
-      const target = assertInsideRoots(joinPosix(this.#triesRoot, name), [this.#triesRoot], "new try");
-      await this.#assertUnprotected("new try", target);
-      await this.#fs.mkdir(target);
-      let warning: string | null = null;
-      if (this.#autoGitInit) {
-        try {
-          await this.#git.initRepository(target);
-        } catch (error) {
-          warning = `git init failed: ${errorMessage(error)}`;
-        }
-      }
-      const opened = await this.#openCanonical(target, input);
-      return { ...opened, cwd: target, createdNew: true, warning };
-    });
+    const prepared = await this.prepareNewTryDir(input);
+    const opened = await this.#openCanonical(prepared.cwd, input);
+    return { ...opened, cwd: prepared.cwd, createdNew: true, warning: prepared.warning };
   }
 
   /** Clones a remote into a fresh dated tries directory (optionally checking out a PR). */
@@ -460,29 +479,9 @@ export class LifecycleService {
     input: { readonly remoteUrl: string; readonly slug: string; readonly prNumber?: number; readonly nowMs?: number } &
       OpenOptions,
   ): Promise<OpenResult> {
-    const url = input.remoteUrl;
-    const parsed = typeof url === "string" && !/\s/.test(url) ? parseRemote(url) : null;
-    if (parsed === null) {
-      throw new TryCoreError("ERR_INVALID_INPUT", `Unsupported remote URL: ${JSON.stringify(url)}`);
-    }
-    if (input.prNumber !== undefined && (!Number.isInteger(input.prNumber) || input.prNumber <= 0)) {
-      throw new TryCoreError("ERR_INVALID_INPUT", "prNumber must be a positive integer");
-    }
-    const desired = `${formatDatePrefix(input.nowMs ?? this.#now())}-${slugify(input.slug)}`;
-    return this.#locks.runExclusive([`create:${this.#triesRoot}`], async () => {
-      await this.#fs.mkdir(this.#triesRoot);
-      const name = await resolveUniqueNameAsync(desired, (n) => this.#fs.lexists(joinPosix(this.#triesRoot, n)));
-      const target = assertInsideRoots(joinPosix(this.#triesRoot, name), [this.#triesRoot], "clone target");
-      await this.#assertUnprotected("clone target", target);
-      await this.#git.cloneRepository({
-        remoteUrl: parsed.remoteUrl,
-        targetDir: target,
-        ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
-      });
-      await this.#fs.touch(target, this.#now());
-      const opened = await this.#openCanonical(target, input);
-      return { ...opened, cwd: target, createdNew: true, warning: null };
-    });
+    const prepared = await this.prepareCloneDir(input);
+    const opened = await this.#openCanonical(prepared.cwd, input);
+    return { ...opened, cwd: prepared.cwd, createdNew: true, warning: prepared.warning };
   }
 
   /** Clone + `pull/<n>/head` checkout for a parsed `checkout_pr` intent. */

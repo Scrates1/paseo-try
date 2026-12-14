@@ -2,10 +2,11 @@ import { join } from "node:path";
 import type { PluginHandlerContext, PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { NodeFsGitAdapter } from "./server/node-fs-git-adapter.ts";
 import { PaseoDaemonHostAdapter, type HostOptions, type PaseoRuntimeApi } from "./server/paseo-host-adapter.ts";
+import { handleRemoteWorkspaceCreateAfter, handleRemoteWorkspaceCreateBefore } from "./server/remote-create-hook.ts";
 import { SweeperScheduler } from "./server/sweeper-scheduler.ts";
 import { trySettings } from "./shared/settings.ts";
 import { tryCatalogQueryRpc, tryExecuteIntentRpc, tryGraduateRpc, tryRenameRpc, tryCleanupRpc, trySweepNowRpc } from "./shared/contracts.ts";
-import { AsyncLockRegistry, AutoStowService, CatalogService, LifecycleService, STOW_FENCE_KEY, TryCoreError,
+import { AsyncLockRegistry, AutoStowService, CatalogService, LifecycleService, RemoteCreateLedger, STOW_FENCE_KEY, TryCoreError,
   formatDatePrefix, parseOmniIntent, parseRemote, rankCatalog, resolveUniqueNameAsync, slugify, stripDatePrefix,
   type OmniIntent, type TryCatalogItem } from "./shared/try-core/index.ts";
 
@@ -148,11 +149,20 @@ async function preview(intent: OmniIntent, items: readonly TryCatalogItem[], fs:
     : { action: "clone" as const, ...clone };
 }
 
-export default function contribute(server: PluginServerContext, options: HostOptions & { home?: string; intervalMs?: number } = {}) {
+export interface ServerContributeOptions extends HostOptions {
+  home?: string;
+  intervalMs?: number;
+  remoteCloneTimeoutMs?: number;
+  remoteLedger?: RemoteCreateLedger;
+  pendingJournalDir?: string;
+}
+
+export default function contribute(server: PluginServerContext, options: ServerContributeOptions = {}) {
   const settings = server.registerSettings(trySettings);
   const fs = new NodeFsGitAdapter(options.home);
   const locks = new AsyncLockRegistry();
   const stowFenceLocks = new AsyncLockRegistry();
+  const remoteLedger = options.remoteLedger ?? new RemoteCreateLedger();
   let runtime: PaseoRuntimeApi | undefined;
   function bindRuntime(api: PaseoRuntimeApi) { runtime = api; }
 
@@ -173,11 +183,29 @@ export default function contribute(server: PluginServerContext, options: HostOpt
     return config.autoArchiveEnabled ? sweep : null;
   }, options.intervalMs);
 
-  const hooks = (["workspace.create.before", "agent.create.before", "agent.open.before"] as const).map(name =>
-    server.addHook(name, async (_event: unknown, ctx: PluginHookContext) => {
+  const remoteHookDeps = {
+    fs,
+    ledger: remoteLedger,
+    getLifecycle: async (api: PaseoRuntimeApi) => (await services(api)).lifecycle,
+    remoteCloneTimeoutMs: options.remoteCloneTimeoutMs,
+    pendingJournalDir: options.pendingJournalDir ?? options.paseoHome,
+  };
+  const hooks = [
+    server.addHook("workspace.create.before", async (payload, ctx: PluginHookContext) => {
       bindRuntime(ctx.paseo);
       await stowFenceLocks.runExclusive([STOW_FENCE_KEY], async () => {}, { signal: ctx.signal });
-    }));
+      return handleRemoteWorkspaceCreateBefore(payload, ctx, remoteHookDeps);
+    }),
+    server.addHook("workspace.create.after", async (payload, ctx: PluginHookContext) => {
+      bindRuntime(ctx.paseo);
+      await handleRemoteWorkspaceCreateAfter(payload, remoteHookDeps);
+    }),
+    ...(["agent.create.before", "agent.open.before"] as const).map(name =>
+      server.addHook(name, async (_event: unknown, ctx: PluginHookContext) => {
+        bindRuntime(ctx.paseo);
+        await stowFenceLocks.runExclusive([STOW_FENCE_KEY], async () => {}, { signal: ctx.signal });
+      })),
+  ];
 
   server.handle(tryCatalogQueryRpc, rpc(async (input, ctx) => {
     bindRuntime(ctx.paseo);

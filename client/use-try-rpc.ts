@@ -29,9 +29,9 @@ type Settled = Exclude<CatalogReply, { status: "loading" }>;
  * Every committed change of RPC binding or request key gets a fresh request id, so a reply is only
  * current for the exact request instance that produced it (A -> B -> A never revives A's old reply).
  */
-export function useCatalog(query: string, tierFilter: Tier, limit: number, revision = 0): CatalogReply {
+export function useCatalog(query: string, tierFilter: Tier, limit: number, revision = 0, enabled = true): CatalogReply {
   const queryCatalog = useRpc(contracts.tryCatalogQueryRpc);
-  const key = JSON.stringify([query, tierFilter, limit, revision]);
+  const key = JSON.stringify([query, tierFilter, limit, revision, enabled]);
   const [req, setReq] = useState({ rpc: queryCatalog, key, id: 1 });
   // Pure render derivation: the next id is visible before the commit-phase sync below.
   const sameReq = req.rpc === queryCatalog && req.key === key;
@@ -41,6 +41,7 @@ export function useCatalog(query: string, tierFilter: Tier, limit: number, revis
   });
   const [settled, setSettled] = useState<Settled | null>(null);
   useEffect(() => {
+    if (!enabled) return;
     const id = activeId, rpc = queryCatalog;
     let live = true;
     rpc({ query, limit, ...(tierFilter === "all" ? {} : { tierFilter }) }).then(data => {
@@ -49,6 +50,6 @@ export function useCatalog(query: string, tierFilter: Tier, limit: number, revis
       if (live) setSettled({ status: "error", requestId: id, error });
     });
     return () => { live = false; };
-  }, [queryCatalog, activeId, query, tierFilter, limit]);
+  }, [queryCatalog, activeId, query, tierFilter, limit, enabled]);
   return settled?.requestId === activeId ? settled : { status: "loading", requestId: activeId };
 }

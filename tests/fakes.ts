@@ -2,7 +2,7 @@
  * Pure in-memory fakes for try-core ports (no real disk, git or Paseo host).
  */
 
-import { basenamePosix, dirnamePosix, joinPosix, normalizePosix } from "../shared/try-core/posix-path.ts";
+import { basenamePosix, dirnamePosix, isFilesystemRoot, joinPosix, normalizePosix } from "../shared/try-core/posix-path.ts";
 import type {
   FilesystemPort,
   GitLayoutInspection,
@@ -55,7 +55,7 @@ export class MemoryFs implements FilesystemPort {
   addDir(path: string, options: { dev?: number; mtimeMs?: number } = {}): void {
     const p = normalizePosix(path);
     const parent = dirnamePosix(p);
-    if (p !== "/" && !this.nodes.has(parent)) this.addDir(parent, { dev: options.dev ?? 1, mtimeMs: 0 });
+    if (!isFilesystemRoot(p) && !this.nodes.has(parent)) this.addDir(parent, { dev: options.dev ?? 1, mtimeMs: 0 });
     this.nodes.set(p, { type: "dir", dev: options.dev ?? this.#parentDev(p), mtimeMs: options.mtimeMs ?? 0, ctimeMs: 0 });
   }
 
@@ -80,7 +80,7 @@ export class MemoryFs implements FilesystemPort {
   resolve(path: string, depth = 0): string {
     if (depth > 40) throw fsError("ELOOP", path);
     const p = normalizePosix(path);
-    if (p === "/") return "/";
+    if (isFilesystemRoot(p)) return p;
     const parent = this.resolve(dirnamePosix(p), depth + 1);
     const candidate = joinPosix(parent, basenamePosix(p));
     const node = this.nodes.get(candidate);
@@ -95,7 +95,7 @@ export class MemoryFs implements FilesystemPort {
   /** Resolves only the parent chain; the leaf is not followed. */
   #lpath(path: string): string {
     const p = normalizePosix(path);
-    if (p === "/") return "/";
+    if (isFilesystemRoot(p)) return p;
     return joinPosix(this.resolve(dirnamePosix(p)), basenamePosix(p));
   }
 
@@ -111,7 +111,7 @@ export class MemoryFs implements FilesystemPort {
   }
 
   #children(dir: string): string[] {
-    const prefix = dir === "/" ? "/" : `${dir}/`;
+    const prefix = isFilesystemRoot(dir) ? dir : `${dir}/`;
     return [...this.nodes.keys()].filter((k) => k !== dir && k.startsWith(prefix) && !k.slice(prefix.length).includes("/"));
   }
 

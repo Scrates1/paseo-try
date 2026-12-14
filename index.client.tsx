@@ -27,7 +27,13 @@ export default function contribute(client: PluginClientContext) {
           if (res.blocked.length) throw new Error(res.blocked.map(b => errorText(b.code, k => resolveMessage(client.i18n, k))).join("\n"));
         } }),
       client.addSlashCommand({ name: "try", context: "workspace", description: m("search"), argumentHint: m("search"),
-        onSubmit: (ctx: Pick<PluginClientContext, "openScreen"> & { args: string }) => ctx.openScreen({screenId: "try", params: {q: ctx.args, queryNonce: nextNonce()}}) }),
+        onSubmit: (ctx: Pick<PluginClientContext, "openScreen"> & { args: string; workspace?: { hostId?: string; ref?: { hostId?: string } } }) => {
+          const hostId = ctx.workspace?.hostId ?? ctx.workspace?.ref?.hostId ?? "";
+          return ctx.openScreen({
+            screenId: "try",
+            params: { q: ctx.args, queryNonce: nextNonce(), hostId },
+          });
+        } }),
     ];
   } catch (error) {
     unbindLocale();

@@ -1,8 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { View, Text, type TextInput as NativeInput } from "react-native";
-import type { PluginPopoverProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { useSettings, type PluginPopoverProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { ScrollView, SidebarRow, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { trySettings } from "../shared/settings.ts";
 import { Button, row, useSubmission } from "./controls.tsx";
+import { DevicePicker } from "./device-picker.tsx";
+import { OtherDevicesSection } from "./other-devices-section.tsx";
+import { useKnownHosts } from "./remote-host.ts";
+import { useMultiHostCatalog } from "./use-multi-host-catalog.ts";
+import { resolveTargetSelection, type Pending } from "./try-screen-state.ts";
+import { useHostLauncher, useLiveActionContext, usePendingSubmitEffect, usePinDefaultHost, useWebInputKeydown, type InputKeyEvent } from "./use-host-executor.ts";
 import { useCatalog, useTryRpc, type Catalog, type CatalogReply, type Intent } from "./use-try-rpc.ts";
 import { errorText, useText } from "./i18n.ts";
 
@@ -11,125 +18,218 @@ export function SidebarHeader(props: PluginSidebarItemProps) {
   const data = catalog.status === "ready" ? catalog.data : undefined;
   const { t } = useText();
   const badge = data ? (data.idleCandidateCount ? "🧹 " + data.idleCandidateCount : t("active") + " " + data.stats.activeTryWorkspaces) : "";
-  return <SidebarRow icon="Zap" label={["Try", badge].filter(Boolean).join(" · ")} active={props.currentScreen?.screenId === "try"}
-    onPress={() => props.openScreen({ screenId: "try" })} trailing={<Button colors={props.theme.colors} label={t("quick")}
-      onPress={event => { event?.stopPropagation?.(); props.openPopover(TryQuickPopover); }} />} />;
+  return (
+    <SidebarRow
+      icon="Zap"
+      label={["Try", badge].filter(Boolean).join(" · ")}
+      active={props.currentScreen?.screenId === "try"}
+      onPress={() => props.openScreen({ screenId: "try" })}
+      trailing={
+        <Button
+          colors={props.theme.colors}
+          label={t("quick")}
+          onPress={event => {
+            event?.stopPropagation?.();
+            props.openPopover(TryQuickPopover);
+          }}
+        />
+      }
+    />
+  );
 }
 
 let jumpSeq = 0;
 const nextJumpNonce = () => `${Date.now()}:${++jumpSeq}`;
 
-interface KeyEvent { key: string; isComposing?: boolean; repeat?: boolean; altKey?: boolean; shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }
-interface Pending { readonly requestId: number; readonly epoch: number; readonly spawnAgent: boolean }
-interface PopoverState { readonly query: string; readonly epoch: number; readonly pending: Pending | null }
+interface PopoverState {
+  readonly query: string;
+  readonly targetHostId: string | null;
+  readonly localReturnSeq: number;
+  readonly epoch: number;
+  readonly pending: Pending | null;
+}
 
-/** Go opens the top match; it creates only when a complete, error-free scan proves nothing matches. */
-function topIntent(data: Catalog, query: string): Intent | null {
+/**
+ * Go opens the top match; it auto-creates ONLY when a complete, full-disk local scan proves nothing matches.
+ * On remote hosts (registered-only scope), Enter opens matches and leaves creation to explicit Create click.
+ */
+function topIntent(data: Catalog, query: string, isLocalHost: boolean): Intent | null {
   const first = data.entries[0]?.item;
   if (first) return { action: "open", targetPath: first.realPath };
-  if (query.trim().length > 0 && data.observationComplete && data.rootErrors.length === 0) return { action: "create", query };
+  if (isLocalHost && query.trim().length > 0 && data.observationComplete && data.rootErrors.length === 0) {
+    return { action: "create", query };
+  }
   return null;
 }
 
+function buildPopoverJumpParams(outcome: { readonly hostId: string; readonly workspaceId: string; readonly agentId: string | null }) {
+  return {
+    jumpWorkspaceId: outcome.workspaceId,
+    jumpHostId: outcome.hostId,
+    ...(outcome.agentId ? { jumpAgentId: outcome.agentId } : {}),
+    jumpNonce: nextJumpNonce(),
+  };
+}
+
+function isQuickEnterKey(e: InputKeyEvent, platform: string): boolean {
+  return platform === "web" && e.key === "Enter" && !e.isComposing && !e.repeat && !e.altKey && !e.ctrlKey && !e.metaKey;
+}
+
+function isRemotePartialCatalog(targetReady: boolean, isLocalTarget: boolean, catalog: CatalogReply): boolean {
+  return targetReady && !isLocalTarget && catalog.status === "ready"
+    && (!catalog.data.observationComplete || catalog.data.rootErrors.length > 0);
+}
+
 export function TryQuickPopover(props: PluginPopoverProps) {
-  const [ui, setUi] = useState<PopoverState>({ query: "", epoch: 0, pending: null });
-  const { t } = useText(), toast = useToast();
-  const catalog = useCatalog(ui.query, "all", 6);
-  const { executeIntent } = useTryRpc(), { submit, busy, isSubmitting, isMounted } = useSubmission();
-  const colors = props.theme.colors, platform = props.layout.platform;
-  const consumedRequestIdRef = useRef(0);
-  const committedEpochRef = useRef(0);
-  const committedRequestIdRef = useRef(catalog.requestId);
-  const committedCatalogStatusRef = useRef<CatalogReply["status"]>(catalog.status);
-  const supersededEpochsRef = useRef(new Set<number>());
-  const expectedEpoch = ui.epoch, expectedRequestId = catalog.requestId, expectedCatalogStatus = catalog.status;
-  const isLivePopover = () => isMounted() && !supersededEpochsRef.current.has(expectedEpoch)
-    && expectedEpoch === committedEpochRef.current
-    && expectedRequestId === committedRequestIdRef.current
-    && expectedCatalogStatus === committedCatalogStatusRef.current;
-  const run = (intent: Intent) => submit(async isMounted => {
-    const res = await executeIntent(intent);
-    if (!isMounted()) return;
-    if (res.warning) toast.show(errorText(res.warning, t));
-    props.close();
-    props.openScreen({ screenId: "try", params: { jumpWorkspaceId: res.workspaceId,
-      ...(res.agentId ? { jumpAgentId: res.agentId } : {}), jumpNonce: nextJumpNonce() } });
+  const [ui, setUi] = useState<PopoverState>({ query: "", targetHostId: null, localReturnSeq: 0, epoch: 0, pending: null });
+  const { t } = useText(), toast = useToast(), settings = useSettings(trySettings);
+  const settingsValues = settings.status === "ready" ? settings.values : null;
+  const hosts = useKnownHosts(props.host);
+  const target = resolveTargetSelection(hosts, props.host.id, ui.targetHostId, settings);
+  const targetHost = target.targetHost;
+  const targetReady = target.ready && targetHost !== null;
+  const isLocalTarget = targetReady && targetHost.isLocal;
+  const { targetCatalog: catalog, scope, worktreeProjectId, otherGroups } = useMultiHostCatalog({
+    hosts, targetHost, targetReady, query: ui.query, tier: "all", limit: 6, revision: 0,
+    localRevisionOffset: ui.localReturnSeq, includeOtherHosts: hosts.length > 1,
   });
-  // An explicit choice supersedes any submit still waiting for results.
-  function press(intent: Intent) {
-    if (!isLivePopover()) return;
-    supersededEpochsRef.current.add(expectedEpoch);
+
+  const { executeIntent } = useTryRpc();
+  const { submit, busy, isSubmitting, isMounted } = useSubmission();
+  const colors = props.theme.colors, platform = props.layout.platform;
+
+  const { unsupportedHosts, contextGen, isLiveContext, executeOnHost, openOtherHost } = useHostLauncher({
+    localHostId: props.host.id,
+    targetHostId: targetHost?.serverId ?? null,
+    targetReady,
+    hosts,
+    agentProfile: settingsValues?.shiftEnterAgentProfile ?? "auto",
+    worktreeProjectId,
+    executeLocal: executeIntent,
+    submit,
+    onWarning: message => toast.show(errorText(message, t)),
+    onPendingConfirmation: () => toast.show(t("remotePendingConfirmation")),
+    onComplete: outcome => {
+      props.close();
+      props.openScreen({ screenId: "try", params: buildPopoverJumpParams(outcome) });
+    },
+  });
+
+  const expected = {
+    epoch: ui.epoch,
+    requestId: catalog.requestId,
+    status: catalog.status as CatalogReply["status"],
+    hostId: targetHost?.serverId ?? null,
+    targetReady,
+    contextGen,
+  };
+  const { isLive: isLivePopover, supersede, supersededEpochs } = useLiveActionContext(expected, isMounted, isLiveContext);
+
+  const press = (intent: Intent) => {
+    if (!isLivePopover() || !targetHost || busy || isSubmitting()) return;
+    supersede();
     setUi(prev => ({ ...prev, epoch: prev.epoch + 1, pending: null }));
-    return run(intent);
-  }
-  function edit(query: string) {
-    if (!isMounted()) return;
-    setUi(prev => ({ query, epoch: prev.epoch + 1, pending: null }));
-  }
-  function submitTop(spawnAgent = false) {
+    return executeOnHost(targetHost, intent, intent.spawnAgent);
+  };
+  const openOther = (hostId: string, targetPath: string, spawnAgent: boolean) => {
     if (!isLivePopover() || busy || isSubmitting()) return;
+    supersede();
+    setUi(prev => ({ ...prev, epoch: prev.epoch + 1, pending: null }));
+    return openOtherHost(hostId, targetPath, spawnAgent);
+  };
+  const edit = (query: string) => {
+    if (isMounted()) setUi(prev => ({ ...prev, query, epoch: prev.epoch + 1, pending: null }));
+  };
+  const selectHost = (serverId: string) => {
+    if (!isMounted() || busy || isSubmitting() || (targetReady && serverId === targetHost.serverId)) return;
+    supersede();
+    setUi(prev => ({
+      ...prev,
+      targetHostId: serverId,
+      localReturnSeq: serverId === props.host.id ? prev.localReturnSeq + 1 : prev.localReturnSeq,
+      epoch: prev.epoch + 1,
+      pending: null,
+    }));
+  };
+  const pinDefaultHost = usePinDefaultHost({
+    localHostId: props.host.id,
+    settings,
+    canAct: () => isMounted() && !busy && !isSubmitting(),
+    submit,
+    onSaved: () => toast.show(t("saved")),
+  });
+
+  function submitTop(spawnAgent = false) {
+    if (!isLivePopover() || !targetHost || busy || isSubmitting()) return;
     if (catalog.status === "ready") {
-      const intent = topIntent(catalog.data, ui.query);
-      if (intent) void run(spawnAgent ? { ...intent, spawnAgent: true } : intent);
-    } else if (catalog.status === "loading") {
-      const requestId = catalog.requestId, epoch = ui.epoch;
-      setUi(prev => prev.epoch !== epoch ? prev : { ...prev, pending: { requestId, epoch, spawnAgent } });
+      const intent = topIntent(catalog.data, ui.query, isLocalTarget);
+      if (intent) void executeOnHost(targetHost, intent, spawnAgent || undefined);
+    } else if (catalog.status === "loading" && expected.hostId) {
+      const { requestId, epoch, hostId } = expected;
+      setUi(prev => prev.epoch !== epoch ? prev : { ...prev, pending: { requestId, hostId, epoch, contextGen, spawnAgent } });
     }
   }
-  function keyPress(e: KeyEvent, prevent: () => void) {
-    if (!isLivePopover() || e.isComposing || e.repeat || busy || isSubmitting() || e.altKey || e.ctrlKey || e.metaKey) return;
-    if (platform !== "web" || e.key !== "Enter") return;
+
+  const keyPress = (e: InputKeyEvent, prevent: () => void) => {
+    if (!isLivePopover() || busy || isSubmitting() || !isQuickEnterKey(e, platform)) return;
     prevent();
     submitTop(!!e.shiftKey);
-  }
+  };
   const input = useRef<NativeInput | null>(null);
-  const keyPressRef = useRef(keyPress);
-  const listenRef = useRef((event: Event) => keyPressRef.current(event as unknown as KeyEvent, () => {
-    event.preventDefault(); event.stopPropagation();
-  }));
-  const webNode = useRef<EventTarget | null>(null);
-  useLayoutEffect(() => {
-    committedEpochRef.current = ui.epoch;
-    committedRequestIdRef.current = catalog.requestId;
-    committedCatalogStatusRef.current = catalog.status;
-    keyPressRef.current = keyPress;
-    const node = input.current as (NativeInput & Partial<EventTarget>) | null;
-    if (platform !== "web" || !node?.addEventListener || !node.removeEventListener) return;
-    const target = node as NativeInput & EventTarget, listen = listenRef.current;
-    webNode.current = target;
-    target.addEventListener("keydown", listen, true);
-    return () => { target.removeEventListener("keydown", listen, true); webNode.current = null; };
+  const webNode = useWebInputKeydown(platform, input, keyPress);
+
+  usePendingSubmitEffect({
+    pending: ui.pending,
+    catalog,
+    targetHostId: targetHost?.serverId ?? null,
+    targetReady,
+    contextGen,
+    epoch: ui.epoch,
+    blocked: busy || isSubmitting() || !targetReady,
+    supersededEpochs,
+    clearPending: pending => setUi(prev => prev.pending === pending ? { ...prev, pending: null } : prev),
+    resolveIntent: readyData => topIntent(readyData, ui.query, isLocalTarget),
+    onExecute: (intent, spawnAgent) => { if (targetHost) void executeOnHost(targetHost, intent, spawnAgent || undefined); },
   });
-  // Consume a submit made while results were loading exactly once, against the request it was made for.
-  useEffect(() => {
-    const pending = ui.pending;
-    if (!pending) return;
-    const clear = () => setUi(prev => prev.pending === pending ? { ...prev, pending: null } : prev);
-    if (supersededEpochsRef.current.has(pending.epoch) || pending.requestId !== catalog.requestId || pending.epoch !== ui.epoch) { clear(); return; }
-    if (catalog.status === "loading" || consumedRequestIdRef.current === pending.requestId) return;
-    consumedRequestIdRef.current = pending.requestId;
-    clear();
-    if (catalog.status !== "ready" || busy || isSubmitting()) return;
-    const intent = topIntent(catalog.data, ui.query);
-    if (intent) void run(pending.spawnAgent ? { ...intent, spawnAgent: true } : intent);
-  });
-  const entries = catalog.status === "ready" ? catalog.data.entries : [];
-  return <View style={{ flexShrink: 1, maxHeight: 400, padding: 12, gap: 8 }}>
-    <View style={{ ...row, flexWrap: "nowrap" }}>
-      <TextInput ref={input} autoFocus={!props.layout.compact} value={ui.query} onChangeText={edit} returnKeyType="go"
-        blurOnSubmit={platform === "web" ? false : undefined} submitBehavior={platform === "web" ? "submit" : undefined}
-        style={{ flex: 1, minHeight: 44, paddingHorizontal: 10, color: colors.foreground, backgroundColor: colors.surface1,
-          borderColor: colors.border, borderWidth: 1, borderRadius: 8 }}
-        accessibilityLabel={t("search")} placeholder={t("search")} placeholderTextColor={colors.foregroundMuted}
-        onSubmitEditing={platform === "ios" ? () => submitTop(false) : undefined}
-        onKeyPress={event => { if (!webNode.current) keyPress(event.nativeEvent, () => event.preventDefault()); }} />
-      <Button colors={colors} disabled={busy} label={t("go")} onPress={() => submitTop(false)} />
+
+  const entries = targetReady && catalog.status === "ready" ? catalog.data.entries : [];
+  const remotePartial = isRemotePartialCatalog(targetReady, isLocalTarget, catalog);
+  const targetUnavailable = !targetReady;
+  return (
+    <View style={{ flexShrink: 1, maxHeight: 400, padding: 12, gap: 8 }}>
+      <DevicePicker hosts={hosts} targetHost={targetHost} targetStatus={target.status} targetReasonDetail={target.reasonDetail}
+        defaultHostId={target.effectiveDefaultHostId} unsupportedHostIds={new Set(unsupportedHosts)} colors={colors} compact
+        presentation="inline" disabled={busy} onSelectHost={selectHost}
+        onPinDefault={settings.status === "ready" ? pinDefaultHost : undefined} />
+      <View style={{ ...row, flexWrap: "nowrap" }}>
+        <TextInput ref={input} autoFocus={!props.layout.compact} value={ui.query} onChangeText={edit} returnKeyType="go"
+          blurOnSubmit={platform === "web" ? false : undefined} submitBehavior={platform === "web" ? "submit" : undefined}
+          style={{ flex: 1, minHeight: 44, paddingHorizontal: 10, color: colors.foreground, backgroundColor: colors.surface1,
+            borderColor: colors.border, borderWidth: 1, borderRadius: 8 }}
+          accessibilityLabel={t("search")} placeholder={t("search")} placeholderTextColor={colors.foregroundMuted}
+          onSubmitEditing={platform === "ios" ? () => submitTop(false) : undefined}
+          onKeyPress={event => { if (!webNode.current) keyPress(event.nativeEvent, () => event.preventDefault()); }} />
+        <Button colors={colors} disabled={busy || targetUnavailable} label={t("go")} onPress={() => submitTop(false)} />
+      </View>
+      {scope === "registered_only" && (
+        <Text style={{ color: remotePartial ? colors.statusWarning : colors.foregroundMuted, fontSize: 12 }}>
+          {remotePartial ? `${t("ERR_OBSERVATION_INCOMPLETE")} · ${t("remoteScopeHint")}` : t("remoteScopeHint")}
+        </Text>
+      )}
+      {catalog.status === "error" && <Text style={{ color: colors.statusDanger }}>{errorText(catalog.error, t)}</Text>}
+      <ScrollView style={{ flexGrow: 0, flexShrink: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6 }}>
+        {entries.map(({ item }) => (
+          <Button key={item.id} colors={colors} disabled={busy || targetUnavailable} label={item.basename}
+            onPress={() => press({ action: "open", targetPath: item.realPath })} />
+        ))}
+        <View>
+          <Button colors={colors} disabled={busy || targetUnavailable} label={t("create")}
+            onPress={() => press({ action: "create", query: ui.query })} />
+        </View>
+        <OtherDevicesSection groups={otherGroups} colors={colors} busy={busy || targetUnavailable} onOpen={(hostId, targetPath, spawnAgent) => {
+          void openOther(hostId, targetPath, spawnAgent);
+        }} />
+      </ScrollView>
     </View>
-    {catalog.status === "error" && <Text style={{color: colors.statusDanger}}>{errorText(catalog.error, t)}</Text>}
-    <ScrollView style={{ flexGrow: 0, flexShrink: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6 }}>
-      {entries.map(({ item }) => <Button key={item.id} colors={colors} disabled={busy}
-        label={item.basename} onPress={() => press({ action: "open", targetPath: item.realPath })} />)}
-      <View><Button colors={colors} disabled={busy} label={t("create")} onPress={() => press({ action: "create", query: ui.query })} /></View>
-    </ScrollView>
-  </View>;
+  );
 }

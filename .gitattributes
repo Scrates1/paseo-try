@@ -15,3 +15,5 @@ SECURITY.md export-ignore
 code-health.json export-ignore
 scripts export-ignore
 tests export-ignore
+release.config.json export-ignore
+specs export-ignore

@@ -16,5 +16,6 @@ export const trySettings = defineSettings({
     autoArchiveEnabled: z.boolean().default(true),
     autoArchiveIdleHours: z.number().int().min(1).max(720).default(12),
     cleanupDefaultMode: z.enum(["stow", "trash"]).default("trash"),
+    defaultTargetHostId: z.string().default(""),
   }),
 });

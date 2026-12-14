@@ -8,10 +8,13 @@ import {
   dirnamePosix,
   joinPosix,
   hasControlChars,
+  hasParentSegment,
   isAbsolutePosix,
+  isFilesystemRoot,
   isSameOrSubpath,
   isStrictSubpath,
   isValidEntryName,
+  isWindowsDriveAbsolute,
   normalizePosix,
 } from "./posix-path.ts";
 import type {
@@ -51,7 +54,17 @@ export type TryErrorCode =
   | "ERR_LOCK_ABORTED"
   | "ERR_LOCK_TIMEOUT"
   | "ERR_SHARED_PROJECT"
-  | "ERR_CONCURRENT_HOST_CHANGE";
+  | "ERR_CONCURRENT_HOST_CHANGE"
+  | "ERR_REMOTE_PROTOCOL_INVALID"
+  | "ERR_REMOTE_TARGET_MISMATCH"
+  | "ERR_REMOTE_NONCE_CONFLICT"
+  | "ERR_REMOTE_CREATE_IN_FLIGHT"
+  | "ERR_REMOTE_ACK_INVALID"
+  | "ERR_REMOTE_TRY_UNSUPPORTED"
+  | "ERR_REMOTE_HOST_OFFLINE"
+  | "ERR_REMOTE_WORKTREE_UNSUPPORTED"
+  | "ERR_REMOTE_TIMEOUT"
+  | "ERR_REMOTE_AGENT_FORBIDDEN";
 
 /** Single fence key shared by explicit stow (manual + sweeper) and host `waits: true` hooks. */
 export const STOW_FENCE_KEY = "stow:fence";
@@ -218,13 +231,14 @@ export class AsyncLockRegistry {
 // Path sandbox
 // ---------------------------------------------------------------------------
 
-/** Normalizes and validates configured roots (absolute, not `/`, no control chars). */
+/** Normalizes and validates configured roots (absolute, not `/` or drive root, no control chars or `..`). */
 export function normalizeRoot(rootPath: string, label: string): string {
   if (
     typeof rootPath !== "string" ||
     !isAbsolutePosix(rootPath) ||
     hasControlChars(rootPath) ||
-    normalizePosix(rootPath) === "/"
+    hasParentSegment(rootPath) ||
+    isFilesystemRoot(normalizePosix(rootPath))
   ) {
     throw new TryCoreError("ERR_INVALID_INPUT", `${label} must be an absolute non-root path`);
   }
@@ -233,9 +247,9 @@ export function normalizeRoot(rootPath: string, label: string): string {
 
 /** Resolve even a future destination through its nearest existing parent. */
 async function projectedRealpath(fs: Pick<FilesystemPort, "realpath">, path: string): Promise<string> {
-  let parent = path;
+  let parent = normalizePosix(path);
   const suffix: string[] = [];
-  while (parent !== "/") {
+  while (!isFilesystemRoot(parent)) {
     try {
       return joinPosix(await fs.realpath(parent), ...suffix.reverse());
     } catch {
@@ -243,7 +257,7 @@ async function projectedRealpath(fs: Pick<FilesystemPort, "realpath">, path: str
       parent = dirnamePosix(parent);
     }
   }
-  return path;
+  return normalizePosix(path);
 }
 
 /** Keep the leaf's physical location even when its referent is missing. */
@@ -288,8 +302,9 @@ export async function resolveRootTopology(
   const ancestors = new Set<string>();
   const roots: TypedRoot[] = [];
   for (const root of configured) {
-    let prefix = "/";
-    for (const segment of root.path.slice(1).split("/")) {
+    let prefix = isWindowsDriveAbsolute(root.path) ? `${root.path.slice(0, 2)}/` : "/";
+    const segments = (isWindowsDriveAbsolute(root.path) ? root.path.slice(3) : root.path.slice(1)).split("/").filter(Boolean);
+    for (const segment of segments) {
       prefix = joinPosix(prefix, segment);
       if (prefixes.has(prefix)) continue;
       const variants = await pathVariants(fs, prefix);
@@ -408,7 +423,7 @@ export interface MatchedSessions {
 
 /** `true` when `candidate` equals one of `aliases` or lives below one. */
 export function pathMatchesAliases(candidate: string, aliases: readonly string[]): boolean {
-  return aliases.some((alias) => isSameOrSubpath(alias, candidate) && normalizePosix(alias) !== "/");
+  return aliases.some((alias) => isSameOrSubpath(alias, candidate) && !isFilesystemRoot(normalizePosix(alias)));
 }
 
 export function isAgentBusy(agent: LiveAgentSummary): boolean {

@@ -43,8 +43,8 @@ function highlighted(name: string, hits: number[], colors: Colors) {
   return parts;
 }
 
-export function CatalogRow({ entry, colors, marked, selected, open, worktree, graduate, rename, cleanup, mark }: {
-  entry: Catalog["entries"][number]; colors: Colors; marked: boolean; selected: boolean;
+export function CatalogRow({ entry, colors, marked, selected, remoteOnly, open, worktree, graduate, rename, cleanup, mark }: {
+  entry: Catalog["entries"][number]; colors: Colors; marked: boolean; selected: boolean; remoteOnly?: boolean;
   open(agent: boolean): void; worktree(): void; graduate(): void; rename(): void; cleanup(): void; mark(): void;
 }) {
   const { t, locale } = useText(), { item, highlightPositions, matchedField } = entry;
@@ -64,10 +64,10 @@ export function CatalogRow({ entry, colors, marked, selected, open, worktree, gr
       <Button colors={colors} label={t("open")} onPress={() => open(false)} />
       <Button colors={colors} label={t("agent")} onPress={() => open(true)} />
       {item.isGitRepo && <Button colors={colors} label="🌿 Worktree" onPress={worktree} />}
-      {!item.isSymlink && item.tier === "try" && <Button colors={colors} label={t("graduate")} onPress={graduate} />}
-      {!item.isSymlink && <Button colors={colors} label={t("rename")} onPress={rename} />}
-      <Button colors={colors} label={"🗑️ " + t("cleanup")} onPress={cleanup} />
-      <Button colors={colors} selected={marked} label={t(marked ? "selected" : "mark")} onPress={mark} />
+      {!remoteOnly && !item.isSymlink && item.tier === "try" && <Button colors={colors} label={t("graduate")} onPress={graduate} />}
+      {!remoteOnly && !item.isSymlink && <Button colors={colors} label={t("rename")} onPress={rename} />}
+      {!remoteOnly && <Button colors={colors} label={"🗑️ " + t("cleanup")} onPress={cleanup} />}
+      {!remoteOnly && <Button colors={colors} selected={marked} label={t(marked ? "selected" : "mark")} onPress={mark} />}
     </View>
   </View>;
 }
