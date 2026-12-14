@@ -1,0 +1,17 @@
+# Normalize line endings across OSes
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Exclude dev-only governance, test, and documentation files from `git archive` plugin bundles
+.editorconfig export-ignore
+.gitattributes export-ignore
+.github export-ignore
+.gitignore export-ignore
+AGENTS.md export-ignore
+CONTRIBUTING.md export-ignore
+SECURITY.md export-ignore
+code-health.json export-ignore
+scripts export-ignore
+tests export-ignore
