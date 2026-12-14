@@ -1485,3 +1485,90 @@ test("suspended transition explicit Create or Alt+N tombstones pending submit on
   assert.deepEqual(sent(exec), [{action: "create", query: "screen-alt", spawnAgent: false}], "tombstoned TryScreen Shift+Enter pending submit must never fire a second RPC");
   replayTransition(); ui2.render(); await ui2.settle();
 });
+
+test("unmounted GraduateModal and CleanupModal onOpenChange and local callbacks cannot dismiss or mutate across settings ready -> loading -> ready", async () => {
+  const cases = [
+    {
+      name: "GraduateModal",
+      title: "🎓 Graduate",
+      open(ui: ReturnType<typeof mount>) { ui.find("Pressable", "🎓 Graduate").onPress(); ui.render(); },
+      captureLocal(ui: ReturnType<typeof mount>) {
+        const edit = ui.find("TextInput", "Target project name").onChangeText;
+        return () => edit("stale-draft");
+      },
+    },
+    {
+      name: "CleanupModal",
+      title: "Clean up",
+      open(ui: ReturnType<typeof mount>) { ui.find("Pressable", "🗑️ Clean up").onPress(); ui.render(); },
+      captureLocal(ui: ReturnType<typeof mount>) {
+        const hardDelete = ui.find("Pressable", "Permanently delete files").onPress;
+        hardDelete(); ui.render();
+        const confirmToggle = ui.find("Pressable", "☐ I confirm permanent deletion").onPress;
+        const stowMode = ui.find("Pressable", "Stow and keep files").onPress;
+        return () => { stowMode(); confirmToggle(); };
+      },
+    },
+  ] as const;
+
+  try {
+    for (const modalCase of cases) {
+      // Case 1: settings "ready" -> "loading" with surviving parent useLayoutEffect invoking retained onOpenChange(false) during unmount commit.
+      state.status = "ready";
+      let onLayoutCommit: (() => void) | null = null;
+      function Parent(props: Props) {
+        hooks.useLayoutEffect(() => { onLayoutCommit?.(); });
+        return jsx(TryScreen, props);
+      }
+      const ui1 = mount(Parent, setup()); await ui1.settle();
+      modalCase.open(ui1);
+      assert.deepEqual(ui1.all("Modal").map(m => m.title), [modalCase.title]);
+      const staleDismiss1 = ui1.find("Modal").onOpenChange;
+      const invokeStaleLocal1 = modalCase.captureLocal(ui1);
+
+      let layoutRan = 0;
+      onLayoutCommit = () => {
+        layoutRan++;
+        staleDismiss1(false);
+        invokeStaleLocal1();
+      };
+      state.status = "loading";
+      ui1.render();
+      onLayoutCommit = null;
+      await ui1.settle();
+      assert.equal(layoutRan, 1, modalCase.name + ": parent layout effect ran during ready -> loading unmount");
+      assert.deepEqual(ui1.all("Modal"), []);
+      assert.ok(ui1.has("Pressable", "Cancel"), modalCase.name + ": settings-loading fallback row must remain visible");
+      ui1.assertNoLateUpdates();
+
+      // Restoring settings.status to "ready" remounts the modal cleanly.
+      state.status = "ready";
+      ui1.render(); await ui1.settle();
+      assert.deepEqual(ui1.all("Modal").map(m => m.title), [modalCase.title]);
+
+      // Case 2: settings "ready" -> "loading" -> "ready" remount with same gradId/overlayId; first instance's retained onOpenChange(false) is inert.
+      state.status = "ready";
+      const ui2 = mount(TryScreen, setup()); await ui2.settle();
+      modalCase.open(ui2);
+      const firstDismiss = ui2.find("Modal").onOpenChange;
+      const firstLocal = modalCase.captureLocal(ui2);
+
+      state.status = "loading"; ui2.render();
+      assert.ok(ui2.has("Pressable", "Cancel"));
+      state.status = "ready"; ui2.render(); await ui2.settle();
+      assert.deepEqual(ui2.all("Modal").map(m => m.title), [modalCase.title]);
+
+      firstDismiss(false);
+      firstLocal();
+      ui2.render(); await ui2.settle();
+      assert.deepEqual(ui2.all("Modal").map(m => m.title), [modalCase.title], modalCase.name + ": first instance dismiss must not close remounted modal");
+      ui2.assertNoLateUpdates();
+
+      // Only the live remounted modal's onOpenChange(false) closes it.
+      ui2.find("Modal").onOpenChange(false); ui2.render(); await ui2.settle();
+      assert.deepEqual(ui2.all("Modal"), []);
+    }
+  } finally {
+    state.status = "ready";
+  }
+});
