@@ -82,6 +82,7 @@ const handlers: Record<string, (input: Props) => unknown> = {};
 const bindings = new Map<string, (input: Props) => Promise<unknown>>();
 const state = {status: "ready", values: trySettings.schema.parse({}), revision: "r7", saving: false, saveError: null,
   save: async (values: Props, revision: string) => { calls.push({name: "save", input: {values, revision}}); return true; }};
+let activeLocale = "en";
 const sdk = {
   useSettings: () => state,
   useRpc(contract: {name: string; input: {parse(value: unknown): Props}}) {
@@ -93,7 +94,7 @@ const sdk = {
     return bindings.get(contract.name);
   },
   defineTranslations: (value: Props) => ({ ...value, message: (key: string) => value.resources.en[key] }),
-  useTranslation: (value: Props) => ({locale: "en", t: (key: string) => value.resources.en[key]}),
+  useTranslation: (value: Props) => ({locale: activeLocale, t: (key: string) => (value.resources[activeLocale] ?? value.resources.en)[key]}),
 };
 const jsx = (type: Element["type"], props: Props, key?: string): Element => ({type, props, key});
 const Modal = Object.assign((props: Props) => jsx("Modal", props), {Content: "Modal.Content"});
@@ -123,6 +124,7 @@ const {TryScreen} = await import("../client/try-screen.tsx");
 const {SettingsScreen} = await import("../client/settings-screen.tsx");
 const {SidebarHeader, TryQuickPopover} = await import("../client/sidebar-header.tsx");
 const {formatRelativeAge} = await import("../client/catalog-row.tsx");
+const {decodeWireError, errorText, messages} = await import("../client/i18n.ts");
 
 function mount(component: Element["type"], props: Props) {
   const root: Root = {dirty: false, layoutEffects: [], effects: [], postUnmountUpdates: 0};
@@ -1570,5 +1572,201 @@ test("unmounted GraduateModal and CleanupModal onOpenChange and local callbacks 
     }
   } finally {
     state.status = "ready";
+  }
+});
+
+// ---- RPC Wire Error Bijection & Direct-Read Regressions (rpc-error-wire-v2) ----
+
+function daemonRpcError(serverMessage: string, options: {code?: string; requestType?: string} = {}) {
+  const code = options.code ?? "handler_error";
+  const requestType = options.requestType ?? "plugin.rpc.invoke.request";
+  const err = new Error(`Request failed: ${serverMessage} requestType=${requestType} code=${code}`);
+  return Object.assign(err, {code, requestType});
+}
+
+function makeTranslator(locale: "en" | "zh-CN") {
+  const resources = messages.resources as Record<string, Record<string, string>>;
+  const table = resources[locale];
+  return (key: string) => table[key];
+}
+
+test("decodeWireError preserves total bijection across tagged, untagged, escaped RAW, and double-prefixed wire payloads", () => {
+  const suffix = " requestType=plugin.rpc.invoke.request code=handler_error";
+  const taggedFuture = decodeWireError(daemonRpcError("[paseo-try:ERR_FUTURE_1] notes"));
+  const untaggedBracket = decodeWireError(daemonRpcError("[ERR_FUTURE_1] notes"));
+  const escapedRaw = decodeWireError(daemonRpcError("[paseo-try:RAW] [paseo-try:ERR_ACTIVE_SESSION] notes"));
+  const doubleRequestFailed = decodeWireError(daemonRpcError("Request failed: [paseo-try:ERR_ACTIVE_SESSION] notes"));
+
+  assert.deepEqual(taggedFuture, {code: "ERR_FUTURE_1", message: `Request failed: notes${suffix}`});
+  assert.deepEqual(untaggedBracket, {code: null, message: `Request failed: [ERR_FUTURE_1] notes${suffix}`});
+  assert.deepEqual(escapedRaw, {code: null, message: `Request failed: [paseo-try:ERR_ACTIVE_SESSION] notes${suffix}`});
+  assert.deepEqual(doubleRequestFailed, {code: null, message: `Request failed: Request failed: [paseo-try:ERR_ACTIVE_SESSION] notes${suffix}`});
+
+  // All 4 decoded tuples are pairwise distinct.
+  const serialized = new Set([taggedFuture, untaggedBracket, escapedRaw, doubleRequestFailed].map(v => JSON.stringify(v)));
+  assert.equal(serialized.size, 4);
+});
+
+test("decodeWireError enforces direct-read getter counts on Error instances, plain objects, non-string messages, and self-returning message with Symbol.toStringTag", () => {
+  // 1. Stateful Error instance: each getter read at most once.
+  let errCodeReads = 0, errMsgReads = 0, errReqReads = 0;
+  const statefulErr = new Error("placeholder");
+  Object.defineProperties(statefulErr, {
+    code: {configurable: true, enumerable: true, get() { return ++errCodeReads === 1 ? "handler_error" : "other_error"; }},
+    message: {configurable: true, enumerable: false, get() { return ++errMsgReads === 1 ? "Request failed: [paseo-try:ERR_ACTIVE_SESSION] busy" : "second-read"; }},
+    requestType: {configurable: true, enumerable: true, get() { return ++errReqReads === 1 ? "plugin.rpc.invoke.request" : "other.request"; }},
+  });
+  assert.deepEqual(decodeWireError(statefulErr), {code: "ERR_ACTIVE_SESSION", message: "Request failed: busy"});
+  assert.deepEqual([errCodeReads, errMsgReads, errReqReads], [1, 1, 1]);
+
+  // 2. Stateful plain object: each getter read at most once.
+  let objCodeReads = 0, objMsgReads = 0, objReqReads = 0;
+  const statefulObj = {
+    get code() { return ++objCodeReads === 1 ? "handler_error" : "other_error"; },
+    get message() { return ++objMsgReads === 1 ? "Request failed: [paseo-try:ERR_TARGET_EXISTS] exists" : "second-read"; },
+    get requestType() { return ++objReqReads === 1 ? "plugin.rpc.invoke.request" : "other.request"; },
+  };
+  assert.deepEqual(decodeWireError(statefulObj), {code: "ERR_TARGET_EXISTS", message: "Request failed: exists"});
+  assert.deepEqual([objCodeReads, objMsgReads, objReqReads], [1, 1, 1]);
+
+  // 3. Plain object whose .message getter returns 123 on read 1 and "second" on read 2, with toString() reading this.message.
+  let numMsgReads = 0, numToStringCalls = 0;
+  const numericMsgObj = {
+    get message() { return ++numMsgReads === 1 ? 123 : "second"; },
+    toString() { numToStringCalls++; return String(this.message); },
+  };
+  assert.deepEqual(decodeWireError(numericMsgObj), {code: null, message: "123"});
+  assert.equal(numMsgReads, 1);
+  assert.equal(numToStringCalls, 0);
+
+  // 4. Combined self-returning .message getter + [Symbol.toStringTag] getter that re-reads this.message.
+  let selfMsgReads = 0, toStringTagReads = 0;
+  const combinedFixture = {
+    get message() { selfMsgReads++; return this; },
+    get [Symbol.toStringTag]() { toStringTagReads++; return String(this.message); },
+  };
+  assert.deepEqual(decodeWireError(combinedFixture), {code: null, message: "[object Object]"});
+  assert.equal(selfMsgReads, 1);
+  assert.equal(toStringTagReads, 0);
+
+  // 5. Function-valued and null/undefined .message values never invoke toString.
+  assert.deepEqual(decodeWireError({message: () => "ignored"}), {code: null, message: "[Function]"});
+  assert.deepEqual(decodeWireError({message: null}), {code: null, message: ""});
+  assert.deepEqual(decodeWireError({message: undefined}), {code: null, message: ""});
+});
+
+test("decodeWireError and errorText cover path disambiguation, whitespace, future codes, non-plugin/prefixless/transport errors, and local/string inputs", () => {
+  const tEn = makeTranslator("en");
+  const tZh = makeTranslator("zh-CN");
+
+  // Path-substring disambiguation: misleading directory name must not override the framed ERR_* code, and untagged paths stay raw.
+  const disambig = daemonRpcError("[paseo-try:ERR_TARGET_EXISTS] /code/ERR_ACTIVE_SESSION-ERR_TARGET_EXISTS already exists");
+  assert.equal(decodeWireError(disambig).code, "ERR_TARGET_EXISTS");
+  assert.equal(errorText(disambig, tEn), "A directory entry already uses that name.");
+  assert.equal(errorText(disambig, tZh), "目标名称已被占用。");
+  const untaggedPath = daemonRpcError("Cannot open /code/ERR_ACTIVE_SESSION");
+  assert.equal(decodeWireError(untaggedPath).code, null);
+  assert.equal(errorText(untaggedPath, tEn), untaggedPath.message);
+
+  // Leading-whitespace and newline preservation.
+  const wsTagged = daemonRpcError("[paseo-try:ERR_FUTURE_1]   \nleading");
+  assert.equal(decodeWireError(wsTagged).message, "Request failed:   \nleading requestType=plugin.rpc.invoke.request code=handler_error");
+  assert.equal(errorText(wsTagged, tEn), "Request failed: [ERR_FUTURE_1]   \nleading requestType=plugin.rpc.invoke.request code=handler_error");
+  const wsRaw = daemonRpcError("[paseo-try:RAW] [paseo-try:ERR_ACTIVE_SESSION] \n  raw");
+  assert.equal(decodeWireError(wsRaw).code, null);
+  assert.equal(errorText(wsRaw, tEn), "Request failed: [paseo-try:ERR_ACTIVE_SESSION] \n  raw requestType=plugin.rpc.invoke.request code=handler_error");
+
+  // Unknown future codes fall back with distinct [ERR_FUTURE_1] / [ERR_FUTURE_2] prefixes.
+  const future1 = daemonRpcError("[paseo-try:ERR_FUTURE_1] details");
+  const future2 = Object.assign(new Error("local future"), {code: "ERR_FUTURE_2"});
+  assert.equal(errorText(future1, tEn), "Request failed: [ERR_FUTURE_1] details requestType=plugin.rpc.invoke.request code=handler_error");
+  assert.equal(errorText(future2, tEn), "[ERR_FUTURE_2] local future");
+  assert.notEqual(errorText(future1, tEn), errorText(future2, tEn));
+
+  // Non-plugin requestType and prefixless handler_error are never decoded as plugin ERR_* codes.
+  const nonPlugin = daemonRpcError("[paseo-try:ERR_ACTIVE_SESSION] spoof", {requestType: "workspace.create.request"});
+  assert.equal(decodeWireError(nonPlugin).code, null);
+  assert.equal(errorText(nonPlugin, tEn), nonPlugin.message);
+
+  const prefixless = Object.assign(new Error("[paseo-try:ERR_ACTIVE_SESSION] missing prefix"), {
+    code: "handler_error", requestType: "plugin.rpc.invoke.request",
+  });
+  assert.equal(decodeWireError(prefixless).code, null);
+  assert.equal(errorText(prefixless, tEn), "[paseo-try:ERR_ACTIVE_SESSION] missing prefix");
+
+  // Local client Error (tagged and plain).
+  const localTagged = Object.assign(new Error("[paseo-try:ERR_TARGET_EXISTS] duplicate"), {code: "ERR_TARGET_EXISTS"});
+  assert.deepEqual(decodeWireError(localTagged), {code: "ERR_TARGET_EXISTS", message: "duplicate"});
+  assert.equal(errorText(localTagged, tEn), "A directory entry already uses that name.");
+  const localPlain = new Error("local client error");
+  assert.deepEqual(decodeWireError(localPlain), {code: null, message: "local client error"});
+  assert.equal(errorText(localPlain, tEn), "local client error");
+
+  // Transport error (code: "invalid_response").
+  const transportErr = daemonRpcError("[paseo-try:ERR_ACTIVE_SESSION] bad frame", {code: "invalid_response"});
+  assert.equal(decodeWireError(transportErr).code, null);
+  assert.equal(errorText(transportErr, tEn), transportErr.message);
+
+  // Plain warning string, bare ERR_ACTIVE_SESSION string, and { code, toString() } object.
+  assert.equal(errorText("alias warning", tEn), "alias warning");
+  assert.deepEqual(decodeWireError("ERR_ACTIVE_SESSION"), {code: "ERR_ACTIVE_SESSION", message: "ERR_ACTIVE_SESSION"});
+  assert.equal(errorText("ERR_ACTIVE_SESSION", tEn), "Finish active sessions first.");
+  assert.equal(errorText("ERR_ACTIVE_SESSION", tZh), "请先结束活跃会话。");
+  const blockedObj = {code: "ERR_DIRTY_WORKTREE", toString: () => "dirty"};
+  assert.deepEqual(decodeWireError(blockedObj), {code: "ERR_DIRTY_WORKTREE", message: "dirty"});
+  assert.equal(errorText(blockedObj, tEn), "Git has uncommitted changes or its status could not be verified.");
+  assert.equal(errorText(blockedObj, tZh), "Git 有未提交改动或无法验证状态。");
+});
+
+test("GraduateModal, TryScreen, and TryQuickPopover localize Paseo wire DaemonRpcError errors in en and zh-CN and unescape RAW losslessly", async () => {
+  const locales = [
+    {locale: "en" as const, graduateLabel: "🎓 Graduate", activeText: "Finish active sessions first.", targetText: "A directory entry already uses that name."},
+    {locale: "zh-CN" as const, graduateLabel: "🎓 转正", activeText: "请先结束活跃会话。", targetText: "目标名称已被占用。"},
+  ];
+  try {
+    for (const cfg of locales) {
+      activeLocale = cfg.locale;
+
+      // 1. GraduateModal (try.lifecycle.graduate): localized tagged error + lossless RAW unescape.
+      const gradProps = setup();
+      gradProps.params = {graduatePath: "/fixture/demo", commandNonce: "1"};
+      const gradUi = mount(TryScreen, gradProps); await gradUi.settle();
+      handlers["try.lifecycle.graduate"] = () => Promise.reject(daemonRpcError("[paseo-try:ERR_ACTIVE_SESSION] active workspace"));
+      await gradUi.buttons().filter(b => b.accessibilityLabel === cfg.graduateLabel).pop()!.onPress();
+      await gradUi.settle();
+      assert.equal(toastLog.at(-1), cfg.activeText);
+
+      handlers["try.lifecycle.graduate"] = () => Promise.reject(daemonRpcError("[paseo-try:RAW] [paseo-try:ERR_ACTIVE_SESSION] literal msg"));
+      await gradUi.buttons().filter(b => b.accessibilityLabel === cfg.graduateLabel).pop()!.onPress();
+      await gradUi.settle();
+      assert.equal(toastLog.at(-1), "Request failed: [paseo-try:ERR_ACTIVE_SESSION] literal msg requestType=plugin.rpc.invoke.request code=handler_error");
+      gradUi.unmount();
+
+      // 2. TryScreen catalog error rendering (try.catalog.query via useCatalog): localized tagged error + lossless RAW unescape.
+      const screenProps = setup();
+      handlers[catalogRPC] = () => Promise.reject(daemonRpcError("[paseo-try:ERR_TARGET_EXISTS] /code/demo"));
+      const screenUi = mount(TryScreen, screenProps); await screenUi.settle();
+      assert.ok(screenUi.all("Text").some(p => p.children === cfg.targetText), `TryScreen (${cfg.locale}) must render localized catalog error`);
+
+      handlers[catalogRPC] = () => Promise.reject(daemonRpcError("[paseo-try:RAW] [paseo-try:ERR_TARGET_EXISTS] raw catalog"));
+      bindings.delete(catalogRPC); screenUi.render(); await screenUi.settle();
+      const expectedRawCatalog = "Request failed: [paseo-try:ERR_TARGET_EXISTS] raw catalog requestType=plugin.rpc.invoke.request code=handler_error";
+      assert.ok(screenUi.all("Text").some(p => p.children === expectedRawCatalog), `TryScreen (${cfg.locale}) must unescape RAW catalog error`);
+      screenUi.unmount();
+
+      // 3. TryQuickPopover catalog error rendering (try.catalog.query via useCatalog): localized tagged error + lossless RAW unescape.
+      const popProps = popoverProps();
+      handlers[catalogRPC] = () => Promise.reject(daemonRpcError("[paseo-try:ERR_ACTIVE_SESSION] busy"));
+      const popUi = mount(TryQuickPopover, popProps); await popUi.settle();
+      assert.ok(popUi.all("Text").some(p => p.children === cfg.activeText), `TryQuickPopover (${cfg.locale}) must render localized catalog error`);
+
+      handlers[catalogRPC] = () => Promise.reject(daemonRpcError("[paseo-try:RAW] [paseo-try:ERR_ACTIVE_SESSION] raw pop"));
+      bindings.delete(catalogRPC); popUi.render(); await popUi.settle();
+      const expectedRawPop = "Request failed: [paseo-try:ERR_ACTIVE_SESSION] raw pop requestType=plugin.rpc.invoke.request code=handler_error";
+      assert.ok(popUi.all("Text").some(p => p.children === expectedRawPop), `TryQuickPopover (${cfg.locale}) must unescape RAW catalog error`);
+      popUi.unmount();
+    }
+  } finally {
+    activeLocale = "en";
   }
 });

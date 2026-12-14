@@ -235,8 +235,51 @@ export function resolveMessage(i18n: ClientI18n | null | undefined, key: Message
   return translate(key, typeof locale === "string" && locale ? locale : "en");
 }
 
-export function errorText(error: unknown, t: (key: MessageKey) => string) {
-  const message = error instanceof Error ? error.message : String(error);
-  const code = String((error as { code?: string } | null)?.code ?? message.match(/ERR_[A-Z_]+/)?.[0] ?? "");
-  return code.startsWith("ERR_") && hasKey(code) ? t(code) : message;
+function coerceMessageValue(v: unknown): string {
+  if (typeof v === "string") return v;
+  if (v === null || v === undefined) return "";
+  if (typeof v === "function") return "[Function]";
+  if (typeof v === "object") return "[object Object]";
+  return String(v);
+}
+
+export function decodeWireError(error: unknown): { readonly code: string | null; readonly message: string } {
+  if (typeof error === "string") {
+    return /^ERR_[A-Z0-9_]+$/.test(error) && hasKey(error) ? { code: error, message: error } : { code: null, message: error };
+  }
+  const obj = (typeof error === "object" || typeof error === "function") && error !== null
+    ? (error as { readonly code?: unknown; readonly message?: unknown; readonly requestType?: unknown })
+    : null;
+  const codeVal = obj ? obj.code : undefined;
+  const rawCode = typeof codeVal === "string" ? codeVal : "";
+  const hasMsg = obj !== null && "message" in obj;
+  const rawMessage = hasMsg ? coerceMessageValue(obj.message) : String(error);
+  if (/^ERR_[A-Z0-9_]+$/.test(rawCode)) {
+    const prefix = `[paseo-try:${rawCode}] `;
+    return rawMessage.startsWith(prefix)
+      ? { code: rawCode, message: rawMessage.slice(prefix.length) }
+      : { code: rawCode, message: rawMessage };
+  }
+  if (rawCode === "handler_error") {
+    const reqType = obj ? obj.requestType : undefined;
+    if (reqType === undefined || reqType === "plugin.rpc.invoke.request") {
+      const match = rawMessage.match(/^Request failed: \[paseo-try:(RAW|ERR_[A-Z0-9_]+)\] /);
+      if (match?.[1] === "RAW") {
+        return { code: null, message: rawMessage.replace(/^Request failed: \[paseo-try:RAW\] /, "Request failed: ") };
+      }
+      if (match?.[1] && match[1] !== "RAW") {
+        return { code: match[1], message: rawMessage.replace(/^Request failed: \[paseo-try:ERR_[A-Z0-9_]+\] /, "Request failed: ") };
+      }
+    }
+  }
+  return { code: null, message: rawMessage };
+}
+
+export function errorText(error: unknown, t: (key: MessageKey) => string): string {
+  const decoded = decodeWireError(error);
+  if (decoded.code !== null && hasKey(decoded.code)) return t(decoded.code);
+  if (decoded.code !== null) {
+    return decoded.message.replace(/^(Request failed: )?/, `$1[${decoded.code}] `);
+  }
+  return decoded.message;
 }

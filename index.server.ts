@@ -1,13 +1,128 @@
 import { join } from "node:path";
-import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { NodeFsGitAdapter } from "./server/node-fs-git-adapter.ts";
 import { PaseoDaemonHostAdapter, type HostOptions, type PaseoRuntimeApi } from "./server/paseo-host-adapter.ts";
 import { SweeperScheduler } from "./server/sweeper-scheduler.ts";
 import { trySettings } from "./shared/settings.ts";
 import { tryCatalogQueryRpc, tryExecuteIntentRpc, tryGraduateRpc, tryRenameRpc, tryCleanupRpc, trySweepNowRpc } from "./shared/contracts.ts";
-import { AsyncLockRegistry, AutoStowService, CatalogService, LifecycleService, STOW_FENCE_KEY,
+import { AsyncLockRegistry, AutoStowService, CatalogService, LifecycleService, STOW_FENCE_KEY, TryCoreError,
   formatDatePrefix, parseOmniIntent, parseRemote, rankCatalog, resolveUniqueNameAsync, slugify, stripDatePrefix,
   type OmniIntent, type TryCatalogItem } from "./shared/try-core/index.ts";
+
+Object.freeze(TryCoreError.prototype);
+const framedClones = new WeakSet<Error>();
+
+function isPrimitiveValue(v: unknown): boolean {
+  return v === null || (typeof v !== "object" && typeof v !== "function");
+}
+
+function cloneDetails(raw: unknown): readonly string[] {
+  const out: string[] = [];
+  if (Array.isArray(raw)) {
+    const len = raw.length;
+    for (let i = 0; i < len; i++) {
+      out.push(String(raw[i] ?? ""));
+    }
+  }
+  return Object.freeze(out);
+}
+
+function formatFallbackStack(framedMessage: string): string {
+  try {
+    const s = new Error(framedMessage).stack;
+    return typeof s === "string" ? s : "";
+  } catch {
+    return "";
+  }
+}
+
+function buildFrozenClone(
+  isTryCore: boolean,
+  source: Error | null,
+  framedMessage: string,
+  code: string | undefined,
+  details?: readonly string[],
+): Error {
+  const srcStackDesc = source ? Object.getOwnPropertyDescriptor(source, "stack") : undefined;
+  const stackValue = srcStackDesc && "value" in srcStackDesc && typeof srcStackDesc.value === "string"
+    ? srcStackDesc.value
+    : formatFallbackStack(framedMessage);
+  const clone = new Error(framedMessage);
+  Object.setPrototypeOf(clone, isTryCore ? TryCoreError.prototype : Error.prototype);
+  if (source) {
+    for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(source))) {
+      if (k !== "message" && k !== "code" && k !== "details" && k !== "stack" && "value" in d && isPrimitiveValue(d.value)) {
+        Object.defineProperty(clone, k, {
+          value: d.value,
+          writable: false,
+          enumerable: d.enumerable ?? false,
+          configurable: false,
+        });
+      }
+    }
+  }
+  if (isTryCore) {
+    Object.defineProperty(clone, "details", {
+      value: details ?? Object.freeze([]),
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+  }
+  Object.defineProperty(clone, "code", {
+    value: code,
+    writable: false,
+    enumerable: code !== undefined,
+    configurable: false,
+  });
+  Object.defineProperty(clone, "message", {
+    value: framedMessage,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  Object.defineProperty(clone, "stack", {
+    value: stackValue,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  Object.freeze(clone);
+  framedClones.add(clone);
+  return clone;
+}
+
+function framePayload(code: string | undefined, msg: string): string {
+  if (typeof code === "string" && /^ERR_[A-Z0-9_]+$/.test(code)) return `[paseo-try:${code}] ${msg}`;
+  return msg.startsWith("[paseo-try:") ? `[paseo-try:RAW] ${msg}` : msg;
+}
+
+function withWireErrorCode(error: unknown): never {
+  if (error instanceof Error) {
+    if (framedClones.has(error)) throw error;
+    const isTryCore = error instanceof TryCoreError;
+    const msg = String(error.message ?? "");
+    const rawCode = "code" in error ? (error as { readonly code?: unknown }).code : undefined;
+    const code = typeof rawCode === "string" ? rawCode : undefined;
+    const details = isTryCore ? cloneDetails((error as { readonly details?: unknown }).details) : undefined;
+    throw buildFrozenClone(isTryCore, error, framePayload(code, msg), code, details);
+  }
+  const raw = String(error);
+  if ((typeof error === "object" && error !== null) || typeof error === "function" || raw.startsWith("[paseo-try:")) {
+    throw buildFrozenClone(false, null, framePayload(undefined, raw), undefined);
+  }
+  throw error;
+}
+
+function rpc<I, R>(fn: (input: I, ctx: PluginHandlerContext) => Promise<R>) {
+  return async (input: I, ctx: PluginHandlerContext): Promise<R> => {
+    try {
+      return await fn(input, ctx);
+    } catch (error) {
+      return withWireErrorCode(error);
+    }
+  };
+}
 
 async function preview(intent: OmniIntent, items: readonly TryCatalogItem[], fs: NodeFsGitAdapter, root: string, now: number) {
   if (intent.kind === "browse") return null;
@@ -64,7 +179,7 @@ export default function contribute(server: PluginServerContext, options: HostOpt
       await stowFenceLocks.runExclusive([STOW_FENCE_KEY], async () => {}, { signal: ctx.signal });
     }));
 
-  server.handle(tryCatalogQueryRpc, async (input, ctx) => {
+  server.handle(tryCatalogQueryRpc, rpc(async (input, ctx) => {
     bindRuntime(ctx.paseo);
     const { config, catalog } = await services(ctx.paseo);
     const snapshot = await catalog.scan();
@@ -78,8 +193,8 @@ export default function contribute(server: PluginServerContext, options: HostOpt
       idleCandidateCount: config.autoArchiveEnabled ? scheduler.idleCandidateCount : 0,
       stats: { totalTries: tries.length, totalCode: snapshot.items.length - tries.length,
         activeTryWorkspaces: new Set(tries.flatMap(item => item.workspaces.map(w => w.workspaceId))).size } });
-  });
-  server.handle(tryExecuteIntentRpc, async (input, ctx) => {
+  }));
+  server.handle(tryExecuteIntentRpc, rpc(async (input, ctx) => {
     bindRuntime(ctx.paseo);
     const { config, lifecycle } = await services(ctx.paseo);
     const opts = { spawnAgent: input.spawnAgent ? { providerModel: config.shiftEnterAgentProfile } : undefined };
@@ -96,23 +211,23 @@ export default function contribute(server: PluginServerContext, options: HostOpt
         return lifecycle.cloneRepo({ remoteUrl: remote.remoteUrl, slug, prNumber, ...opts });
       }
     }
-  });
-  server.handle(tryGraduateRpc, async (input, ctx) => {
+  }));
+  server.handle(tryGraduateRpc, rpc(async (input, ctx) => {
     bindRuntime(ctx.paseo);
     return (await services(ctx.paseo)).lifecycle.graduate(input);
-  });
-  server.handle(tryRenameRpc, async (input, ctx) => {
+  }));
+  server.handle(tryRenameRpc, rpc(async (input, ctx) => {
     bindRuntime(ctx.paseo);
     return (await services(ctx.paseo)).lifecycle.renameEntry(input);
-  });
-  server.handle(tryCleanupRpc, async (input, ctx) => {
+  }));
+  server.handle(tryCleanupRpc, rpc(async (input, ctx) => {
     bindRuntime(ctx.paseo);
     const { lifecycle } = await services(ctx.paseo);
     const result = await lifecycle.cleanupEntries(input);
     if (input.mode === "stow") await scheduler.refresh();
     return tryCleanupRpc.output.parse(result);
-  });
-  server.handle(trySweepNowRpc, async ({ dryRun = true, projectIds }, ctx) => {
+  }));
+  server.handle(trySweepNowRpc, rpc(async ({ dryRun = true, projectIds }, ctx) => {
     bindRuntime(ctx.paseo);
     const { sweep } = await services(ctx.paseo);
     const report = await sweep.computeCandidates();
@@ -125,6 +240,6 @@ export default function contribute(server: PluginServerContext, options: HostOpt
       : null;
     if (execution) await scheduler.refresh();
     return trySweepNowRpc.output.parse({ dryRun, observationComplete: report.observationComplete, candidates, decisions, execution });
-  });
+  }));
   return () => { scheduler.close(); for (const remove of hooks) remove(); };
 }

@@ -22,7 +22,7 @@ export type Tier = "all" | "try" | "code";
 export type CatalogReply =
   | { readonly status: "loading"; readonly requestId: number }
   | { readonly status: "ready"; readonly requestId: number; readonly data: Catalog }
-  | { readonly status: "error"; readonly requestId: number; readonly error: string };
+  | { readonly status: "error"; readonly requestId: number; readonly error: unknown };
 type Settled = Exclude<CatalogReply, { status: "loading" }>;
 
 /**
@@ -46,7 +46,7 @@ export function useCatalog(query: string, tierFilter: Tier, limit: number, revis
     rpc({ query, limit, ...(tierFilter === "all" ? {} : { tierFilter }) }).then(data => {
       if (live) setSettled({ status: "ready", requestId: id, data });
     }, error => {
-      if (live) setSettled({ status: "error", requestId: id, error: String(error) });
+      if (live) setSettled({ status: "error", requestId: id, error });
     });
     return () => { live = false; };
   }, [queryCatalog, activeId, query, tierFilter, limit]);

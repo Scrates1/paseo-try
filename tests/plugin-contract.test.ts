@@ -9,6 +9,8 @@ import type { PaseoRuntimeApi } from "../server/paseo-host-adapter.ts";
 import { runtimeApp } from "./setup.ts";
 
 const { default: contribute } = await import("../index.server.ts");
+const { TryCoreError } = await import("../shared/try-core/index.ts");
+type TryCoreErr = InstanceType<typeof TryCoreError>;
 const { NodeFsGitAdapter } = await import("../server/node-fs-git-adapter.ts");
 const { PaseoDaemonHostAdapter } = await import("../server/paseo-host-adapter.ts");
 const { trySettings } = await import("../shared/settings.ts");
@@ -51,10 +53,11 @@ function harness(root: string, intervalMs?: number, setup = contribute) {
     providers: { snapshot: async () => ({ entries: [] }) },
   };
   const settingsIds: string[] = [];
+  let beforeSettingsRead: (() => void) | undefined;
   const server: PluginServerContext = {
     registerSettings(def) {
       settingsIds.push(def.id);
-      return { read: async () => ({ status: "ready", values: def.schema.parse(values) }) };
+      return { read: async () => { beforeSettingsRead?.(); return { status: "ready", values: def.schema.parse(values) }; } };
     },
     addHook(name, fn) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
     handle(contract, fn) { handlers.set(contract.name, async value => contract.output.parse(await fn(contract.input.parse(value), { paseo: api }))); },
@@ -71,7 +74,8 @@ function harness(root: string, intervalMs?: number, setup = contribute) {
     assert.ok(handler);
     return contract.output.parse(await handler(input));
   }
-  return { invoke, api, calls, close, hook, hooks, handlers, settingsIds, root, triesRoot, codeRoot, trashRoot, values, observations: () => observations };
+  return { invoke, api, calls, close, hook, hooks, handlers, settingsIds, root, triesRoot, codeRoot, trashRoot, values,
+    observations: () => observations, setBeforeSettingsRead(fn?: () => void) { beforeSettingsRead = fn; } };
 }
 type Harness = ReturnType<typeof harness>;
 async function plugin(testCase: (h: Harness) => Promise<void>, intervalMs?: number) {
@@ -554,4 +558,372 @@ test("a broken index on a main repo preserves linked worktree protection even fo
   const result = await h.invoke(rpc.tryCleanupRpc, { mode: "hard_delete", targetPaths: [main], forceDirty: true });
   assert.equal(result.blocked[0].code, "ERR_UNSUPPORTED_GIT_LAYOUT");
   assert.equal(git(linked, "branch", "--show-current"), "topic");
+}));
+
+async function catchRejection(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  assert.fail("Expected RPC invocation to reject");
+}
+
+function assertFrozenCloneDescriptors(clone: Error): void {
+  assert.equal(Object.isFrozen(clone), true);
+  const stackDesc = Object.getOwnPropertyDescriptor(clone, "stack");
+  assert.ok(stackDesc && "value" in stackDesc);
+  assert.equal(typeof stackDesc.value, "string");
+  assert.equal(stackDesc.writable, false);
+  assert.equal(stackDesc.configurable, false);
+  const descriptors = Object.getOwnPropertyDescriptors(clone);
+  for (const key of Reflect.ownKeys(descriptors)) {
+    const d = Object.getOwnPropertyDescriptor(clone, key);
+    assert.ok(d && "value" in d && d.writable === false && d.configurable === false, `${String(key)} must be an immutable data descriptor`);
+    const v = d.value;
+    const isPrimitive = v === null || (typeof v !== "object" && typeof v !== "function");
+    const isFrozenDetails = key === "details" && Array.isArray(v) && Object.isFrozen(v) && v.every(item => typeof item === "string");
+    assert.ok(isPrimitive || isFrozenDetails, `${String(key)} must be a primitive or frozen details string array`);
+  }
+  assert.throws(() => { (clone as unknown as { stack: unknown }).stack = { leak: true }; }, TypeError);
+}
+
+test("RPC wire framing preserves TryCoreError identity, frozen descriptors, defensive details, and single-frame rethrow", () => plugin(async h => {
+  // Real LifecycleService ERR_TARGET_EXISTS with a misleading path containing both ERR_ACTIVE_SESSION and ERR_TARGET_EXISTS.
+  const src = join(h.triesRoot, "src");
+  const misleadingName = "ERR_ACTIVE_SESSION-ERR_TARGET_EXISTS";
+  await fs.mkdir(src);
+  await fs.mkdir(join(h.codeRoot, misleadingName));
+  const targetExists = await catchRejection(h.invoke(rpc.tryGraduateRpc, { sourcePath: src, targetName: misleadingName }));
+  assert.ok(targetExists instanceof TryCoreError);
+  assert.equal(targetExists.code, "ERR_TARGET_EXISTS");
+  assert.ok(targetExists.message.startsWith("[paseo-try:ERR_TARGET_EXISTS] "));
+  assert.ok(targetExists.message.includes(misleadingName));
+  assert.equal(Object.isFrozen(targetExists), true);
+  assert.equal(Object.isFrozen(targetExists.details), true);
+
+  // Real LifecycleService ERR_ACTIVE_SESSION when a workspace has an active running agent.
+  const activeDir = join(h.triesRoot, "active");
+  await fs.mkdir(activeDir);
+  registered(h, activeDir);
+  h.api.agents.list = async () => ({
+    entries: [{ agent: { id: "a1", workspaceId: "ws", cwd: activeDir, status: "running", createdAt: old, updatedAt: old, requiresAttention: false, pendingPermissions: [] } }],
+    pageInfo: done,
+  });
+  const activeErr = await catchRejection(h.invoke(rpc.tryGraduateRpc, { sourcePath: activeDir, targetName: "active-promoted" }));
+  assert.ok(activeErr instanceof TryCoreError);
+  assert.equal(activeErr.code, "ERR_ACTIVE_SESSION");
+  assert.ok(activeErr.message.startsWith("[paseo-try:ERR_ACTIVE_SESSION] "));
+
+  // Fresh TryCoreError whose message already begins with [paseo-try:ERR_TARGET_EXISTS] + mutable details snapshot.
+  const sourceDetails = ["detail-1"];
+  const prePrefixed = new TryCoreError("ERR_TARGET_EXISTS", "[paseo-try:ERR_TARGET_EXISTS] nested payload", sourceDetails);
+  h.setBeforeSettingsRead(() => { throw prePrefixed; });
+  const clone1 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {}));
+  sourceDetails.push("mutated-after-throw");
+  assert.ok(clone1 instanceof TryCoreError);
+  assert.notEqual(clone1, prePrefixed);
+  assert.equal(clone1.code, "ERR_TARGET_EXISTS");
+  assert.equal(clone1.message, "[paseo-try:ERR_TARGET_EXISTS] [paseo-try:ERR_TARGET_EXISTS] nested payload");
+  assert.deepEqual(clone1.details, ["detail-1"]);
+  assert.equal(Object.isFrozen(clone1), true);
+  assert.equal(Object.isFrozen(clone1.details), true);
+  for (const prop of ["message", "code", "details", "stack"] as const) {
+    const desc = Object.getOwnPropertyDescriptor(clone1, prop);
+    assert.ok(desc && "value" in desc, `missing data descriptor for ${prop}`);
+    assert.equal(desc.writable, false, `${prop} must be non-writable`);
+    assert.equal(desc.configurable, false, `${prop} must be non-configurable`);
+  }
+  assertFrozenCloneDescriptors(clone1);
+
+  // Rethrowing the already-framed clone returns the exact same reference (===) without double-framing.
+  h.setBeforeSettingsRead(() => { throw clone1; });
+  const rethrown = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {}));
+  assert.equal(rethrown, clone1);
+  assert.equal((rethrown as TryCoreErr).message, "[paseo-try:ERR_TARGET_EXISTS] [paseo-try:ERR_TARGET_EXISTS] nested payload");
+
+  // Throwing any caller Error (mutable or frozen) twice produces distinct fresh frozen clones with distinct details.
+  const frozenCaller = Object.freeze(new TryCoreError("ERR_INVALID_INPUT", "frozen input", []));
+  h.setBeforeSettingsRead(() => { throw frozenCaller; });
+  const f1 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as TryCoreErr;
+  const f2 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as TryCoreErr;
+  assert.notEqual(f1, frozenCaller);
+  assert.notEqual(f2, frozenCaller);
+  assert.notEqual(f1, f2);
+  assert.equal(Object.isFrozen(f1), true);
+  assert.equal(Object.isFrozen(f2), true);
+  assertFrozenCloneDescriptors(f1);
+  assertFrozenCloneDescriptors(f2);
+  assert.notEqual(f1.details, f2.details);
+  assert.equal(Object.isFrozen(f1.details), true);
+  assert.equal(Object.isFrozen(f2.details), true);
+
+  // All 6 registered RPCs route errors through wire framing.
+  const sentinel = new TryCoreError("ERR_LOCK_TIMEOUT", "busy");
+  h.setBeforeSettingsRead(() => { throw sentinel; });
+  const invocations: Promise<unknown>[] = [
+    h.invoke(rpc.tryCatalogQueryRpc, {}),
+    h.invoke(rpc.tryExecuteIntentRpc, { action: "create", query: "x" }),
+    h.invoke(rpc.tryGraduateRpc, { sourcePath: src, targetName: "t" }),
+    h.invoke(rpc.tryRenameRpc, { targetPath: src, newBasename: "r" }),
+    h.invoke(rpc.tryCleanupRpc, { targetPaths: [src], mode: "stow" }),
+    h.invoke(rpc.trySweepNowRpc, {}),
+  ];
+  for (const call of invocations) {
+    const err = await catchRejection(call);
+    assert.ok(err instanceof TryCoreError);
+    assert.equal(err.code, "ERR_LOCK_TIMEOUT");
+    assert.equal(err.message, "[paseo-try:ERR_LOCK_TIMEOUT] busy");
+  }
+}));
+
+test("RPC wire framing copies details densely and freshly across empty, getter, sparse, and Array subclass fixtures", () => plugin(async h => {
+  // 1. Empty details produces fresh distinct frozen empty arrays across two throws.
+  const emptyErr = new TryCoreError("ERR_NOT_FOUND", "missing", []);
+  h.setBeforeSettingsRead(() => { throw emptyErr; });
+  const e1 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as TryCoreErr;
+  const e2 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as TryCoreErr;
+  assert.notEqual(e1.details, e2.details);
+  assert.deepEqual(e1.details, []);
+  assert.equal(Object.isFrozen(e1.details), true);
+  assert.equal(Object.isFrozen(e2.details), true);
+
+  // 2. Frozen details array with an indexed getter returning "one" then "two".
+  let reads = 0;
+  const getterDetails: string[] = [];
+  Object.defineProperty(getterDetails, 0, {
+    enumerable: true,
+    configurable: false,
+    get() { return ++reads === 1 ? "one" : "two"; },
+  });
+  Object.freeze(getterDetails);
+  const getterErr = new TryCoreError("ERR_MOVE_FAILED", "moving", getterDetails);
+  h.setBeforeSettingsRead(() => { throw getterErr; });
+  const g1 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as TryCoreErr;
+  const g2 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as TryCoreErr;
+  assert.deepEqual(g1.details, ["one"]);
+  assert.deepEqual(g2.details, ["two"]);
+
+  // 3. Sparse details array produces dense ["", "b"] with own index 0 as string.
+  const sparse = new Array<string>(2);
+  sparse[1] = "b";
+  const sparseErr = new TryCoreError("ERR_INVALID_NAME", "sparse", sparse);
+  h.setBeforeSettingsRead(() => { throw sparseErr; });
+  const s1 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as TryCoreErr;
+  assert.deepEqual(s1.details, ["", "b"]);
+  assert.equal(0 in s1.details, true);
+  assert.equal(typeof s1.details[0], "string");
+
+  // 4. Array subclass overriding map() to return this produces a distinct frozen plain Array without freezing subArr.
+  class PoisonArray extends Array<string> {
+    override map<U>(): U[] { return this as unknown as U[]; }
+  }
+  const subArr = new PoisonArray("alpha", "beta");
+  const subErr = new TryCoreError("ERR_DIRTY_WORKTREE", "sub", subArr);
+  h.setBeforeSettingsRead(() => { throw subErr; });
+  const subClone = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as TryCoreErr;
+  assert.notEqual(subClone.details, subArr);
+  assert.equal(Object.getPrototypeOf(subClone.details), Array.prototype);
+  assert.equal(Object.isFrozen(subClone.details), true);
+  assert.equal(Object.isFrozen(subArr), false);
+  assert.deepEqual(subClone.details, ["alpha", "beta"]);
+}));
+
+test("RPC wire framing freezes TryCoreError.prototype, normalizes object code, preserves read order, and isolates inherited code", () => plugin(async h => {
+  // TryCoreError.prototype is frozen and cannot have its prototype reassigned.
+  assert.equal(Object.isFrozen(TryCoreError.prototype), true);
+  assert.throws(() => Object.setPrototypeOf(TryCoreError.prototype, {}), TypeError);
+
+  // Mutating a custom Error subclass prototype after throw leaves clone instanceof Error === true.
+  class CustomSubError extends Error {}
+  const sub = new CustomSubError("sub failure");
+  h.setBeforeSettingsRead(() => { throw sub; });
+  const subClone = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {}));
+  Object.setPrototypeOf(CustomSubError.prototype, {});
+  assert.equal(subClone instanceof Error, true);
+  assert.equal((subClone as Error).message, "sub failure");
+
+  // Object-valued .code normalizes to own value: undefined and does not tag message.
+  const objCodeErr = Object.assign(new Error("plain payload"), { code: { toString: () => "ERR_TARGET_EXISTS" } });
+  h.setBeforeSettingsRead(() => { throw objCodeErr; });
+  const objCodeClone = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as Error & { code?: unknown };
+  const codeDesc = Object.getOwnPropertyDescriptor(objCodeClone, "code");
+  assert.ok(codeDesc && "value" in codeDesc);
+  assert.equal(codeDesc.value, undefined);
+  assert.equal(codeDesc.writable, false);
+  assert.equal(codeDesc.configurable, false);
+  assert.equal(codeDesc.enumerable, false);
+  assert.equal(objCodeClone.code, undefined);
+  assert.equal(objCodeClone.message, "plain payload");
+  assertFrozenCloneDescriptors(objCodeClone);
+
+  // A custom stack getter on source is never invoked; clone replaces V8's stack accessor with a frozen string data descriptor.
+  let stackGetterHits = 0;
+  const getterStackErr = new Error("getter-stack");
+  Object.defineProperty(getterStackErr, "stack", {
+    configurable: true,
+    get() {
+      stackGetterHits += 1;
+      throw new Error("must not invoke source stack getter");
+    },
+  });
+  h.setBeforeSettingsRead(() => { throw getterStackErr; });
+  const getterStackClone = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as Error;
+  assert.equal(stackGetterHits, 0);
+  assertFrozenCloneDescriptors(getterStackClone);
+
+  // A code getter mutating this.message still frames the message captured first.
+  const orderErr = new Error("captured-first");
+  Object.defineProperty(orderErr, "code", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      this.message = "mutated-later";
+      return "ERR_ACTIVE_SESSION";
+    },
+  });
+  h.setBeforeSettingsRead(() => { throw orderErr; });
+  const orderClone = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as Error & { code?: unknown };
+  assert.equal(orderClone.code, "ERR_ACTIVE_SESSION");
+  assert.equal(orderClone.message, "[paseo-try:ERR_ACTIVE_SESSION] captured-first");
+
+  // Throwing the same frozen Error lacking own code before and after setting Error.prototype.code.
+  const bareFrozen = Object.freeze(new Error("proto test"));
+  h.setBeforeSettingsRead(() => { throw bareFrozen; });
+  const beforeProto = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as Error & { code?: unknown };
+  assert.equal(beforeProto.code, undefined);
+  assert.equal(beforeProto.message, "proto test");
+
+  const errorProto = Error.prototype as { code?: string };
+  const hadOwn = Object.prototype.hasOwnProperty.call(errorProto, "code");
+  const prevDesc = hadOwn ? Object.getOwnPropertyDescriptor(errorProto, "code") : undefined;
+  try {
+    errorProto.code = "ERR_TARGET_EXISTS";
+    const afterProto = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as Error & { code?: unknown };
+    assert.notEqual(afterProto, beforeProto);
+    assert.equal(afterProto.code, "ERR_TARGET_EXISTS");
+    assert.equal(afterProto.message, "[paseo-try:ERR_TARGET_EXISTS] proto test");
+  } finally {
+    if (hadOwn && prevDesc) Object.defineProperty(errorProto, "code", prevDesc);
+    else delete errorProto.code;
+  }
+}));
+
+test("RPC wire framing handles reused mutable Error, ignored message setter, stateful non-Error objects, and RAW escaping", () => plugin(async h => {
+  // Reused mutable Error snapshots each throw independently.
+  const reusable = Object.assign(new Error("first"), { code: "ERR_NOT_FOUND" });
+  h.setBeforeSettingsRead(() => { throw reusable; });
+  const snap1 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as Error & { code?: unknown };
+  reusable.message = "second";
+  reusable.code = "ERR_TARGET_EXISTS";
+  const snap2 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as Error & { code?: unknown };
+  assert.notEqual(snap1, snap2);
+  assert.equal(Object.isFrozen(snap1), true);
+  assert.equal(Object.isFrozen(snap2), true);
+  assertFrozenCloneDescriptors(snap1);
+  assertFrozenCloneDescriptors(snap2);
+  assert.equal(snap1.code, "ERR_NOT_FOUND");
+  assert.equal(snap1.message, "[paseo-try:ERR_NOT_FOUND] first");
+  assert.equal(snap2.code, "ERR_TARGET_EXISTS");
+  assert.equal(snap2.message, "[paseo-try:ERR_TARGET_EXISTS] second");
+
+  // Error with an ignored message setter still frames cleanly on the returned clone.
+  const stuck = new Error("initial");
+  Object.defineProperty(stuck, "message", {
+    enumerable: false,
+    configurable: true,
+    get() { return "stuck-msg"; },
+    set() { /* intentionally ignored */ },
+  });
+  Object.defineProperty(stuck, "code", { value: "ERR_ACTIVE_SESSION", enumerable: true });
+  h.setBeforeSettingsRead(() => { throw stuck; });
+  const stuckClone = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as Error & { code?: unknown };
+  assert.equal(stuckClone.code, "ERR_ACTIVE_SESSION");
+  assert.equal(stuckClone.message, "[paseo-try:ERR_ACTIVE_SESSION] stuck-msg");
+
+  // Stateful { toString() } non-Error object is snapshotted into a frozen Error on each throw.
+  let hits = 0;
+  const stateful = { toString() { return `[paseo-try:ERR_ACTIVE_SESSION] hit ${++hits}`; } };
+  h.setBeforeSettingsRead(() => { throw stateful; });
+  const nonErr1 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {}));
+  const nonErr2 = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {}));
+  assert.ok(nonErr1 instanceof Error && nonErr2 instanceof Error);
+  assert.equal(Object.isFrozen(nonErr1), true);
+  assert.equal(Object.isFrozen(nonErr2), true);
+  assertFrozenCloneDescriptors(nonErr1);
+  assertFrozenCloneDescriptors(nonErr2);
+  assert.equal(nonErr1.message, "[paseo-try:RAW] [paseo-try:ERR_ACTIVE_SESSION] hit 1");
+  assert.equal(nonErr2.message, "[paseo-try:RAW] [paseo-try:ERR_ACTIVE_SESSION] hit 2");
+
+  // Untagged [ERR_*], leading-space, "Request failed: [paseo-try:...]", and [paseo-try:RAW] cases.
+  const cases: readonly [string, string][] = [
+    ["[ERR_ACTIVE_SESSION] notes", "[ERR_ACTIVE_SESSION] notes"],
+    ["  \nleading space", "  \nleading space"],
+    ["Request failed: [paseo-try:ERR_ACTIVE_SESSION] notes", "Request failed: [paseo-try:ERR_ACTIVE_SESSION] notes"],
+    ["[paseo-try:RAW] literal", "[paseo-try:RAW] [paseo-try:RAW] literal"],
+    ["[paseo-try:ERR_ACTIVE_SESSION] spoof", "[paseo-try:RAW] [paseo-try:ERR_ACTIVE_SESSION] spoof"],
+  ];
+  for (const [input, expected] of cases) {
+    h.setBeforeSettingsRead(() => { throw new Error(input); });
+    const err = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {})) as Error & { code?: unknown };
+    assert.equal(err.code, undefined);
+    assert.equal(err.message, expected);
+  }
+
+  // Primitive string starting with [paseo-try: is escaped inside a frozen Error; plain string passes through.
+  h.setBeforeSettingsRead(() => { throw "[paseo-try:ERR_TARGET_EXISTS] raw-str"; });
+  const framedStr = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {}));
+  assert.ok(framedStr instanceof Error);
+  assert.equal(Object.isFrozen(framedStr), true);
+  assert.equal(framedStr.message, "[paseo-try:RAW] [paseo-try:ERR_TARGET_EXISTS] raw-str");
+
+  h.setBeforeSettingsRead(() => { throw "plain primitive"; });
+  const plainStr = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {}));
+  assert.equal(plainStr, "plain primitive");
+}));
+
+test("RPC wire framing isolates clones from custom or throwing Error.prepareStackTrace", () => plugin(async h => {
+  const errorCtor = Error as ErrorConstructor & {
+    prepareStackTrace?: (err: Error, stackTraces: unknown[]) => unknown;
+  };
+  const hadOwn = Object.prototype.hasOwnProperty.call(errorCtor, "prepareStackTrace");
+  const prevDesc = hadOwn ? Object.getOwnPropertyDescriptor(errorCtor, "prepareStackTrace") : undefined;
+  const restorePrepareStackTrace = () => {
+    if (hadOwn && prevDesc) Object.defineProperty(errorCtor, "prepareStackTrace", prevDesc);
+    else delete errorCtor.prepareStackTrace;
+  };
+
+  let caughtClone: unknown;
+  try {
+    errorCtor.prepareStackTrace = err => {
+      (err as unknown as Record<string, unknown>).injectedByPrepareStack = { mutable: true };
+      return "custom-prepared-stack";
+    };
+    h.setBeforeSettingsRead(() => { throw new TryCoreError("ERR_ACTIVE_SESSION", "busy"); });
+    caughtClone = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {}));
+  } finally {
+    restorePrepareStackTrace();
+  }
+  assert.ok(caughtClone instanceof TryCoreError);
+  assert.equal(caughtClone.code, "ERR_ACTIVE_SESSION");
+  assert.equal(caughtClone.message, "[paseo-try:ERR_ACTIVE_SESSION] busy");
+  assert.equal("injectedByPrepareStack" in caughtClone, false);
+  assert.equal(caughtClone.stack, "custom-prepared-stack");
+  assertFrozenCloneDescriptors(caughtClone);
+
+  let throwingClone: unknown;
+  try {
+    errorCtor.prepareStackTrace = () => {
+      throw new Error("prepareStackTrace failure");
+    };
+    h.setBeforeSettingsRead(() => { throw new TryCoreError("ERR_ACTIVE_SESSION", "busy"); });
+    throwingClone = await catchRejection(h.invoke(rpc.tryCatalogQueryRpc, {}));
+  } finally {
+    restorePrepareStackTrace();
+  }
+  assert.ok(throwingClone instanceof TryCoreError);
+  assert.equal(throwingClone.code, "ERR_ACTIVE_SESSION");
+  assert.equal(throwingClone.message, "[paseo-try:ERR_ACTIVE_SESSION] busy");
+  assert.equal(throwingClone.stack, "");
+  assertFrozenCloneDescriptors(throwingClone);
 }));
