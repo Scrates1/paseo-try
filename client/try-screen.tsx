@@ -248,6 +248,12 @@ export function TryScreen(props: PluginScreenProps) {
     update(cancelPending);
     return executeOnHost(targetHost, intent, spawnAgent);
   };
+  const openOther = (hostId: string, targetPath: string, spawnAgent: boolean) => {
+    if (!isLiveAction() || busy || isSubmitting()) return;
+    supersede();
+    update(cancelPending);
+    return openOtherHost(hostId, targetPath, spawnAgent);
+  };
 
   function submitSelection(spawnAgent: boolean) {
     if (!isLiveAction() || !targetHost) return;
@@ -333,9 +339,7 @@ export function TryScreen(props: PluginScreenProps) {
         onRename={item => openOverlay(id => ({ name: item.basename, renaming: item, overlayId: id }))}
         onCleanup={item => openOverlay(id => ({ clean: [item], overlayId: id }))}
         onToggleMark={item => { if (isLiveCallback() && isLocalTarget) setMarked(old => toggleMarkedItem(old, item)); }}
-        onOpenOther={(hostId, targetPath, spawnAgent) => {
-          if (isLiveCallback() && isLiveContext() && !busy && !isSubmitting()) void openOtherHost(hostId, targetPath, spawnAgent);
-        }}
+        onOpenOther={(hostId, targetPath, spawnAgent) => { void openOther(hostId, targetPath, spawnAgent); }}
         onWorktreeOther={(hostId, repoName) => switchTargetHost(hostId, "wt " + repoName + " ")} />
       <TryModals screen={props} settingsStatus={settings.status} settingsError={view.settingsError}
         codeRoot={view.settingsValues?.codeRoot ?? null} cleanupDefaultMode={view.settingsValues?.cleanupDefaultMode ?? null}

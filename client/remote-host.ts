@@ -444,8 +444,8 @@ function isUnsupportedRemoteCreateError(error: unknown, sentinelPath: string): b
 
 function extractKnownErrorCode(error: unknown): string | null {
   const rawCode = typeof error === "object" && error !== null && "code" in error ? String((error as { code?: unknown }).code) : "";
-  if (rawCode.startsWith("ERR_")) return rawCode;
-  const match = errorMessage(error).match(/ERR_[A-Z_]+/);
+  if (/^ERR_[A-Z0-9_]+$/.test(rawCode)) return rawCode;
+  const match = errorMessage(error).match(/ERR_[A-Z0-9_]+/);
   return match ? match[0] : null;
 }
 

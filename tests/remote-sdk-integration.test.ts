@@ -787,4 +787,27 @@ describe("multi-host remote create protocol & isolated real SDK bridge", () => {
     );
     assert.equal(createCalled, 0);
   });
+
+  it("preserves numeric ERR_* codes extracted from remote create errors", async () => {
+    await assert.rejects(
+      () =>
+        executeRemoteIntent({
+          api: {
+            projects: { list: async () => ({ projects: [] }) },
+            workspaces: {
+              list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+              open: async () => { throw new Error("unexpected"); },
+              create: async () => { throw new Error("remote failed: [paseo-try:ERR_V2_LIMIT_429] rate limited"); },
+            },
+            config: { get: async () => ({ config: {} }) },
+            providers: { snapshot: async () => ({ entries: [] }) },
+          },
+          targetServerId: "host-num",
+          intent: { action: "create", query: "num-code" },
+          spawnAgent: false,
+          isCurrent: () => true,
+        }),
+      { code: "ERR_V2_LIMIT_429" },
+    );
+  });
 });

@@ -90,13 +90,64 @@ function resolveRemoteTargetCatalog(params: {
   return { targetCatalog: { status: "ready", requestId: params.remoteRequestId, data: built.catalog }, worktreeProjectId: built.worktreeProjectId };
 }
 
+interface HostTransitionResult {
+  readonly nextOnline: Map<string, boolean>;
+  readonly nextGen: Map<string, number>;
+  readonly disconnectedIds: readonly string[];
+}
+
+function computeCatalogHostTransitions(
+  prevOnline: ReadonlyMap<string, boolean>,
+  prevGen: ReadonlyMap<string, number>,
+  hosts: readonly DeviceHost[],
+): HostTransitionResult {
+  const nextOnline = new Map(prevOnline);
+  const nextGen = new Map(prevGen);
+  const disconnectedIds: string[] = [];
+  const seen = new Set<string>();
+  for (const host of hosts) {
+    if (host.isLocal) continue;
+    seen.add(host.serverId);
+    const isOnline = host.status === "online";
+    const wasOnline = prevOnline.get(host.serverId);
+    if (wasOnline !== undefined && wasOnline !== isOnline) {
+      nextGen.set(host.serverId, (nextGen.get(host.serverId) ?? 0) + 1);
+      if (!isOnline) disconnectedIds.push(host.serverId);
+    }
+    nextOnline.set(host.serverId, isOnline);
+  }
+  for (const [knownId, wasOnline] of prevOnline) {
+    if (seen.has(knownId) || !wasOnline) continue;
+    nextGen.set(knownId, (nextGen.get(knownId) ?? 0) + 1);
+    nextOnline.set(knownId, false);
+    disconnectedIds.push(knownId);
+  }
+  return { nextOnline, nextGen, disconnectedIds };
+}
+
+function pruneCacheHosts(
+  cache: Readonly<Record<string, SnapshotCacheEntry>>,
+  ids: readonly string[],
+): Readonly<Record<string, SnapshotCacheEntry>> {
+  let changed = false;
+  const copy: Record<string, SnapshotCacheEntry> = { ...cache };
+  for (const id of ids) {
+    if (id in copy) {
+      delete copy[id];
+      changed = true;
+    }
+  }
+  return changed ? copy : cache;
+}
+
 /**
  * Coordinates local RPC catalog and cached remote SDK snapshots.
  *
  * Per-host fetches use independent tokens + `mountedRef` (never a shared effect `live` flag tied
- * to `cache`), so fast host A settling never cancels slow host B, and a host reconnecting
- * (`offline -> online`) triggers a fresh fetch immediately. When the target host is remote,
- * the local host remains enabled and appears in `otherGroups` for explicit-only open.
+ * to `cache`), so fast host A settling never cancels slow host B, and a host disconnecting,
+ * disappearing from the host list, or reconnecting invalidates cache & in-flight fetches immediately
+ * and forces a fresh fetch when it returns online. When the target host is remote, the local host
+ * remains enabled and appears in `otherGroups` for explicit-only open.
  */
 export function useMultiHostCatalog(input: MultiHostCatalogInput): MultiHostCatalogState {
   const { hosts, targetHost, targetReady = targetHost !== null && (targetHost.isLocal || targetHost.status === "online"), query, tier, limit, revision, localRevisionOffset = 0, includeOtherHosts = true } = input;
@@ -111,7 +162,14 @@ export function useMultiHostCatalog(input: MultiHostCatalogInput): MultiHostCata
     targetHost !== null && ((targetReady && targetHost.isLocal) || otherOnlineHosts.some(host => host.isLocal)),
   );
 
-  const reqKey = JSON.stringify([targetHost?.serverId ?? null, targetReady, query, tier, limit, revision]);
+  const prevOnlineRef = useRef(new Map<string, boolean>());
+  const reconnectGenRef = useRef(new Map<string, number>());
+  const hostTransitions = computeCatalogHostTransitions(prevOnlineRef.current, reconnectGenRef.current, hosts);
+  const targetReconnectGen = targetHost && !targetHost.isLocal
+    ? (hostTransitions.nextGen.get(targetHost.serverId) ?? 0)
+    : 0;
+
+  const reqKey = JSON.stringify([targetHost?.serverId ?? null, targetReady, targetReconnectGen, query, tier, limit, revision]);
   const [req, setReq] = useState({ key: reqKey, id: 1 });
   const sameReq = req.key === reqKey;
   const remoteRequestId = sameReq ? req.id : req.id + 1;
@@ -132,20 +190,23 @@ export function useMultiHostCatalog(input: MultiHostCatalogInput): MultiHostCata
   const tokenSeqRef = useRef(0);
   const activeTokenRef = useRef(new Map<string, number>());
   const inFlightRef = useRef(new Map<string, { readonly cacheKey: string; readonly token: number }>());
-  const prevOnlineRef = useRef(new Map<string, boolean>());
-  const reconnectGenRef = useRef(new Map<string, number>());
 
-  for (const host of hosts) {
-    if (host.isLocal) continue;
-    const isOnline = host.status === "online";
-    const wasOnline = prevOnlineRef.current.get(host.serverId);
-    if (wasOnline === false && isOnline) {
-      reconnectGenRef.current.set(host.serverId, (reconnectGenRef.current.get(host.serverId) ?? 0) + 1);
+  useLayoutEffect(() => {
+    prevOnlineRef.current = hostTransitions.nextOnline;
+    reconnectGenRef.current = hostTransitions.nextGen;
+    if (hostTransitions.disconnectedIds.length === 0) return;
+    for (const id of hostTransitions.disconnectedIds) {
+      activeTokenRef.current.set(id, ++tokenSeqRef.current);
+      inFlightRef.current.delete(id);
     }
-    prevOnlineRef.current.set(host.serverId, isOnline);
-  }
+    const pruned = pruneCacheHosts(cacheRef.current, hostTransitions.disconnectedIds);
+    if (pruned !== cacheRef.current) {
+      cacheRef.current = pruned;
+      setCache(prev => pruneCacheHosts(prev, hostTransitions.disconnectedIds));
+    }
+  });
 
-  const cacheKeyFor = (serverId: string) => `${revision}:${reconnectGenRef.current.get(serverId) ?? 0}`;
+  const cacheKeyFor = (serverId: string) => `${revision}:${hostTransitions.nextGen.get(serverId) ?? 0}`;
   const onlineRemoteIds = [
     ...new Set([
       ...(targetHost && targetReady && !targetHost.isLocal && targetHost.status === "online" ? [targetHost.serverId] : []),

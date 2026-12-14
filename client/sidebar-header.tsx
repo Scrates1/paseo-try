@@ -131,6 +131,12 @@ export function TryQuickPopover(props: PluginPopoverProps) {
     setUi(prev => ({ ...prev, epoch: prev.epoch + 1, pending: null }));
     return executeOnHost(targetHost, intent, intent.spawnAgent);
   };
+  const openOther = (hostId: string, targetPath: string, spawnAgent: boolean) => {
+    if (!isLivePopover() || busy || isSubmitting()) return;
+    supersede();
+    setUi(prev => ({ ...prev, epoch: prev.epoch + 1, pending: null }));
+    return openOtherHost(hostId, targetPath, spawnAgent);
+  };
   const edit = (query: string) => {
     if (isMounted()) setUi(prev => ({ ...prev, query, epoch: prev.epoch + 1, pending: null }));
   };
@@ -221,7 +227,7 @@ export function TryQuickPopover(props: PluginPopoverProps) {
             onPress={() => press({ action: "create", query: ui.query })} />
         </View>
         <OtherDevicesSection groups={otherGroups} colors={colors} busy={busy || targetUnavailable} onOpen={(hostId, targetPath, spawnAgent) => {
-          if (isLivePopover() && !busy && !isSubmitting()) void openOtherHost(hostId, targetPath, spawnAgent);
+          void openOther(hostId, targetPath, spawnAgent);
         }} />
       </ScrollView>
     </View>

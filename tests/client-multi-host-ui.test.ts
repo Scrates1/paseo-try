@@ -837,3 +837,362 @@ test("other-device groups decode structured RPC wire errors with clear device at
     pop.unmount();
   }
 });
+
+test("explicit other-device Open and +Agent while target A is loading cancel queued Shift+Enter without self-cancelling B", async () => {
+  // 1. Main Screen: B +Agent fails -> late empty A catalog must NOT create or start agent on A; then B Open succeeds without self-cancel.
+  resetHarness();
+  const navEvents: Props[] = [];
+  let failRemoteOpen = true;
+  const remoteOpened: string[] = [];
+  const remoteProjects = [
+    { projectId: "prj_b1", projectRootPath: "/remote/host-b/brand-new-exp", projectDisplayName: "brand-new-exp", projectKind: "git" as const },
+    { projectId: "prj_b2", projectRootPath: "/remote/host-b/another-exp", projectDisplayName: "another-exp", projectKind: "git" as const },
+  ];
+  remoteClients.set("host-b", {
+    ...makeRemoteApi("host-b", { projects: remoteProjects }),
+    workspaces: {
+      ...makeRemoteApi("host-b", { projects: remoteProjects }).workspaces as Props,
+      open: async ({ cwd }: { cwd: string }) => {
+        if (failRemoteOpen) throw new Error("remote open failed");
+        remoteOpened.push(cwd);
+        return {
+          id: "ws_host-b_open",
+          projectId: "prj_b2",
+          directory: cwd,
+          agents: { create: async () => ({ id: "ag_b" }) },
+        };
+      },
+    },
+  });
+  const emptyCatalog = (query: string) => ({
+    ...makeLocalCatalog(),
+    intent: { kind: "search_or_create", query, slug: query },
+    entries: [],
+    synthesizedAction: { action: "create", query, basename: `2026-12-14-${query}`, targetPath: `/local/2026-12-14-${query}` },
+    observationComplete: true,
+    rootErrors: [],
+  });
+  let resolveA!: (v: unknown) => void;
+  rpcHandlers["try.catalog.query"] = input => {
+    if (input.query === "brand-new-exp" || input.query === "another-exp") {
+      return new Promise(resolve => { resolveA = resolve; });
+    }
+    return makeLocalCatalog();
+  };
+
+  const screen = mount(TryScreen, baseProps({
+    navigation: {
+      supportsFocusHost: true,
+      openWorkspace: (v: Props) => navEvents.push({ kind: "workspace", ...v }),
+      openAgent: (v: Props) => navEvents.push({ kind: "agent", ...v }),
+    },
+  }));
+  await screen.settle();
+
+  // Trigger loading on A, press Shift+Enter to queue pending submit, then click Other devices -> B -> + Agent (which fails).
+  (screen.find("TextInput", "Search or create an experiment").onChangeText as (v: string) => void)("brand-new-exp");
+  screen.render();
+  (screen.find("TextInput", "Search or create an experiment").onKeyPress as (e: Props) => void)({
+    nativeEvent: { key: "Enter", shiftKey: true },
+    preventDefault() {},
+  });
+  screen.render();
+  const agentBtnB = screen.all("Pressable").find(p => p.accessibilityLabel === "+ Agent");
+  assert.ok(agentBtnB, "Missing + Agent button in Other devices");
+  (agentBtnB.onPress as () => void)();
+  await screen.settle();
+  assert.ok(toastLog.some(msg => msg.includes("remote open failed")));
+
+  // Now A's search finishes with no match: old Shift+Enter MUST NOT fire on A!
+  resolveA(emptyCatalog("brand-new-exp"));
+  await screen.settle();
+  assert.equal(rpcCalls.filter(c => c.name === "try.intent.execute").length, 0);
+  assert.equal(navEvents.length, 0);
+
+  // Repeat with plain Open on B succeeding: must NOT self-cancel B and must still kill A's queued Shift+Enter.
+  failRemoteOpen = false;
+  (screen.find("TextInput", "Search or create an experiment").onChangeText as (v: string) => void)("another-exp");
+  screen.render();
+  (screen.find("TextInput", "Search or create an experiment").onKeyPress as (e: Props) => void)({
+    nativeEvent: { key: "Enter", shiftKey: true },
+    preventDefault() {},
+  });
+  screen.render();
+  const openBtnB = screen.all("Pressable").find(p => p.accessibilityLabel === "Open");
+  assert.ok(openBtnB, "Missing Open button in Other devices");
+  (openBtnB.onPress as () => void)();
+  await screen.settle();
+  assert.deepEqual(remoteOpened, ["/remote/host-b/another-exp"]);
+  assert.deepEqual(navEvents[0], { kind: "workspace", workspaceId: "ws_host-b_open", serverId: "host-b", focusHost: true });
+
+  resolveA(emptyCatalog("another-exp"));
+  await screen.settle();
+  assert.equal(rpcCalls.filter(c => c.name === "try.intent.execute").length, 0);
+  screen.unmount();
+
+  // 2. Quick Popover: same counterexample for both failed +Agent and successful Open on B.
+  resetHarness();
+  failRemoteOpen = true;
+  const popOpened: { screenId: string; params?: Record<string, string> }[] = [];
+  const popRemoteProjects = [
+    { projectId: "prj_p1", projectRootPath: "/remote/host-b/pop-exp-1", projectDisplayName: "pop-exp-1", projectKind: "git" as const },
+    { projectId: "prj_p2", projectRootPath: "/remote/host-b/pop-exp-2", projectDisplayName: "pop-exp-2", projectKind: "git" as const },
+  ];
+  remoteClients.set("host-b", {
+    ...makeRemoteApi("host-b", { projects: popRemoteProjects }),
+    workspaces: {
+      ...makeRemoteApi("host-b", { projects: popRemoteProjects }).workspaces as Props,
+      open: async ({ cwd }: { cwd: string }) => {
+        if (failRemoteOpen) throw new Error("popover remote open failed");
+        return {
+          id: "ws_pop_b",
+          projectId: "prj_p2",
+          directory: cwd,
+          agents: { create: async () => ({ id: "ag_pop_b" }) },
+        };
+      },
+    },
+  });
+  let resolvePopA!: (v: unknown) => void;
+  rpcHandlers["try.catalog.query"] = input => {
+    if (input.query === "pop-exp-1" || input.query === "pop-exp-2") {
+      return new Promise(resolve => { resolvePopA = resolve; });
+    }
+    return makeLocalCatalog();
+  };
+
+  const pop = mount(TryQuickPopover, {
+    ...baseProps(),
+    openScreen: (v: { screenId: string; params?: Record<string, string> }) => { popOpened.push(v); },
+    close: () => {},
+  });
+  await pop.settle();
+
+  (pop.find("TextInput", "Search or create an experiment").onChangeText as (v: string) => void)("pop-exp-1");
+  pop.render();
+  (pop.find("TextInput", "Search or create an experiment").onKeyPress as (e: Props) => void)({
+    nativeEvent: { key: "Enter", shiftKey: true },
+    preventDefault() {},
+  });
+  pop.render();
+  (pop.find("Pressable", "+ Agent").onPress as () => void)();
+  await pop.settle();
+  assert.ok(toastLog.some(msg => msg.includes("popover remote open failed")));
+
+  resolvePopA(emptyCatalog("pop-exp-1"));
+  await pop.settle();
+  assert.equal(rpcCalls.filter(c => c.name === "try.intent.execute").length, 0);
+  assert.equal(popOpened.length, 0);
+
+  // Plain Open on B succeeds without self-cancelling, and late A catalog does NOT execute queued Shift+Enter.
+  failRemoteOpen = false;
+  (pop.find("TextInput", "Search or create an experiment").onChangeText as (v: string) => void)("pop-exp-2");
+  pop.render();
+  (pop.find("TextInput", "Search or create an experiment").onKeyPress as (e: Props) => void)({
+    nativeEvent: { key: "Enter", shiftKey: true },
+    preventDefault() {},
+  });
+  pop.render();
+  (pop.find("Pressable", "Open").onPress as () => void)();
+  await pop.settle();
+  assert.equal(popOpened.length, 1);
+  assert.equal(popOpened[0]!.params?.jumpHostId, "host-b");
+  assert.equal(popOpened[0]!.params?.jumpWorkspaceId, "ws_pop_b");
+
+  resolvePopA(emptyCatalog("pop-exp-2"));
+  await pop.settle();
+  assert.equal(rpcCalls.filter(c => c.name === "try.intent.execute").length, 0);
+  pop.unmount();
+});
+
+test("host removal without offline transition invalidates cache, drops stale in-flight replies, clears queued Enter, and refreshes on same-ID re-add (Main Screen & Quick Popover)", async () => {
+  // 1. Main Screen: target host B removed directly -> re-added online with same ID (cached, in-flight, and queued Enter).
+  resetHarness();
+  const openedB: string[] = [];
+  let listCallsB = 0;
+  const resolversB: ((v: unknown) => void)[] = [];
+  remoteClients.set("host-b", {
+    ...makeRemoteApi("host-b", { onOpen: cwd => openedB.push(cwd) }),
+    projects: {
+      list: () => {
+        listCallsB += 1;
+        if (listCallsB === 1) {
+          return Promise.resolve({
+            projects: [{ projectId: "p1", projectRootPath: "/remote/b/repo-v1", projectDisplayName: "repo-v1", projectKind: "git" }],
+          });
+        }
+        return new Promise(resolve => { resolversB.push(resolve); });
+      },
+    },
+  });
+
+  const screen = mount(TryScreen, baseProps({ params: { hostId: "host-b", queryNonce: "rem1" } }));
+  await screen.settle();
+  assert.equal(listCallsB, 1);
+  assert.ok(screen.texts().some(t => t.includes("repo-v1")));
+
+  // Remove B directly from host list (NO offline state!).
+  currentHosts = [{ serverId: "host-a", label: "MacBook", status: "online" }];
+  screen.render();
+  await screen.settle();
+  assert.equal(screen.texts().some(t => t.includes("repo-v1")), false);
+
+  // Re-add B directly as online with the exact same serverId: must NOT serve stale repo-v1, must fetch fresh call #2.
+  currentHosts = [
+    { serverId: "host-a", label: "MacBook", status: "online" },
+    { serverId: "host-b", label: "Linux Box", status: "online" },
+  ];
+  screen.render();
+  await screen.settle();
+  assert.equal(listCallsB, 2);
+  assert.equal(screen.texts().some(t => t.includes("repo-v1")), false);
+
+  // Queue Enter while call #2 is loading, then remove B again while call #2 is STILL in flight, then re-add B online (call #3).
+  (screen.find("TextInput", "Search or create an experiment").onKeyPress as (e: Props) => void)({
+    nativeEvent: { key: "Enter" },
+    preventDefault() {},
+  });
+  screen.render();
+  currentHosts = [{ serverId: "host-a", label: "MacBook", status: "online" }];
+  screen.render();
+  currentHosts = [
+    { serverId: "host-a", label: "MacBook", status: "online" },
+    { serverId: "host-b", label: "Linux Box", status: "online" },
+  ];
+  screen.render();
+  await screen.settle();
+  assert.equal(listCallsB, 3);
+
+  // Late call #2 resolves after re-add: must be DROPPED (repo-v2 never shown, Enter never fires).
+  resolversB[0]!({
+    projects: [{ projectId: "p2", projectRootPath: "/remote/b/repo-v2-stale", projectDisplayName: "repo-v2-stale", projectKind: "git" }],
+  });
+  await screen.settle();
+  assert.equal(screen.texts().some(t => t.includes("repo-v2-stale")), false);
+  assert.deepEqual(openedB, []);
+
+  // Fresh call #3 resolves: repo-v3 renders cleanly, and queued Enter from before removal MUST NOT fire!
+  resolversB[1]!({
+    projects: [{ projectId: "p3", projectRootPath: "/remote/b/repo-v3-fresh", projectDisplayName: "repo-v3-fresh", projectKind: "git" }],
+  });
+  await screen.settle();
+  assert.ok(screen.texts().some(t => t.includes("repo-v3-fresh")));
+  assert.deepEqual(openedB, []);
+  screen.unmount();
+
+  // 2. Main Screen Other Devices group: host B removed while in-flight -> re-added online -> old reply dropped, fresh renders.
+  resetHarness();
+  let otherCalls = 0;
+  const otherResolvers: ((v: unknown) => void)[] = [];
+  remoteClients.set("host-b", {
+    ...makeRemoteApi("host-b"),
+    projects: {
+      list: () => {
+        otherCalls += 1;
+        return new Promise(resolve => { otherResolvers.push(resolve); });
+      },
+    },
+  });
+  const otherScreen = mount(TryScreen, baseProps());
+  await otherScreen.settle();
+  assert.equal(otherCalls, 1);
+
+  currentHosts = [{ serverId: "host-a", label: "MacBook", status: "online" }];
+  otherScreen.render();
+  currentHosts = [
+    { serverId: "host-a", label: "MacBook", status: "online" },
+    { serverId: "host-b", label: "Linux Box", status: "online" },
+  ];
+  otherScreen.render();
+  await otherScreen.settle();
+  assert.equal(otherCalls, 2);
+
+  otherResolvers[0]!({
+    projects: [{ projectId: "p_old", projectRootPath: "/remote/b/other-stale", projectDisplayName: "other-stale", projectKind: "git" }],
+  });
+  await otherScreen.settle();
+  assert.equal(otherScreen.texts().some(t => t.includes("other-stale")), false);
+
+  otherResolvers[1]!({
+    projects: [{ projectId: "p_new", projectRootPath: "/remote/b/other-fresh", projectDisplayName: "other-fresh", projectKind: "git" }],
+  });
+  await otherScreen.settle();
+  assert.ok(otherScreen.texts().some(t => t.includes("other-fresh")));
+  otherScreen.unmount();
+
+  // 3. Quick Popover: target host B removed without offline -> re-added online -> refreshes, drops stale reply, clears queued Enter.
+  resetHarness();
+  let popCallsB = 0;
+  const popResolversB: ((v: unknown) => void)[] = [];
+  const popOpenedB: string[] = [];
+  remoteClients.set("host-b", {
+    ...makeRemoteApi("host-b", { onOpen: cwd => popOpenedB.push(cwd) }),
+    projects: {
+      list: () => {
+        popCallsB += 1;
+        if (popCallsB === 1) {
+          return Promise.resolve({
+            projects: [{ projectId: "pp1", projectRootPath: "/remote/b/pop-v1", projectDisplayName: "pop-v1", projectKind: "git" }],
+          });
+        }
+        return new Promise(resolve => { popResolversB.push(resolve); });
+      },
+    },
+  });
+  const popScreens: { screenId: string; params?: Record<string, string> }[] = [];
+  const pop = mount(TryQuickPopover, {
+    ...baseProps(),
+    openScreen: (v: { screenId: string; params?: Record<string, string> }) => { popScreens.push(v); },
+    close: () => {},
+  });
+  await pop.settle();
+  openDevicePicker(pop, "Target: MacBook (Default)");
+  (pop.find("Pressable", "Linux Box").onPress as () => void)();
+  pop.render();
+  await pop.settle();
+  assert.equal(popCallsB, 1);
+  assert.ok(pop.texts().some(t => t.includes("pop-v1")));
+
+  // Remove B directly without offline, then re-add B online -> forces fresh call #2.
+  currentHosts = [{ serverId: "host-a", label: "MacBook", status: "online" }];
+  pop.render();
+  currentHosts = [
+    { serverId: "host-a", label: "MacBook", status: "online" },
+    { serverId: "host-b", label: "Linux Box", status: "online" },
+  ];
+  pop.render();
+  await pop.settle();
+  assert.equal(popCallsB, 2);
+  assert.equal(pop.texts().some(t => t.includes("pop-v1")), false);
+
+  // Queue Enter on popover while call #2 is loading, remove B, re-add B -> call #3 fires, stale call #2 dropped, Enter cleared.
+  (pop.find("TextInput", "Search or create an experiment").onKeyPress as (e: Props) => void)({
+    nativeEvent: { key: "Enter" },
+    preventDefault() {},
+  });
+  pop.render();
+  currentHosts = [{ serverId: "host-a", label: "MacBook", status: "online" }];
+  pop.render();
+  currentHosts = [
+    { serverId: "host-a", label: "MacBook", status: "online" },
+    { serverId: "host-b", label: "Linux Box", status: "online" },
+  ];
+  pop.render();
+  await pop.settle();
+  assert.equal(popCallsB, 3);
+
+  popResolversB[0]!({
+    projects: [{ projectId: "pp2", projectRootPath: "/remote/b/pop-v2-stale", projectDisplayName: "pop-v2-stale", projectKind: "git" }],
+  });
+  await pop.settle();
+  assert.equal(pop.texts().some(t => t.includes("pop-v2-stale")), false);
+
+  popResolversB[1]!({
+    projects: [{ projectId: "pp3", projectRootPath: "/remote/b/pop-v3-fresh", projectDisplayName: "pop-v3-fresh", projectKind: "git" }],
+  });
+  await pop.settle();
+  assert.ok(pop.texts().some(t => t.includes("pop-v3-fresh")));
+  assert.deepEqual(popOpenedB, []);
+  assert.equal(popScreens.length, 0);
+  pop.unmount();
+});
