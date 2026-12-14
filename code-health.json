@@ -137,13 +137,6 @@
       "tests/client-ui.test.ts": 5
     },
     "functions": {
-      "client/try-screen.tsx::TryScreen": {
-        "lines": 282,
-        "branches": 70
-      },
-      "client/try-screen.tsx::applyHostTokens": {
-        "params": 7
-      },
       "scripts/sync_branch_rules.py::audit_repository_hardening": {
         "lines": 178,
         "branches": 39

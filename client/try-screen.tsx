@@ -1,359 +1,358 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { View, Text, type ScrollView as NativeScroll, type TextInput as NativeInput } from "react-native";
+import { View, type ScrollView as NativeScroll, type TextInput as NativeInput } from "react-native";
 import { useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useToast } from "@getpaseo/plugin/client/ui";
 import { trySettings } from "../shared/settings.ts";
-import { Button, navigate, row, useSubmission } from "./controls.tsx";
+import { navigate, useSubmission } from "./controls.tsx";
 import { errorText, useText } from "./i18n.ts";
-import { useCatalog, useTryRpc, type Catalog, type CatalogReply, type Intent, type Item, type Tier } from "./use-try-rpc.ts";
-import { GraduateModal } from "./graduate-modal.tsx";
-import { CleanupModal } from "./cleanup-modal.tsx";
-import { CatalogRow } from "./catalog-row.tsx";
+import { useTryRpc, type CatalogReply, type Intent, type Item } from "./use-try-rpc.ts";
+import { DevicePicker } from "./device-picker.tsx";
+import { TryCatalogList } from "./try-catalog-list.tsx";
+import { TryModals } from "./try-modals.tsx";
+import { TryToolbar } from "./try-toolbar.tsx";
+import { useKnownHosts } from "./remote-host.ts";
+import { useMultiHostCatalog } from "./use-multi-host-catalog.ts";
+import { useHostLauncher, useJumpParamEffect, useLiveActionContext, usePendingSubmitEffect, usePinDefaultHost, useWebInputKeydown } from "./use-host-executor.ts";
+import {
+  applyHostTokens,
+  createInitialScreenState,
+  dispatchTryKey,
+  extractHostTokens,
+  reconcileSelection,
+  resolveTargetSelection,
+  sameEntry,
+  selectionIntent,
+  type ScreenState,
+} from "./try-screen-state.ts";
 
-interface KeyEvent { key: string; code?: string; isComposing?: boolean; repeat?: boolean; altKey?: boolean; shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }
-
-/** A submit accepted while the catalog was loading, bound to the request and edit epoch it was made against. */
-export interface Pending { readonly requestId: number; readonly epoch: number; readonly spawnAgent: boolean }
-export interface ScreenState {
-  readonly query: string; readonly tier: Tier; readonly revision: number; readonly cmdSeq: number; readonly cursor: number;
-  readonly graduate: string; readonly gradId: number; readonly overlayId: number;
-  readonly clean: Item[]; readonly renaming: Item | null; readonly name: string;
-  readonly agentMode: boolean; readonly epoch: number; readonly pending: Pending | null;
-  readonly appliedQ: string; readonly appliedG: string;
-}
-
-/**
- * Applies host commands (`q`/`queryNonce`, `graduatePath`/`commandNonce`) exactly once per token.
- * Pure, so it can derive the next state during render and replay as a functional update in commit.
- * Absent param families (`""` token) record the empty token without wiping unrelated screen state.
- */
-export function applyHostTokens(
-  state: ScreenState,
-  qToken: string,
-  qVal: string,
-  gToken: string,
-  gVal: string,
-  hostGradId: number,
-  hostOverlayId: number,
-): ScreenState {
-  if (qToken === state.appliedQ && gToken === state.appliedG) return state;
-  let next = state;
-  if (qToken !== next.appliedQ) {
-    next = qToken !== ""
-      ? { ...next, query: qVal, cursor: 0, revision: next.revision + 1, cmdSeq: next.cmdSeq + 1,
-          epoch: next.epoch + 1, pending: null, appliedQ: qToken }
-      : { ...next, appliedQ: "" };
-  }
-  if (gToken !== next.appliedG) {
-    next = gToken !== ""
-      ? { ...next, graduate: gVal, gradId: hostGradId, cmdSeq: next.cmdSeq + 1, epoch: next.epoch + 1,
-          pending: null, appliedG: gToken, ...(gVal ? { clean: [], renaming: null, overlayId: hostOverlayId } : {}) }
-      : { ...next, appliedG: "" };
-  }
-  return next;
-}
+export type { Pending, ScreenState } from "./try-screen-state.ts";
+export { applyHostTokens } from "./try-screen-state.ts";
 
 const catalogLimit = 80;
-const sameEntry = (a: Item, b: Item) => a.id === b.id || a.entryPath === b.entryPath;
+const EMPTY_ITEMS: Item[] = [];
 
-function reconcileSelection(marked: Item[], data: Catalog, complete: boolean) {
-  if (!marked.length) return marked;
-  const next = new Map<string, Item>();
-  for (const previous of marked) {
-    const live = data.entries.find(({ item }) => sameEntry(item, previous))?.item;
-    if (live) next.set(live.id, live);
-    else if (!complete && !next.has(previous.id)) next.set(previous.id, previous);
-  }
-  const items = [...next.values()];
-  return items.length === marked.length && items.every((item, i) => item === marked[i]) ? marked : items;
+function useScreenTokenState(params: Record<string, string>, localHostId: string, isMounted: () => boolean) {
+  const tokens = extractHostTokens(params);
+  const [ui, setUi] = useState<ScreenState>(createInitialScreenState(tokens, localHostId));
+  const committedModalSeqRef = useRef(tokens.gVal ? 1 : 0);
+  const committedCmdSeqRef = useRef(0);
+  const committedOverlayIdRef = useRef(0);
+  const committedRenamingRef = useRef<Item | null>(null);
+  const dismissedOverlaysRef = useRef(new Set<number>());
+  const nextHostGradId = committedModalSeqRef.current + 1;
+  const nextHostOverlayId = tokens.gVal ? nextHostGradId + 1 : committedModalSeqRef.current;
+  const s = applyHostTokens(ui, { ...tokens, localHostId, hostGradId: nextHostGradId, hostOverlayId: nextHostOverlayId });
+
+  useLayoutEffect(() => {
+    committedCmdSeqRef.current = s.cmdSeq;
+    committedOverlayIdRef.current = s.overlayId;
+    committedRenamingRef.current = s.renaming;
+    committedModalSeqRef.current = Math.max(committedModalSeqRef.current, s.gradId, s.overlayId);
+    if (ui.appliedQ !== tokens.qToken || ui.appliedG !== tokens.gToken || ui.appliedH !== tokens.hToken) {
+      const fixedGradId = s.gradId, fixedOverlayId = s.overlayId;
+      setUi(prev => applyHostTokens(prev, { ...tokens, localHostId, hostGradId: fixedGradId, hostOverlayId: fixedOverlayId }));
+    }
+  });
+
+  const expectedCmdSeq = s.cmdSeq;
+  const update = (change: (prev: ScreenState) => ScreenState) => {
+    if (isMounted()) setUi(prev => prev.cmdSeq !== expectedCmdSeq ? prev : change(prev));
+  };
+  const isLiveCallback = () => isMounted() && expectedCmdSeq === committedCmdSeqRef.current;
+  const isLiveRename = () => isLiveCallback() && Boolean(s.renaming) && !dismissedOverlaysRef.current.has(s.overlayId)
+    && committedOverlayIdRef.current === s.overlayId && committedRenamingRef.current === s.renaming;
+
+  return { s, setUi, update, isLiveCallback, isLiveRename, committedModalSeqRef, dismissedOverlaysRef };
 }
 
-/** The row Enter / Go acts on: the cursor entry, else the synthesized action. */
-function selectionIntent(data: Catalog, cursor: number): Intent | null {
-  const entries = data.entries, action = data.synthesizedAction;
-  const current = entries[Math.min(entries.length - (action ? 0 : 1), cursor)]?.item;
-  return current ? { action: "open", targetPath: current.realPath } : action ?? null;
+interface LocalSelectionParams {
+  readonly marked: Item[];
+  readonly setMarked: (next: Item[] | ((prev: Item[]) => Item[])) => void;
+  readonly isLocalTarget: boolean;
+  readonly data: (CatalogReply & { status: "ready" })["data"] | undefined;
+  readonly query: string;
+  readonly tier: ScreenState["tier"];
+}
+
+function useLocalSelection({ marked, setMarked, isLocalTarget, data, query, tier }: LocalSelectionParams) {
+  const complete = isLocalTarget && !query.trim() && tier === "all" && !!data && data.entries.length < catalogLimit;
+  const selection = isLocalTarget ? (data ? reconcileSelection(marked, data, complete) : marked) : (marked.length ? EMPTY_ITEMS : marked);
+  useEffect(() => { if (selection !== marked) setMarked(selection); }, [selection, marked, data, query, tier, isLocalTarget]);
+  return selection;
+}
+
+interface RenameSweepParams {
+  readonly state: ScreenState;
+  readonly isLocalTarget: boolean;
+  readonly isMounted: () => boolean;
+  readonly isLiveCallback: () => boolean;
+  readonly isLiveRename: () => boolean;
+  readonly busy: boolean;
+  readonly isSubmitting: () => boolean;
+  readonly dismissedOverlaysRef: { current: Set<number> };
+  readonly setUi: (change: (prev: ScreenState) => ScreenState) => void;
+  readonly submit: (fn: (mounted: () => boolean) => Promise<void>) => Promise<void>;
+  readonly rename: ReturnType<typeof useTryRpc>["rename"];
+  readonly sweepNow: ReturnType<typeof useTryRpc>["sweepNow"];
+  readonly refresh: () => void;
+  readonly refreshAfterMove: (path: string) => void;
+  readonly showToast: (msg: string) => void;
+  readonly t: ReturnType<typeof useText>["t"];
+}
+
+function useLocalMaintenanceActions(p: RenameSweepParams) {
+  const closeRename = () => {
+    if (!p.isMounted()) return;
+    p.dismissedOverlaysRef.current.add(p.state.overlayId);
+    p.setUi(prev => prev.renaming === p.state.renaming && prev.overlayId === p.state.overlayId ? { ...prev, renaming: null } : prev);
+  };
+  const saveRename = () => {
+    const target = p.state.renaming, newBasename = p.state.name.trim();
+    if (!p.isLiveRename() || !target || p.busy || p.isSubmitting() || !newBasename) return;
+    void p.submit(async mounted => {
+      await p.rename({ targetPath: target.entryPath, newBasename });
+      if (!mounted()) return;
+      p.refreshAfterMove(target.entryPath);
+      closeRename();
+    });
+  };
+  const runSweep = () => {
+    if (!p.isLiveCallback() || !p.isLocalTarget) return;
+    void p.submit(async mounted => {
+      const res = await p.sweepNow({ dryRun: false });
+      if (!mounted()) return;
+      p.showToast(res.observationComplete
+        ? p.t("stowed") + " · " + (res.execution?.stowedProjectIds.length ?? 0) + " / " + p.t("skipped") + " · " + (res.execution?.skipped.length ?? 0)
+        : p.t("ERR_OBSERVATION_INCOMPLETE"));
+      p.refresh();
+    });
+  };
+  return { closeRename, saveRename, runSweep };
+}
+
+const useTrySettings = () => useSettings(trySettings);
+
+function deriveScreenView(
+  settings: ReturnType<typeof useTrySettings>,
+  target: ReturnType<typeof resolveTargetSelection>,
+  catalog: CatalogReply,
+  s: ScreenState,
+) {
+  const settingsValues = settings.status === "ready" ? settings.values : null;
+  const settingsError = settings.status === "error" || settings.status === "invalid" ? settings.error : null;
+  const targetHost = target.targetHost;
+  const targetReady = target.ready && targetHost !== null;
+  const isLocalTarget = targetReady && targetHost.isLocal;
+  const data = targetReady && catalog.status === "ready" ? catalog.data : undefined;
+  const entries = data?.entries ?? [];
+  const action = data?.synthesizedAction ?? null;
+  const last = entries.length - (action ? 0 : 1);
+  const index = Math.min(last, s.cursor);
+  const current = entries[index]?.item;
+  const remotePartialError = !isLocalTarget && Boolean(data && (!data.observationComplete || data.rootErrors.length > 0));
+  const remoteWorktreeMissing = !isLocalTarget && data?.intent.kind === "cut_worktree" && !action;
+  const hasModal = Boolean(s.clean.length || s.graduate || s.renaming);
+  return {
+    settingsValues, settingsError, targetHost, targetReady, isLocalTarget,
+    data, entries, action, last, index, current, remotePartialError, remoteWorktreeMissing, hasModal,
+  };
+}
+
+function toggleMarkedItem(old: Item[], item: Item): Item[] {
+  return old.some(m => sameEntry(m, item)) ? old.filter(m => !sameEntry(m, item)) : [...old, item];
 }
 
 export function TryScreen(props: PluginScreenProps) {
   const { params, navigation, host, theme: { colors } } = props;
   const platform = props.layout.platform;
   const { t } = useText(), toast = useToast(), settings = useSettings(trySettings);
-  const { executeIntent, sweepNow, rename } = useTryRpc(), { busy, submit, isSubmitting, isMounted } = useSubmission();
-  const hasQ = params.q !== undefined || params.queryNonce !== undefined;
-  const qVal = params.q ?? "", qToken = hasQ ? JSON.stringify([qVal, params.queryNonce ?? ""]) : "";
-  const hasG = params.graduatePath !== undefined || params.commandNonce !== undefined;
-  const gVal = params.graduatePath ?? "", gToken = hasG ? JSON.stringify([gVal, params.commandNonce ?? ""]) : "";
-  const [ui, setUi] = useState<ScreenState>({ query: qVal, tier: "all", revision: 0, cmdSeq: 0, cursor: 0,
-    graduate: gVal, gradId: gVal ? 1 : 0, overlayId: 0,
-    clean: [], renaming: null, name: "", agentMode: false, epoch: 0, pending: null, appliedQ: qToken, appliedG: gToken });
-  // Committed modal/overlay identity refs; never mutated during render so replays stay pure.
-  const committedModalSeqRef = useRef(gVal ? 1 : 0);
-  const committedCmdSeqRef = useRef(0);
-  const committedOverlayIdRef = useRef(0);
-  const committedRenamingRef = useRef<Item | null>(null);
-  const dismissedOverlaysRef = useRef(new Set<number>());
-  const nextHostGradId = committedModalSeqRef.current + 1;
-  const nextHostOverlayId = gVal ? nextHostGradId + 1 : committedModalSeqRef.current;
-  // Host commands are visible in this render; the commit-phase functional update persists them after any
-  // queued lower-priority edit, so a replayed transition can never undo a newer host command.
-  const s = applyHostTokens(ui, qToken, qVal, gToken, gVal, nextHostGradId, nextHostOverlayId);
-  useLayoutEffect(() => {
-    committedCmdSeqRef.current = s.cmdSeq;
-    committedOverlayIdRef.current = s.overlayId;
-    committedRenamingRef.current = s.renaming;
-    committedModalSeqRef.current = Math.max(committedModalSeqRef.current, s.gradId, s.overlayId);
-    if (ui.appliedQ !== qToken || ui.appliedG !== gToken) {
-      const fixedGradId = s.gradId, fixedOverlayId = s.overlayId;
-      setUi(prev => applyHostTokens(prev, qToken, qVal, gToken, gVal, fixedGradId, fixedOverlayId));
-    }
-  });
-  const expectedCmdSeq = s.cmdSeq;
-  /** User interactions apply only on top of the host command they were rendered against. */
-  function update(change: (prev: ScreenState) => ScreenState) {
-    if (!isMounted()) return;
-    setUi(prev => prev.cmdSeq !== expectedCmdSeq ? prev : change(prev));
-  }
-  /** Side effects (RPCs) only run from callbacks of the committed host command, on a mounted screen. */
-  const isLiveCallback = () => isMounted() && expectedCmdSeq === committedCmdSeqRef.current;
-  /** Any interaction that changes what Enter would target cancels a waiting submit. */
-  const cancelPending = (prev: ScreenState) => ({ ...prev, epoch: prev.epoch + 1, pending: null });
+  const { executeIntent, sweepNow, rename } = useTryRpc();
+  const { busy, submit, isSubmitting, isMounted } = useSubmission();
   const [marked, setMarked] = useState<Item[]>([]);
+  const { s, setUi, update, isLiveCallback, isLiveRename, committedModalSeqRef, dismissedOverlaysRef } =
+    useScreenTokenState(params, host.id, isMounted);
+  const cancelPending = (prev: ScreenState) => ({ ...prev, epoch: prev.epoch + 1, pending: null });
+
+  const hosts = useKnownHosts(host);
+  const target = resolveTargetSelection(hosts, host.id, s.targetHostId, settings);
+  const { targetCatalog: catalog, scope, worktreeProjectId, otherGroups } = useMultiHostCatalog({
+    hosts, targetHost: target.targetHost, targetReady: target.ready, query: s.query, tier: s.tier, limit: catalogLimit,
+    revision: s.revision, localRevisionOffset: s.localReturnSeq, includeOtherHosts: hosts.length > 1,
+  });
+  const view = deriveScreenView(settings, target, catalog, s);
+  const { targetHost, targetReady, isLocalTarget, data, entries, action, last, index, current } = view;
+  const selection = useLocalSelection({ marked, setMarked, isLocalTarget, data, query: s.query, tier: s.tier });
+
   const input = useRef<NativeInput | null>(null);
   const scroll = useRef<NativeScroll | null>(null);
   const rowOffsets = useRef<number[]>([]);
   const refresh = () => { if (isMounted()) setUi(prev => ({ ...prev, revision: prev.revision + 1 })); };
-  const catalog = useCatalog(s.query, s.tier, catalogLimit, s.revision);
-  const committedEpochRef = useRef(0);
-  const committedRequestIdRef = useRef(catalog.requestId);
-  const committedCatalogStatusRef = useRef<CatalogReply["status"]>(catalog.status);
-  const supersededEpochsRef = useRef(new Set<number>());
-  const expectedEpoch = s.epoch, expectedRequestId = catalog.requestId, expectedCatalogStatus = catalog.status;
-  const isLiveAction = () => isLiveCallback() && !supersededEpochsRef.current.has(expectedEpoch)
-    && expectedEpoch === committedEpochRef.current
-    && expectedRequestId === committedRequestIdRef.current
-    && expectedCatalogStatus === committedCatalogStatusRef.current;
-  const data = catalog.status === "ready" ? catalog.data : undefined;
-  const complete = !s.query.trim() && s.tier === "all" && !!data && data.entries.length < catalogLimit;
-  // Use live metadata for actions even before the selection effect commits.
-  const selection = data ? reconcileSelection(marked, data, complete) : marked;
-  useEffect(() => {
-    if (selection !== marked) setMarked(selection);
-  }, [selection, marked, data, s.query, s.tier]);
-  function refreshAfterMove(path: string) {
+  const refreshAfterMove = (path: string) => {
     if (!isMounted()) return;
     setMarked(old => old.filter(m => m.entryPath !== path));
     refresh();
+  };
+
+  const jump = (serverId: string, wid: string, aid?: string | null) => {
+    if (isMounted()) navigate(navigation, serverId, wid, aid, () => toast.show(t("noNav")));
+  };
+  useJumpParamEffect(params, host.id, jump);
+
+  const { unsupportedHosts, contextGen, isLiveContext, executeOnHost, openOtherHost } = useHostLauncher({
+    localHostId: host.id,
+    targetHostId: targetHost?.serverId ?? null,
+    targetReady,
+    screenContextKey: s.cmdSeq,
+    hosts,
+    agentProfile: view.settingsValues?.shiftEnterAgentProfile ?? "auto",
+    worktreeProjectId,
+    executeLocal: executeIntent,
+    submit,
+    onWarning: message => toast.show(errorText(message, t), { variant: "warning" }),
+    onPendingConfirmation: () => toast.show(t("remotePendingConfirmation"), { variant: "warning" }),
+    onComplete: outcome => { refresh(); jump(outcome.hostId, outcome.workspaceId, outcome.agentId); },
+  });
+
+  const expected = {
+    epoch: s.epoch, requestId: catalog.requestId, status: catalog.status as CatalogReply["status"],
+    hostId: targetHost?.serverId ?? null, targetReady, contextGen,
+  };
+  const { isLive: isLiveAction, supersede, supersededEpochs } = useLiveActionContext(expected, isLiveCallback, isLiveContext);
+
+  const blocked = () => busy || isSubmitting() || view.hasModal;
+  const search = (value: string) => update(prev => ({ ...cancelPending(prev), query: value, cursor: 0 }));
+
+  function switchTargetHost(serverId: string, nextQuery?: string) {
+    if (!isLiveCallback() || busy || isSubmitting()) return;
+    if (nextQuery === undefined && targetReady && targetHost && serverId === targetHost.serverId) return;
+    supersede();
+    setMarked([]);
+    update(prev => ({
+      ...cancelPending(prev),
+      targetHostId: serverId,
+      localReturnSeq: serverId === host.id ? prev.localReturnSeq + 1 : prev.localReturnSeq,
+      ...(nextQuery !== undefined ? { query: nextQuery } : {}),
+      cursor: 0, clean: [], renaming: null,
+    }));
+    if (nextQuery !== undefined) input.current?.focus();
   }
-  const entries = data?.entries ?? [], action = data?.synthesizedAction;
-  const last = entries.length - (action ? 0 : 1);
-  const index = Math.min(last, s.cursor), current = entries[index]?.item;
-  const jump = (wid: string, aid?: string | null) => navigate(navigation, host.id, wid, aid, () => toast.show(t("noNav")));
-  const handledJumpKeyRef = useRef("");
-  useEffect(() => {
-    if (!params.jumpWorkspaceId) { handledJumpKeyRef.current = ""; return; }
-    const key = JSON.stringify([host.id, params.jumpWorkspaceId, params.jumpAgentId, params.jumpNonce]);
-    if (key === handledJumpKeyRef.current) return;
-    handledJumpKeyRef.current = key;
-    jump(params.jumpWorkspaceId, params.jumpAgentId);
-  }, [params.jumpWorkspaceId, params.jumpAgentId, params.jumpNonce, host.id, navigation, toast, t]);
-  function blocked() {
-    return busy || isSubmitting() || !!s.clean.length || !!s.graduate || !!s.renaming;
-  }
-  function search(value: string) { update(prev => ({ ...cancelPending(prev), query: value, cursor: 0 })); }
-  function execute(intent: Intent, spawnAgent: boolean) {
-    return submit(async isMounted => {
-      const res = await executeIntent({ ...intent, spawnAgent });
-      if (!isMounted()) return;
-      if (res.warning) toast.show(errorText(res.warning, t), {variant: "warning"});
-      refresh(); jump(res.workspaceId, res.agentId);
-    });
-  }
-  function run(intent: Intent, spawnAgent = false) {
-    if (!isLiveAction()) return;
-    supersededEpochsRef.current.add(expectedEpoch);
+
+  const pinDefaultHost = usePinDefaultHost({
+    localHostId: host.id, settings, canAct: () => isLiveCallback() && !busy && !isSubmitting(), submit,
+    onSaved: () => toast.show(t("saved")),
+  });
+
+  const run = (intent: Intent, spawnAgent = false) => {
+    if (!isLiveAction() || !targetHost || busy || isSubmitting()) return;
+    supersede();
     update(cancelPending);
-    return execute(intent, spawnAgent);
-  }
-  /** Enter / Go: act now on current results, wait for the in-flight request, or do nothing after an error. */
+    return executeOnHost(targetHost, intent, spawnAgent);
+  };
+
   function submitSelection(spawnAgent: boolean) {
+    if (!isLiveAction() || !targetHost) return;
     if (catalog.status === "ready") {
-      const intent = selectionIntent(catalog.data, s.cursor);
-      if (intent) void execute(intent, spawnAgent);
-    } else if (catalog.status === "loading") {
-      const requestId = catalog.requestId, epoch = s.epoch;
-      update(prev => prev.epoch !== epoch ? prev : { ...prev, pending: { requestId, epoch, spawnAgent } });
+      const intent = selectionIntent(catalog.data, s.cursor, isLocalTarget);
+      if (intent) void executeOnHost(targetHost, intent, spawnAgent);
+    } else if (catalog.status === "loading" && expected.hostId) {
+      const { requestId, epoch, hostId } = expected;
+      update(prev => prev.epoch !== epoch ? prev : { ...prev, pending: { requestId, hostId, epoch, contextGen, spawnAgent } });
     }
   }
-  const consumedRequestIdRef = useRef(0);
-  useEffect(() => {
-    const pending = s.pending;
-    if (!pending) return;
-    const clear = () => setUi(prev => prev.pending === pending ? { ...prev, pending: null } : prev);
-    if (supersededEpochsRef.current.has(pending.epoch) || pending.requestId !== catalog.requestId || pending.epoch !== s.epoch) { clear(); return; }
-    if (catalog.status === "loading" || consumedRequestIdRef.current === pending.requestId) return;
-    consumedRequestIdRef.current = pending.requestId;
-    clear();
-    if (catalog.status !== "ready" || blocked()) return;
-    const intent = selectionIntent(catalog.data, s.cursor);
-    if (intent) void execute(intent, pending.spawnAgent);
+
+  usePendingSubmitEffect({
+    pending: s.pending, catalog, targetHostId: targetHost?.serverId ?? null, targetReady, contextGen,
+    epoch: s.epoch, blocked: blocked() || !targetReady, supersededEpochs,
+    clearPending: pending => setUi(prev => prev.pending === pending ? { ...prev, pending: null } : prev),
+    resolveIntent: readyData => selectionIntent(readyData, s.cursor, isLocalTarget),
+    onExecute: (intent, spawnAgent) => { if (targetHost) void executeOnHost(targetHost, intent, spawnAgent); },
   });
-  function openGraduate(path: string) {
-    if (!isLiveCallback()) return;
+
+  const openOverlay = (patch: (id: number) => Partial<ScreenState>) => {
+    if (!isLiveCallback() || !isLocalTarget) return;
     const id = ++committedModalSeqRef.current;
-    update(prev => ({ ...cancelPending(prev), graduate: path, gradId: id }));
-  }
-  function openCleanup(items: Item[]) {
-    if (!isLiveCallback()) return;
-    const id = ++committedModalSeqRef.current;
-    update(prev => ({ ...cancelPending(prev), clean: items, overlayId: id }));
-  }
-  function startRename(item: Item) {
-    if (!isLiveCallback()) return;
-    const id = ++committedModalSeqRef.current;
-    update(prev => ({ ...cancelPending(prev), name: item.basename, renaming: item, overlayId: id }));
-  }
-  function move(to: number) {
+    update(prev => ({ ...cancelPending(prev), ...patch(id) }));
+  };
+  const move = (to: number) => {
     const next = Math.max(0, Math.min(to, last));
     update(prev => ({ ...cancelPending(prev), cursor: next }));
     const y = rowOffsets.current[next];
     if (typeof y === "number") scroll.current?.scrollTo({ y, animated: false });
-  }
-  function keyPress(e: KeyEvent, prevent: () => void) {
-    if (!isLiveAction() || e.isComposing || e.repeat || blocked() || e.ctrlKey || e.metaKey) return;
-    if (e.altKey) {
-      switch ((e.code?.match(/^Key([A-Z])$/)?.[1] ?? e.key).toLowerCase()) {
-        case "n": prevent(); void run({ action: "create", query: s.query }); break;
-        // A row shortcut always supersedes a waiting Enter, even with no eligible row yet.
-        case "g": prevent(); if (current?.tier === "try" && !current.isSymlink) openGraduate(current.entryPath); else update(cancelPending); break;
-        case "r": prevent(); if (current && !current.isSymlink) startRename(current); else update(cancelPending); break;
-        case "d": prevent(); if (selection.length || current) openCleanup(selection.length ? selection : [current!]); else update(cancelPending); break;
-      }
-      return;
-    }
-    switch (e.key) {
-      case "ArrowDown": prevent(); move(index + 1); break;
-      case "ArrowUp": prevent(); move(index - 1); break;
-      case "Escape": prevent(); setMarked([]); search(""); break;
-      case "Enter":
-        // Native submits through onSubmitEditing (iOS) or the Go button (Android).
-        if (platform !== "web") return;
-        prevent();
-        submitSelection(!!e.shiftKey || s.agentMode);
-    }
-  }
-  function submitFromInput() { if (isLiveAction() && !blocked()) submitSelection(s.agentMode); }
-  // Read the original browser keydown before React Native normalizes the key event, scoped to this input
-  // so host shortcuts keep working elsewhere. The layout effect refreshes the handler during every commit,
-  // before any parent layout effect can dispatch a key against newly committed params.
-  const keyPressRef = useRef(keyPress);
-  const listenRef = useRef((event: Event) => keyPressRef.current(event as unknown as KeyEvent, () => {
-    event.preventDefault(); event.stopPropagation();
-  }));
-  const webNode = useRef<EventTarget | null>(null);
-  useLayoutEffect(() => {
-    committedEpochRef.current = s.epoch;
-    committedRequestIdRef.current = catalog.requestId;
-    committedCatalogStatusRef.current = catalog.status;
-    keyPressRef.current = keyPress;
-    const node = input.current as (NativeInput & Partial<EventTarget>) | null;
-    if (platform !== "web" || !node?.addEventListener || !node.removeEventListener) return;
-    const target = node as NativeInput & EventTarget, listen = listenRef.current;
-    webNode.current = target;
-    target.addEventListener("keydown", listen, true);
-    return () => { target.removeEventListener("keydown", listen, true); webNode.current = null; };
-  });
-  const settingsValues = settings.status === "ready" ? settings.values : null;
-  const graduatePath = s.graduate, cleanItems = s.clean, renaming = s.renaming;
-  const expectedGradId = s.gradId, expectedOverlayId = s.overlayId;
-  // Each modal instance gets a replay-immutable ID so a stale dismissal or ABA token reuse cannot close a newer modal.
-  const closeGraduate = () => {
-    if (isMounted()) setUi(prev => prev.graduate === graduatePath && prev.gradId === expectedGradId ? { ...prev, graduate: "" } : prev);
   };
-  const closeCleanup = () => {
-    if (isMounted()) setUi(prev => prev.clean === cleanItems && prev.overlayId === expectedOverlayId ? { ...prev, clean: [] } : prev);
-  };
-  const closeRename = () => {
-    if (!isMounted()) return;
-    dismissedOverlaysRef.current.add(expectedOverlayId);
-    setUi(prev => prev.renaming === renaming && prev.overlayId === expectedOverlayId ? { ...prev, renaming: null } : prev);
-  };
-  const isLiveRename = () => isLiveCallback() && Boolean(renaming) && !dismissedOverlaysRef.current.has(expectedOverlayId)
-    && committedOverlayIdRef.current === expectedOverlayId && committedRenamingRef.current === renaming;
-  function saveRename() {
-    const target = renaming, newBasename = s.name.trim();
-    if (!isLiveRename() || !target || busy || isSubmitting() || !newBasename) return;
-    return submit(async isMounted => {
-      await rename({ targetPath: target.entryPath, newBasename });
-      if (!isMounted()) return;
-      refreshAfterMove(target.entryPath); closeRename();
+  const keyPress = (event: Parameters<typeof dispatchTryKey>[0]["event"], prevent: () => void) => {
+    if (!isLiveAction() || blocked()) return;
+    dispatchTryKey({
+      event, platform, isLocalTarget, agentMode: s.agentMode,
+      index, current, selection, query: s.query, prevent,
+      onCreate: query => { void run({ action: "create", query }); },
+      onGraduate: path => openOverlay(id => ({ graduate: path, gradId: id })),
+      onRename: item => openOverlay(id => ({ name: item.basename, renaming: item, overlayId: id })),
+      onCleanup: items => openOverlay(id => ({ clean: items, overlayId: id })),
+      onCancelPending: () => update(cancelPending),
+      onMove: move,
+      onEscape: () => { setMarked([]); search(""); },
+      onEnter: submitSelection,
     });
-  }
+  };
+  const webNode = useWebInputKeydown(platform, input, keyPress);
+  const submitFromInput = () => { if (isLiveAction() && !blocked()) submitSelection(s.agentMode); };
+
+  const { closeRename, saveRename, runSweep } = useLocalMaintenanceActions({
+    state: s, isLocalTarget, isMounted, isLiveCallback, isLiveRename, busy, isSubmitting,
+    dismissedOverlaysRef, setUi, submit, rename, sweepNow, refresh, refreshAfterMove,
+    showToast: msg => toast.show(msg), t,
+  });
+
   const fieldStyle = { padding: 12, fontSize: 18, color: colors.foreground, backgroundColor: colors.surface1,
     borderColor: colors.border, borderWidth: 1, borderRadius: 8 };
-  return <View style={{ flex: 1, padding: props.layout.compact ? 10 : 18, gap: 8, backgroundColor: colors.surface0 }}>
-    <View style={{ ...row, flexWrap: "nowrap" }}>
-      <TextInput ref={input} autoFocus={!props.layout.compact} value={s.query} placeholder={t("search")} accessibilityLabel={t("search")}
-        placeholderTextColor={colors.foregroundMuted} onChangeText={search} returnKeyType="go"
-        blurOnSubmit={platform === "web" ? false : undefined} submitBehavior={platform === "web" ? "submit" : undefined}
-        onSubmitEditing={platform === "ios" ? submitFromInput : undefined}
-        style={{ ...fieldStyle, flex: 1 }}
-        onKeyPress={event => { if (!webNode.current) keyPress(event.nativeEvent, () => event.preventDefault()); }} />
-      <Button colors={colors} disabled={busy} label={t("go")} onPress={submitFromInput} />
-    </View>
-    <View style={row}>{(["all", "try", "code"] as const).map(value =>
-      <Button key={value} colors={colors} selected={s.tier === value} label={t(value)}
-        onPress={() => update(prev => ({ ...cancelPending(prev), tier: value, cursor: 0 }))} />)}
-      <Button colors={colors} selected={s.agentMode} label={t("agentMode")}
-        onPress={() => update(prev => ({ ...prev, agentMode: !prev.agentMode }))} />
-      <Button colors={colors} disabled={busy} label={t("create")} onPress={() => run({action: "create", query: s.query})} />
-      {!!selection.length && <View style={row}>
-        <Button colors={colors} label={t("batch") + " · " + selection.length} onPress={() => openCleanup(selection)} />
-        <Button colors={colors} label={t("clearSelection")} onPress={() => { if (isLiveCallback()) setMarked([]); }} />
-      </View>}
-    </View>
-    {data && <Text style={{color: colors.foregroundMuted}}>{t("try")} {data.stats.totalTries} · {t("code")} {data.stats.totalCode} · {t("active")} {data.stats.activeTryWorkspaces}</Text>}
-    {!!data?.idleCandidateCount && <View><Button colors={colors} selected label={t("sweep") + " · " + data.idleCandidateCount} disabled={busy} onPress={() => {
-      if (!isLiveCallback()) return;
-      return submit(async isMounted => {
-        const res = await sweepNow({ dryRun: false });
-        if (!isMounted()) return;
-        toast.show(res.observationComplete
-          ? t("stowed") + " · " + (res.execution?.stowedProjectIds.length ?? 0) + " / " + t("skipped") + " · " + (res.execution?.skipped.length ?? 0)
-          : t("ERR_OBSERVATION_INCOMPLETE")); refresh();
-      });
-    }}/><Text style={{color: colors.foregroundMuted}}>{t("stowHint")}</Text></View>}
-    <ScrollView ref={scroll} style={{ flex: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{gap: 8}}>
-      {!data && <Text style={{color: colors.foreground}}>{catalog.status === "error" ? errorText(catalog.error, t) : t("loading")}</Text>}
-      {data && last < 0 && <Text style={{color: colors.foregroundMuted}}>{t("empty")}</Text>}
-      {entries.map(({item}, i) => <View key={item.id} onLayout={e => { rowOffsets.current[i] = e.nativeEvent.layout.y; }}>
-        <CatalogRow entry={entries[i]} colors={colors} marked={selection.some(m => sameEntry(m, item))}
-        selected={index === i} open={agent => run({action: "open", targetPath: item.realPath}, agent)}
-        worktree={() => { if (!isLiveCallback()) return; search("wt " + item.displayName + " "); input.current?.focus(); }} graduate={() => openGraduate(item.entryPath)}
-        rename={() => startRename(item)} cleanup={() => openCleanup([item])} mark={() => {
+  const targetUnavailable = !targetReady;
+
+  return (
+    <View style={{ flex: 1, padding: props.layout.compact ? 10 : 18, gap: 8, backgroundColor: colors.surface0 }}>
+      <DevicePicker hosts={hosts} targetHost={targetHost} targetStatus={target.status} targetReasonDetail={target.reasonDetail}
+        defaultHostId={target.effectiveDefaultHostId} unsupportedHostIds={new Set(unsupportedHosts)} colors={colors}
+        compact={props.layout.compact} disabled={busy} onSelectHost={serverId => switchTargetHost(serverId)}
+        onPinDefault={settings.status === "ready" ? pinDefaultHost : undefined} />
+      <TryToolbar inputRef={input} webNodeRef={webNode} platform={platform} compact={props.layout.compact}
+        query={s.query} tier={s.tier} agentMode={s.agentMode} isLocalTarget={isLocalTarget} targetOffline={targetUnavailable}
+        busy={busy} selectionCount={selection.length} scope={scope} remotePartialError={view.remotePartialError}
+        stats={data?.stats ?? null} idleCandidateCount={data?.idleCandidateCount ?? 0} colors={colors} fieldStyle={fieldStyle}
+        onSearch={search} onKeyPress={keyPress} onSubmit={submitFromInput}
+        onSelectTier={value => update(prev => ({ ...cancelPending(prev), tier: value, cursor: 0 }))}
+        onToggleAgentMode={() => update(prev => ({ ...prev, agentMode: !prev.agentMode }))}
+        onCreate={() => { void run({ action: "create", query: s.query }); }}
+        onBatchCleanup={() => openOverlay(id => ({ clean: selection, overlayId: id }))}
+        onClearSelection={() => { if (isLiveCallback()) setMarked([]); }}
+        onSweep={runSweep} />
+      <TryCatalogList scrollRef={scroll} rowOffsetsRef={rowOffsets} catalog={catalog} entries={entries} action={action}
+        lastIndex={last} activeIndex={index} selection={selection} isLocalTarget={isLocalTarget}
+        targetOffline={targetUnavailable} remoteWorktreeMissing={view.remoteWorktreeMissing}
+        busy={busy} colors={colors} otherGroups={otherGroups} onRun={run}
+        onWorktree={repoName => { if (!isLiveCallback()) return; search("wt " + repoName + " "); input.current?.focus(); }}
+        onGraduate={path => openOverlay(id => ({ graduate: path, gradId: id }))}
+        onRename={item => openOverlay(id => ({ name: item.basename, renaming: item, overlayId: id }))}
+        onCleanup={item => openOverlay(id => ({ clean: [item], overlayId: id }))}
+        onToggleMark={item => { if (isLiveCallback() && isLocalTarget) setMarked(old => toggleMarkedItem(old, item)); }}
+        onOpenOther={(hostId, targetPath, spawnAgent) => {
+          if (isLiveCallback() && isLiveContext() && !busy && !isSubmitting()) void openOtherHost(hostId, targetPath, spawnAgent);
+        }}
+        onWorktreeOther={(hostId, repoName) => switchTargetHost(hostId, "wt " + repoName + " ")} />
+      <TryModals screen={props} settingsStatus={settings.status} settingsError={view.settingsError}
+        codeRoot={view.settingsValues?.codeRoot ?? null} cleanupDefaultMode={view.settingsValues?.cleanupDefaultMode ?? null}
+        graduatePath={s.graduate} cleanItems={s.clean} renaming={s.renaming} renameValue={s.name}
+        expectedGradId={s.gradId} expectedOverlayId={s.overlayId} busy={busy} isSubmitting={isSubmitting} fieldStyle={fieldStyle}
+        closeGraduate={() => { if (isMounted()) setUi(prev => prev.graduate === s.graduate && prev.gradId === s.gradId ? { ...prev, graduate: "" } : prev); }}
+        closeCleanup={() => { if (isMounted()) setUi(prev => prev.clean === s.clean && prev.overlayId === s.overlayId ? { ...prev, clean: [] } : prev); }}
+        closeRename={closeRename}
+        cancelLoadingOverlay={() => {
           if (!isLiveCallback()) return;
-          setMarked(old => old.some(m => sameEntry(m, item)) ? old.filter(m => !sameEntry(m, item)) : [...old, item]);
-        }} /></View>)}
-      {action && <View style={row} onLayout={e => { rowOffsets.current[entries.length] = e.nativeEvent.layout.y; }}><Button colors={colors} disabled={busy} selected={index === entries.length}
-        label={[t(action.action), action.action === "checkout_pr" ? "#" + action.prNumber : action.action === "cut_worktree" ? action.sourceRepo : "", action.basename].filter(Boolean).join(" · ")}
-        onPress={() => run(action)} /><Button colors={colors} disabled={busy} label={t("createAgent")} onPress={() => run(action, true)} /></View>}
-    </ScrollView>
-    {graduatePath && settingsValues ? <GraduateModal key={`${expectedGradId}\n${graduatePath}`} screen={props} sourcePath={graduatePath} codeRoot={settingsValues.codeRoot} close={closeGraduate} refresh={refreshAfterMove} /> : null}
-    {cleanItems.length && settingsValues ? <CleanupModal key={String(expectedOverlayId)} items={cleanItems} colors={colors} defaultMode={settingsValues.cleanupDefaultMode} close={closeCleanup}
-      refresh={paths => { if (!isMounted()) return; setMarked(old => old.filter(m => !paths.includes(m.entryPath))); refresh(); }} /> : null}
-    {(graduatePath || cleanItems.length > 0) && settings.status !== "ready" && <View style={row}>
-      <Text style={{color: colors.foreground}}>{settings.status === "loading" ? t("loading") : settings.error}</Text>
-      <Button colors={colors} label={t("cancel")} onPress={() => {
-        if (!isLiveCallback()) return;
-        const gid = ++committedModalSeqRef.current, oid = ++committedModalSeqRef.current;
-        update(prev => ({ ...prev, graduate: "", clean: [], gradId: gid, overlayId: oid }));
-      }} />
-    </View>}
-    {renaming && <Modal key={String(expectedOverlayId)} title={t("rename")} open onOpenChange={open => { if (!open && !busy && !isSubmitting()) closeRename(); }}><Modal.Content>
-      <TextInput autoFocus value={s.name} accessibilityLabel={t("targetName")} returnKeyType="done"
-        style={{ ...fieldStyle, fontSize: 16, minHeight: 44 }} onChangeText={name => { if (isLiveRename()) update(prev => ({ ...prev, name })); }}
-        onSubmitEditing={platform === "ios" ? saveRename : undefined} />
-      <Button colors={colors} label={t("save")} disabled={busy || !s.name.trim()} onPress={saveRename} />
-    </Modal.Content></Modal>}
-  </View>;
+          const gid = ++committedModalSeqRef.current, oid = ++committedModalSeqRef.current;
+          update(prev => ({ ...prev, graduate: "", clean: [], gradId: gid, overlayId: oid }));
+        }}
+        onRefreshAfterMove={refreshAfterMove}
+        onRefreshAfterCleanup={paths => { if (!isMounted()) return; setMarked(old => old.filter(m => !paths.includes(m.entryPath))); refresh(); }}
+        onChangeRename={name => { if (isLiveRename()) update(prev => ({ ...prev, name })); }}
+        onSaveRename={saveRename} />
+    </View>
+  );
 }

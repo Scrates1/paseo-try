@@ -27,7 +27,7 @@ function Form({ state, isScreenMounted }: { state: Ready; isScreenMounted(): boo
   }
   return <ScrollView keyboardShouldPersistTaps="handled">
     <SettingsSection title={t("settings")}><SettingsCard>
-      {(["triesRoot", "codeRoot", "trashRoot", "shiftEnterAgentProfile"] as const).map(k =>
+      {(["triesRoot", "codeRoot", "trashRoot", "shiftEnterAgentProfile", "defaultTargetHostId"] as const).map(k =>
         <SettingsInput key={k} label={t(k)} initialValue={draft[k]} onChangeText={value => setDraft(v => ({ ...v, [k]: value }))} />)}
       <SettingsInput label={t("extraCodeRoots")} initialValue={roots} onChangeText={setRoots} />
       <SettingsInput label={t("autoArchiveIdleHours")} initialValue={hours} onChangeText={setHours} />

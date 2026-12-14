@@ -32,7 +32,7 @@ function harness(root: string, intervalMs?: number, setup = contribute) {
   const triesRoot = join(root, "tries"), codeRoot = join(root, "code"), trashRoot = join(root, "trash");
   const values = trySettings.schema.parse({ triesRoot, codeRoot, trashRoot, extraCodeRoots: [], autoGitInit: false });
   const calls: string[] = [];
-  const hooks = new Map<string, (payload: unknown, ctx: { paseo: Api; signal: AbortSignal }) => Promise<void>>();
+  const hooks = new Map<string, (payload: unknown, ctx: { paseo: Api; signal: AbortSignal }) => Promise<unknown>>();
   const handlers = new Map<string, (value: unknown) => Promise<unknown>>();
   let observations = 0;
   const api: Api = {
@@ -101,7 +101,7 @@ function registered(h: Harness, path: string) {
 test("settings enforce defaults, cleanup choices and integral idle thresholds", () => fixture(async () => {
   assert.deepEqual(trySettings.schema.parse({}), { triesRoot: "~/src/tries", codeRoot: "~/documents/code", extraCodeRoots: [],
     trashRoot: "", autoGitInit: true, leaveSymlinkOnGraduate: true, shiftEnterAgentProfile: "auto",
-    autoArchiveEnabled: true, autoArchiveIdleHours: 12, cleanupDefaultMode: "trash" });
+    autoArchiveEnabled: true, autoArchiveIdleHours: 12, cleanupDefaultMode: "trash", defaultTargetHostId: "" });
   for (const value of [0, 1.5, 721]) assert.throws(() => trySettings.schema.parse({ autoArchiveIdleHours: value }));
   assert.throws(() => trySettings.schema.parse({ cleanupDefaultMode: "hard_delete" }));
   assert.throws(() => rpc.tryExecuteIntentRpc.input.parse({ action: "checkout_pr", remoteUrl: "x", prNumber: -1 }));
@@ -349,8 +349,8 @@ test("real Paseo compiler builds a standalone server bundle without local depend
       "try.catalog.query", "try.intent.execute", "try.lifecycle.cleanup", "try.lifecycle.graduate",
       "try.lifecycle.rename", "try.sweeper.run",
     ]);
-    assert.deepEqual([...h.hooks.keys()].sort(), ["agent.create.before", "agent.open.before", "workspace.create.before"]);
-    for (const name of h.hooks.keys()) assert.equal(pluginHookRegistry[name].waits, true);
+    assert.deepEqual([...h.hooks.keys()].sort(), ["agent.create.before", "agent.open.before", "workspace.create.after", "workspace.create.before"]);
+    for (const name of h.hooks.keys()) assert.equal(pluginHookRegistry[name].waits, name !== "workspace.create.after");
     await h.hook("agent.open.before");
     for (let i = 0; h.observations() === 0 && i < 50; i++) await delay(10);
     assert.ok(h.observations() > 0);
@@ -658,22 +658,27 @@ test("RPC wire framing preserves TryCoreError identity, frozen descriptors, defe
   assert.equal(Object.isFrozen(f1.details), true);
   assert.equal(Object.isFrozen(f2.details), true);
 
-  // All 6 registered RPCs route errors through wire framing.
+  // Dynamically enumerate every registered server.handle RPC so no new or existing RPC can bypass wire framing.
   const sentinel = new TryCoreError("ERR_LOCK_TIMEOUT", "busy");
   h.setBeforeSettingsRead(() => { throw sentinel; });
-  const invocations: Promise<unknown>[] = [
-    h.invoke(rpc.tryCatalogQueryRpc, {}),
-    h.invoke(rpc.tryExecuteIntentRpc, { action: "create", query: "x" }),
-    h.invoke(rpc.tryGraduateRpc, { sourcePath: src, targetName: "t" }),
-    h.invoke(rpc.tryRenameRpc, { targetPath: src, newBasename: "r" }),
-    h.invoke(rpc.tryCleanupRpc, { targetPaths: [src], mode: "stow" }),
-    h.invoke(rpc.trySweepNowRpc, {}),
-  ];
-  for (const call of invocations) {
-    const err = await catchRejection(call);
-    assert.ok(err instanceof TryCoreError);
-    assert.equal(err.code, "ERR_LOCK_TIMEOUT");
-    assert.equal(err.message, "[paseo-try:ERR_LOCK_TIMEOUT] busy");
+  const rpcFixtures: Record<string, unknown> = {
+    [rpc.tryCatalogQueryRpc.name]: {},
+    [rpc.tryExecuteIntentRpc.name]: { action: "create", query: "x" },
+    [rpc.tryGraduateRpc.name]: { sourcePath: src, targetName: "t" },
+    [rpc.tryRenameRpc.name]: { targetPath: src, newBasename: "r" },
+    [rpc.tryCleanupRpc.name]: { targetPaths: [src], mode: "stow" },
+    [rpc.trySweepNowRpc.name]: {},
+  };
+  const registeredRpcNames = [...h.handlers.keys()].sort();
+  assert.deepEqual(registeredRpcNames, Object.keys(rpcFixtures).sort());
+  assert.equal(registeredRpcNames.length, 6);
+  for (const name of registeredRpcNames) {
+    const handler = h.handlers.get(name);
+    assert.ok(handler, `missing handler for ${name}`);
+    const err = await catchRejection(handler(rpcFixtures[name]));
+    assert.ok(err instanceof TryCoreError, `${name} must preserve TryCoreError`);
+    assert.equal(err.code, "ERR_LOCK_TIMEOUT", `${name} must preserve error code`);
+    assert.equal(err.message, "[paseo-try:ERR_LOCK_TIMEOUT] busy", `${name} must wire-frame error message`);
   }
 }));
 

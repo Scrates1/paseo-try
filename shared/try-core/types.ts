@@ -179,6 +179,8 @@ export interface FilesystemPort {
   probeShallowActivity(dirPath: string): Promise<ShallowActivityProbe>;
   /** Recursive mkdir (`mkdir -p`). */
   mkdir(targetPath: string): Promise<void>;
+  /** Atomic exclusive directory creation (`mkdir` without recursive); returns `false` on EEXIST. */
+  mkdirExclusive?(targetPath: string): Promise<boolean>;
   /** Sets atime/mtime (defaults to now). */
   touch(targetPath: string, timeMs?: number): Promise<void>;
   rename(oldPath: string, newPath: string): Promise<void>;
@@ -198,6 +200,8 @@ export interface GitPort {
     readonly remoteUrl: string;
     readonly targetDir: string;
     readonly prNumber?: number;
+    readonly timeoutMs?: number;
+    readonly signal?: AbortSignal;
   }): Promise<{ readonly branch: string | null }>;
   addWorktree(input: {
     readonly repoDir: string;

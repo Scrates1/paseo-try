@@ -1,0 +1,72 @@
+{
+  "specs": [
+    {
+      "label": "RemoteTryProtocol (safety)",
+      "spec": "specs/RemoteTryProtocol.tla",
+      "config": "specs/RemoteTryProtocol.cfg",
+      "mode": "safety",
+      "minDistinctStates": 100
+    },
+    {
+      "label": "RemoteTryProtocol (liveness)",
+      "spec": "specs/RemoteTryProtocol.tla",
+      "config": "specs/RemoteTryProtocolLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 100
+    }
+  ],
+  "brokenMutations": [
+    {
+      "label": "RemoteTryProtocolBrokenDoubleCreate",
+      "spec": "specs/RemoteTryProtocol.tla",
+      "config": "specs/RemoteTryProtocolBrokenDoubleCreate.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "SingleDirPerNonce"
+    },
+    {
+      "label": "RemoteTryProtocolBrokenSkipAck",
+      "spec": "specs/RemoteTryProtocol.tla",
+      "config": "specs/RemoteTryProtocolBrokenSkipAck.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "VerifiedAckBeforeNavAndAgent"
+    },
+    {
+      "label": "RemoteTryProtocolBrokenSkipGen",
+      "spec": "specs/RemoteTryProtocol.tla",
+      "config": "specs/RemoteTryProtocolBrokenSkipGen.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "CurrentGenBeforeNavAndAgent"
+    },
+    {
+      "label": "RemoteTryProtocolBrokenLaunchUnready",
+      "spec": "specs/RemoteTryProtocol.tla",
+      "config": "specs/RemoteTryProtocolBrokenLaunchUnready.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "ReadyBeforeLaunch"
+    }
+  ],
+  "traces": [
+    {
+      "label": "RemoteTryProtocol production trace (unready + cross-host + reconnect stale + tampered)",
+      "spec": "specs/RemoteTryProtocol.tla",
+      "config": "specs/RemoteTryProtocolTrace.cfg",
+      "producerCmd": "node --experimental-strip-types --test tests/remote-spec-trace.test.ts",
+      "requiredActions": [
+        "SwitchHost",
+        "InvalidateContext",
+        "HostReconnect",
+        "BeginRemoteCreate",
+        "TargetPrepareDir",
+        "TargetConfirmWorkspace",
+        "TamperOrTimeout",
+        "ClientSettleVerified",
+        "ClientDropStale",
+        "ClientRejectUnverified"
+      ]
+    }
+  ]
+}

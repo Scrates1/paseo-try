@@ -11,5 +11,7 @@ export * from "./naming.ts";
 export * from "./scorer.ts";
 export * from "./intent-parser.ts";
 export * from "./catalog-service.ts";
+export * from "./prepare-dir.ts";
+export * from "./remote-protocol.ts";
 export * from "./lifecycle-service.ts";
 export * from "./auto-stow.ts";

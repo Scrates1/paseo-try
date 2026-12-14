@@ -39,6 +39,7 @@ declare module "node:fs" {
     isSymbolicLink(): boolean;
   }
   export function readFileSync(path: string, encoding: "utf8"): string;
+  export function writeFileSync(path: string, data: string, encoding: "utf8"): void;
   export function readdirSync(path: string, options: { withFileTypes: true }): Dirent[];
   export function existsSync(path: string): boolean;
 }
@@ -46,7 +47,7 @@ declare module "node:fs" {
 declare module "node:fs/promises" {
   export function mkdtemp(prefix: string): Promise<string>;
   export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
-  export function writeFile(path: string, data: string): Promise<void>;
+  export function writeFile(path: string, data: string, encoding?: "utf8"): Promise<void>;
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>;
 }
 
@@ -101,7 +102,7 @@ declare module "node:fs/promises" {
 }
 declare module "node:child_process" {
   export function execFile(file: string, args: string[], options: {
-    timeout: number; encoding: "utf8"; env: Record<string, string | undefined>;
+    timeout: number; encoding: "utf8"; env: Record<string, string | undefined>; signal?: AbortSignal;
   }, callback: (err: Error | null, stdout: string) => void): void;
 }
 declare module "node:path" { export function basename(path: string): string }
@@ -152,37 +153,66 @@ declare module "@getpaseo/plugin/server" {
     pinnedAt?: string | null; archivingAt: string | null; activityAt: string | null;
     createdAt?: string; lastUserMessageAt?: string | null; statusEnteredAt: string | null;
     diffStat?: Core["diffStat"]; scripts: { lifecycle: "running" | "stopped" }[];
+    metadata?: Record<string, unknown> | null;
   }
   interface ListOpts { includeBackground?: boolean; page?: { limit: number; cursor?: string } }
   interface Page<T> { entries: T[]; pageInfo: { hasMore: boolean; nextCursor: string | null } }
   interface AgentConfig { provider: string; modeId?: string; thinkingOptionId?: string }
-  export interface PluginHandlerContext {
-    paseo: {
-      projects: { list(): Promise<{ projects: { projectId: string; projectRootPath: string; projectDisplayName: string;
-        projectKind: "git" | "non_git" | "directory" }[] }> };
-      workspaces: {
-        list(options: ListOpts): Promise<Page<Workspace>>;
-        open(input: { cwd: string }): Promise<{ id: string; projectId: string | null;
-          refresh(): Promise<Workspace | null>; setTitle(title: string): Promise<unknown>;
-          agents: { create(input: { config: AgentConfig; prompt?: string }): Promise<{ id: string }> } }>;
-        archive(id: string): Promise<{ archivedAt: string | null; error: string | null }>;
-      };
-      agents: { list(options: ListOpts): Promise<Page<{ agent: { id: string; cwd: string; workspaceId?: string;
-        status: Agent["status"]; attentionReason?: Agent["attentionReason"]; requiresAttention?: boolean;
-        pendingPermissions: unknown[]; updatedAt: string; createdAt: string } }>> };
-      terminals: { list(input: { workspaceId: string }): Promise<{ entries: unknown[] }> };
-      config: { get(): Promise<{ config: { agentProfiles?: (AgentConfig & { id: string; model?: string })[] } }> };
-      providers: { snapshot(): Promise<{ entries: { status: string; enabled: boolean; provider: string;
-        models?: { id: string; isSelectable?: boolean }[] }[] }> };
-      hosts: { list(): Promise<{ self?: { serverId: string } | null }> };
+  interface WorkspaceCreateSource {
+    kind: "directory";
+    path: string;
+    projectId?: string;
+  }
+  interface WorktreeCreateSource {
+    kind: "worktree";
+    cwd?: string;
+    projectId?: string;
+    action?: "branch-off" | "checkout";
+    branchName?: string;
+    worktreeSlug?: string;
+  }
+  interface WorkspaceHandle {
+    id: string;
+    projectId: string | null;
+    directory?: string | null;
+    name?: string | null;
+    metadata?: Record<string, unknown> | null;
+    refresh(): Promise<Workspace | null>;
+    setTitle(title: string): Promise<unknown>;
+    agents: { create(input: { config: AgentConfig; prompt?: string }): Promise<{ id: string }> };
+  }
+  export interface PaseoClientApi {
+    projects: { list(): Promise<{ projects: { projectId: string; projectRootPath: string; projectDisplayName: string;
+      projectKind: "git" | "non_git" | "directory" }[] }> };
+    workspaces: {
+      list(options: ListOpts): Promise<Page<Workspace>>;
+      open(input: { cwd: string }): Promise<WorkspaceHandle>;
+      create?(input: {
+        source: WorkspaceCreateSource | WorktreeCreateSource;
+        idempotencyKey?: string;
+        title?: string;
+        metadata?: Record<string, unknown>;
+      }): Promise<WorkspaceHandle>;
+      archive(id: string): Promise<{ archivedAt: string | null; error: string | null }>;
     };
+    agents: { list(options: ListOpts): Promise<Page<{ agent: { id: string; cwd: string; workspaceId?: string;
+      status: Agent["status"]; attentionReason?: Agent["attentionReason"]; requiresAttention?: boolean;
+      pendingPermissions: unknown[]; updatedAt: string; createdAt: string } }>> };
+    terminals: { list(input: { workspaceId: string }): Promise<{ entries: unknown[] }> };
+    config: { get(): Promise<{ config: { agentProfiles?: (AgentConfig & { id: string; model?: string })[] } }> };
+    providers: { snapshot(): Promise<{ entries: { status: string; enabled: boolean; provider: string;
+      models?: { id: string; isSelectable?: boolean }[] }[] }> };
+    hosts: { list(): Promise<{ self?: { serverId: string } | null }> };
+  }
+  export interface PluginHandlerContext {
+    paseo: PaseoClientApi;
   }
   export interface PluginHookContext extends PluginHandlerContext { signal: AbortSignal }
   export interface PluginServerContext {
     registerSettings<S>(def: Definition<S>): { read(): Promise<{ status: "ready"; values: S } | { status: "invalid"; error: string }> };
     handle<I, O>(contract: Contract<I, O>, handler: (input: I, ctx: PluginHandlerContext) => Promise<O>): void;
-    addHook(name: "workspace.create.before" | "agent.create.before" | "agent.open.before",
-      handler: (payload: unknown, ctx: PluginHandlerContext & { signal: AbortSignal }) => Promise<void>): () => void;
+    addHook(name: "workspace.create.before" | "workspace.create.after" | "agent.create.before" | "agent.open.before",
+      handler: (payload: unknown, ctx: PluginHandlerContext & { signal: AbortSignal }) => Promise<unknown>): () => void;
   }
 }
 
@@ -223,6 +253,14 @@ declare module "react-native" {
 }
 declare module "@getpaseo/plugin/client" {
   import type { Contract, Definition } from "@getpaseo/plugin";
+  import type { PaseoClientApi } from "@getpaseo/plugin/server";
+  export interface PluginHostSummary {
+    readonly serverId: string;
+    readonly label: string;
+    readonly status: "idle" | "connecting" | "online" | "offline" | "error";
+  }
+  export function useHosts(): readonly PluginHostSummary[];
+  export function getPaseoClient(serverId: string): PaseoClientApi;
   export function useRpc<I,O>(contract: Contract<I,O>): (input: I) => Promise<O>;
   export function useSettings<S>(definition: Definition<S>): (
     { status: "ready"; values: S; revision: string } | { status: "loading" } | { status: "error" | "invalid"; error: string }
@@ -236,7 +274,11 @@ declare module "@getpaseo/plugin/client" {
     theme: {colors: Record<"foreground" | "foregroundMuted" | "border" | "accent" | "accentForeground" | "surface0" | "surface1" | "surface2" | "statusWarning" | "statusDanger" | "statusSuccess", string>};
   }
   export interface PluginSurfaceProps extends PluginHostProps {
-    navigation?: {openWorkspace(input: {workspaceId: string; serverId?: string}): void; openAgent(input: {agentId: string; serverId?: string}): void}
+    navigation?: {
+      supportsFocusHost?: boolean;
+      openWorkspace(input: {workspaceId: string; serverId?: string; focusHost?: boolean}): void;
+      openAgent(input: {agentId: string; serverId?: string; focusHost?: boolean}): void;
+    }
   }
   interface Location {screenId: string; params?: Record<string,string>}
   export interface PluginScreenProps extends PluginSurfaceProps { params: Record<string,string> }
@@ -247,7 +289,7 @@ declare module "@getpaseo/plugin/client" {
   type Component<P> = (props: P) => unknown;
   type Cleanup = () => void | Promise<void>;
   interface CommandContext {rpc<I,O>(contract: Contract<I,O>, input: I): Promise<O>; openScreen(input: Location): void}
-  interface WorkspaceContext extends CommandContext { workspace: {directory: string} }
+  interface WorkspaceContext extends CommandContext { workspace: {directory: string; hostId?: string; ref?: {hostId?: string}} }
   interface Item<P> {id: string; title: PluginText; Component: Component<P>}
   export interface PluginClientContext extends CommandContext {
     i18n: { readonly locale: string; t<K extends string>(messages: Messages<K>, key: K): string };

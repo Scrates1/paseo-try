@@ -34,6 +34,17 @@ paseo plugin install <path>
 
 结果仍在加载时提交，会在本次搜索结果返回后执行一次；继续输入或切换筛选会取消这次提交。速查弹窗的「前往」打开第一项，只有在扫描完整、没有目录错误且确实无匹配时才新建实验。触屏端也可直接点选每行动作和「创建并启动 Agent」，窄屏不会自动弹出键盘。
 
+## 多设备选机与远端创建
+
+当客户端连接多台 Paseo 设备时，主界面与侧栏速查顶部会显示当前目标设备选择器 `[设备名 ▾]`（单设备宿主保持原样）：
+
+- **选机与默认设备**：点击 `[设备名 ▾]` 打开可滚动设备清单，可临时切换在线目标机（保留当前输入、清空待提交与勾选、使旧结果失效），或点击「设为默认」固定默认目标设备（也可在插件设置的「默认目标设备 ID」中配置，留空表示当前宿主）。离线设备不可选。`/try` 自动跟随当前工作区所在设备；`wt` 仅作用于所选目标机上的已注册 Git 仓库。
+- **其他设备独立分组**：非当前目标的在线设备（含目标为远端时的本机）单独列在「其他设备（仅显式打开）」分组中，仅支持点击打开或启动 Agent，不参与方向键焦点，同名项绝不抢占 Enter。
+- **远端检索范围与防误建**：远端设备仅查询该机在 Paseo 中**已登记的项目与工作区**（非完整磁盘扫描），并明确标注范围；远端扫描失败或不完整时不会自动新建实验。远端设备禁用转正、改名、收纳/清理与批量勾选等本机磁盘管理动作。
+- **目标端版本与插件要求**：要在远端设备上直接新建实验、克隆仓库或检出 PR，目标设备须运行 **Paseo `>= 0.20.2`** 并安装启用最新版 `paseo-try` 插件（通过带 nonce/回执认证的 `workspace.create.before` 协议创建，认证通过后再单独启动 Agent）。在 **Paseo `0.15.2`** 或未安装新版插件的目标设备上，本机单机功能完全保留，远端新建会明确报错并提示升级/安装，不会产生任何残留目录或静默回落本机。
+
+**Multi-device summary.** Use the `[device ▾]` selector to switch target hosts temporarily or pin a default host. Remote hosts list registered projects and workspaces only (never a full disk scan), never auto-create on incomplete/failed searches, and disable local disk-management actions. Remote creation requires Paseo `>= 0.20.2` with updated `paseo-try` installed and enabled on the target; Paseo `0.15.2` remains single-host compatible with zero side effects if targeted for remote creation.
+
 ## 从实验到正式项目
 
 - **转正**会预览从实验目录到正式项目根目录的移动。默认去掉日期前缀，可以修改目标名。按设置保留旧名软链后，搜索旧名也能找到正式项目。改名或转正前请先结束活跃会话。
