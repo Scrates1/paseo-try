@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { View, Text } from "react-native";
 import { Modal } from "@getpaseo/plugin/client/ui";
 import { Button, row, useSubmission, type Colors } from "./controls.tsx";
@@ -9,7 +9,9 @@ type Mode = "trash" | "stow" | "unlink_alias" | "hard_delete";
 export function CleanupModal({ items, defaultMode, colors, close, refresh }: {
   items: Item[]; defaultMode: "trash" | "stow"; colors: Colors; close(): void; refresh(paths: string[]): void;
 }) {
-  const { cleanup } = useTryRpc(), { busy, submit } = useSubmission(), { t } = useText();
+  const { cleanup } = useTryRpc(), { busy, submit, isSubmitting } = useSubmission(), { t } = useText();
+  const closedRef = useRef(false);
+  const dismiss = () => { closedRef.current = true; close(); };
   const [remaining, setRemaining] = useState(items);
   const [mode, setMode] = useState<Mode>(items.every(i => i.isSymlink) ? "unlink_alias" : defaultMode);
   const [confirmed, setConfirmed] = useState(false), [dirty, setDirty] = useState<string[]>([]);
@@ -22,21 +24,21 @@ export function CleanupModal({ items, defaultMode, colors, close, refresh }: {
     setMode(next); setConfirmed(false); setDirty([]); setIssues([]);
   }
   function apply(forceDirty: boolean) {
-    if ((mode === "hard_delete" && !confirmed) || !targets.length) return;
+    if (closedRef.current || busy || isSubmitting() || (mode === "hard_delete" && !confirmed) || !targets.length) return;
     return submit(async isMounted => {
       const result = await cleanup({ mode, targetPaths: forceDirty ? dirty : targets, forceDirty });
       if (!isMounted()) return;
       const done = result.processed.map(p => p.path);
       const rest = remaining.filter(i => !done.includes(i.entryPath));
       setRemaining(rest); refresh(done);
-      if (!rest.length) { close(); return; }
+      if (!rest.length) { dismiss(); return; }
       if (rest.every(i => i.isSymlink)) choose("unlink_alias");
       if (rest.every(i => !i.isSymlink) && mode === "unlink_alias") choose(defaultMode);
       setDirty(result.blocked.filter(b => b.code === "ERR_DIRTY_WORKTREE").map(b => b.path));
       setIssues(result.blocked.map(b => b.path + " · " + errorText({code: b.code, toString: () => b.reason}, t)));
     });
   }
-  return <Modal open title={t("cleanup")} onOpenChange={open => { if (!open && !busy) close(); }}><Modal.Content>
+  return <Modal open title={t("cleanup")} onOpenChange={open => { if (!open && !busy && !isSubmitting()) dismiss(); }}><Modal.Content>
     <View style={row}>{modes.map(m => <Button key={m} colors={colors} disabled={busy} selected={m === mode} label={t(m)} onPress={() => choose(m)} />)}</View>
     <Text selectable style={{color: colors.foreground}}>{targets.join("\n")}</Text>
     {mode === "stow" && <Text style={{color: colors.foregroundMuted}}>{t("stowHint")}</Text>}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { useRpc } from "@getpaseo/plugin/client";
 import * as contracts from "../shared/contracts.ts";
 
@@ -19,18 +19,36 @@ export type Item = Catalog["entries"][number]["item"];
 export type Intent = Parameters<Rpc["executeIntent"]>[0];
 export type Tier = "all" | "try" | "code";
 
-export function useCatalog(query: string, tierFilter: Tier, limit: number, revision = 0) {
+export type CatalogReply =
+  | { readonly status: "loading"; readonly requestId: number }
+  | { readonly status: "ready"; readonly requestId: number; readonly data: Catalog }
+  | { readonly status: "error"; readonly requestId: number; readonly error: string };
+type Settled = Exclude<CatalogReply, { status: "loading" }>;
+
+/**
+ * Every committed change of RPC binding or request key gets a fresh request id, so a reply is only
+ * current for the exact request instance that produced it (A -> B -> A never revives A's old reply).
+ */
+export function useCatalog(query: string, tierFilter: Tier, limit: number, revision = 0): CatalogReply {
   const queryCatalog = useRpc(contracts.tryCatalogQueryRpc);
   const key = JSON.stringify([query, tierFilter, limit, revision]);
-  const [reply, setReply] = useState<{ key: string; data?: Catalog; error?: string } | null>(null);
+  const [req, setReq] = useState({ rpc: queryCatalog, key, id: 1 });
+  // Pure render derivation: the next id is visible before the commit-phase sync below.
+  const sameReq = req.rpc === queryCatalog && req.key === key;
+  const activeId = sameReq ? req.id : req.id + 1;
+  useLayoutEffect(() => {
+    if (!sameReq) setReq(prev => prev.rpc === queryCatalog && prev.key === key ? prev : { rpc: queryCatalog, key, id: prev.id + 1 });
+  });
+  const [settled, setSettled] = useState<Settled | null>(null);
   useEffect(() => {
-    let current = true;
-    queryCatalog({ query, limit, ...(tierFilter === "all" ? {} : { tierFilter }) }).then(data => {
-      if (current) setReply({ key, data });
+    const id = activeId, rpc = queryCatalog;
+    let live = true;
+    rpc({ query, limit, ...(tierFilter === "all" ? {} : { tierFilter }) }).then(data => {
+      if (live) setSettled({ status: "ready", requestId: id, data });
     }, error => {
-      if (current) setReply({ key, error: String(error) });
+      if (live) setSettled({ status: "error", requestId: id, error: String(error) });
     });
-    return () => { current = false; };
-  }, [queryCatalog, query, tierFilter, limit, revision, key]);
-  return reply?.key === key ? reply : null;
+    return () => { live = false; };
+  }, [queryCatalog, activeId, query, tierFilter, limit]);
+  return settled?.requestId === activeId ? settled : { status: "loading", requestId: activeId };
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Pressable, Text } from "react-native";
 import type { PluginHostProps, PluginScreenProps } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
@@ -18,7 +18,7 @@ export function Button({ label, onPress, colors, selected, disabled }: {
 
 export function useSubmission() {
   const mountedRef = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
@@ -39,7 +39,9 @@ export function useSubmission() {
       if (isMounted()) setBusy(false);
     }
   }
-  return { busy, submit, isMounted };
+  // Synchronous view of an in-flight submission, before the busy state re-renders.
+  const isSubmitting = () => submittingRef.current;
+  return { busy, submit, isMounted, isSubmitting };
 }
 
 export function navigate(navigation: PluginScreenProps["navigation"], serverId: string, workspaceId: string,
