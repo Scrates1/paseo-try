@@ -1056,8 +1056,10 @@ describe("trace-producer AST negative controls", () => {
       assert.ok(auditTraceProducerAst(mutated, "neg-snap.ts").length > 0, "expected buildSnapshot AST rejection");
     }
   });
+});
 
-  it("negative controls (LB-04): rejects all L-value writes and mutating calls on process.env / process.argv", () => {
+describe("trace-producer process.env / process.argv AST negative controls", () => {
+  it("negative controls (LB-04 & R2-11): rejects all L-value writes and mutating calls on process.env / process.argv", () => {
     const valid = buildValidTraceFixture();
     const lvalueCases: readonly string[] = [
       `${valid}\n[process.env] = [{} as any];`,
@@ -1067,8 +1069,15 @@ describe("trace-producer AST negative controls", () => {
       `${valid}\n({ x: process.env } = { x: {} as any });`,
       `${valid}\nprocess.env.SPEC_GUARD_TRACE_PATH = "/tmp/fake";`,
       `${valid}\ndelete process.env.SPEC_GUARD_TRACE_PATH;`,
+      `${valid}\ndelete (process.env).PATH;`,
+      `${valid}\ndelete (process.env)["PATH"];`,
       `${valid}\nprocess.argv.push("--scenario");`,
+      `${valid}\n(process.argv).splice(2, 1);`,
+      `${valid}\nprocess.argv["splice"](2, 1);`,
+      `${valid}\nconst fn = "splice" as const; (process.argv)[fn](2, 1);`,
+      `${valid}\nconst extracted = (process.argv).slice; void extracted;`,
       `${valid}\nprocess.argv[0] = "spoof";`,
+      `${valid}\n(process.argv)[2] = "x";`,
     ];
     for (const src of lvalueCases) {
       assert.ok(auditTraceProducerAst(src, "neg-lb04.ts").length > 0, `expected LB-04 AST rejection for: ${src.slice(-80)}`);

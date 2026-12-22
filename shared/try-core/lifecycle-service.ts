@@ -15,7 +15,7 @@ import { observeHostSafely } from "./catalog-service.ts";
 import {
   assertMovableLayout,
   buildManualCommitHooks,
-  captureDestinationParentWitness,
+  captureDestinationParentWitnessSync,
   detachScheduledGraduate,
   executeGraduateFsMove,
   executeManualRename,
@@ -449,14 +449,15 @@ export class LifecycleService {
   // Open / create / clone / worktree
   // -------------------------------------------------------------------------
 
-  /** Opens an existing directory through its canonical realPath and refreshes mtime. */
+  /** Opens an existing directory through its canonical realPath and refreshes mtime before releasing path lock. */
   async openExisting(input: { readonly path: string } & OpenOptions): Promise<OpenResult> {
     const dir = await this.#resolveCanonicalDir(input.path, "open path");
-    return this.#locks.runExclusive([`path:${dir.realPath}`], async () => {
+    await this.#locks.runExclusive([`path:${dir.realPath}`], async () => {
+      this.#locks.reservations.assertNotReservedByOther(dir.realPath, "ERR_CONCURRENT_HOST_CHANGE", "open target");
       await this.#fs.touch(dir.realPath, this.#now());
-      const opened = await this.#openCanonical(dir.realPath, input);
-      return { ...opened, cwd: dir.realPath, createdNew: false, warning: null };
     });
+    const opened = await this.#openCanonical(dir.realPath, input);
+    return { ...opened, cwd: dir.realPath, createdNew: false, warning: null };
   }
 
   #prepareContext(): PrepareContext {
@@ -549,15 +550,20 @@ export class LifecycleService {
     const targetGuess = (await this.#fs.lexists(this.#codeRoot))
       ? joinPosix(normalizePosix(await this.#fs.realpath(this.#codeRoot)), targetName)
       : await projectedRealpath(this.#fs, rawTarget);
-    const lockKeys = [`path:${located.location}`, `path:${targetGuess}`, ...(rawTarget !== targetGuess ? [`path:${rawTarget}`] : [])];
+    const lockKeys = [
+      ...new Set([`path:${normalizePosix(input.sourcePath)}`, `path:${located.location}`, `path:${targetGuess}`, `path:${rawTarget}`]),
+    ];
 
     const fenced = await this.#locks.runExclusive(lockKeys, async () =>
       this.#stowFence.runExclusive([STOW_FENCE_KEY], async () => {
         const resv = this.#locks.reservations;
         resv.assertNotReservedByOther(located.location, "ERR_CONCURRENT_HOST_CHANGE", "graduate source", input.reservationToken);
-        resv.assertNotReservedByOther(targetGuess, "ERR_TARGET_EXISTS", "graduate target", input.reservationToken);
+        resv.assertNotReservedByOther(targetGuess, "ERR_CONCURRENT_HOST_CHANGE", "graduate target", input.reservationToken);
         const src = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
         const sourcePath = src.location;
+        if (sourcePath !== located.location) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `graduate source parent shifted before lock: ${sourcePath}`);
+        }
         if (scheduled && input.expectedIdentity !== undefined && !matchesStrictIdentity(input.expectedIdentity, normalizeNodeIdentity(src.info))) {
           throw new TryCoreError("ERR_SOURCE_REPLACED", `graduate refused: source identity changed (${sourcePath})`);
         }
@@ -574,14 +580,16 @@ export class LifecycleService {
           fs: this.#fs, codeRoot: this.#codeRoot, targetName, sourcePath, sourceInfo: src.info,
           assertUnprotected: (label, path) => this.#assertUnprotected(label, path),
         });
-        if (!lockKeys.includes(`path:${targetPath}`)) {
-          throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent realpath shifted before archive: ${targetPath}`);
+        const srcParentWitness = captureDestinationParentWitnessSync(this.#fs, sourcePath);
+        const dstParentWitness = captureDestinationParentWitnessSync(this.#fs, targetPath);
+        const canonicalDst = joinPosix(dstParentWitness.expectedParentRealpath, targetName);
+        if (canonicalDst !== targetPath || !lockKeys.includes(`path:${canonicalDst}`)) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent realpath shifted before archive: ${canonicalDst}`);
         }
-        resv.assertNotReservedByOther(targetPath, "ERR_TARGET_EXISTS", "graduate target", input.reservationToken);
-        const [srcParentWitness, dstParentWitness] = await Promise.all([
-          captureDestinationParentWitness(this.#fs, sourcePath),
-          captureDestinationParentWitness(this.#fs, targetPath),
-        ]);
+        if (this.#fs.lstatEntrySync?.(canonicalDst) !== null) {
+          throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${canonicalDst}`);
+        }
+        resv.assertNotReservedByOther(canonicalDst, "ERR_CONCURRENT_HOST_CHANGE", "graduate target", input.reservationToken);
         if (scheduled) {
           await detachScheduledGraduate({ fs: this.#fs, host: this.#host, observeConfirm: () => this.#observeComplete("graduate (confirm)"), prepared, input });
         } else {
@@ -589,7 +597,7 @@ export class LifecycleService {
         }
         return executeGraduateFsMove({
           fs: this.#fs, git: this.#git, fsMoveFence: this.#fsMoveFence, scheduled, leaveSymlink: this.#leaveSymlink,
-          layout, sourcePath, targetPath, shouldRecover: prepared.closure.workspaces.length > 0,
+          layout, sourcePath, targetPath: canonicalDst, shouldRecover: prepared.closure.workspaces.length > 0,
           srcParentWitness, dstParentWitness, input,
           ...(this.#onGraduatedAlias !== undefined ? { onGraduatedAlias: this.#onGraduatedAlias } : {}),
           ...(this.#onManualMutationCommitted !== undefined ? { onManualMutationCommitted: this.#onManualMutationCommitted } : {}),
@@ -616,7 +624,7 @@ export class LifecycleService {
     try {
       await this.#locks.runExclusive([`path:${located.location}`, `path:${newPath}`], async () => {
         this.#locks.reservations.assertNotReservedByOther(located.location, "ERR_CONCURRENT_HOST_CHANGE", "rename source");
-        this.#locks.reservations.assertNotReservedByOther(newPath, "ERR_TARGET_EXISTS", "rename target");
+        this.#locks.reservations.assertNotReservedByOther(newPath, "ERR_CONCURRENT_HOST_CHANGE", "rename target");
         const src = await this.#locateDirectChild(input.targetPath, "rename source", this.#roots, "dir");
         const targetPath = src.location;
         await this.#assertUnprotected("rename target", newPath);
@@ -625,11 +633,15 @@ export class LifecycleService {
         const layout = await this.#git.inspectLayout(targetPath);
         assertMovableLayout(layout, "rename");
         await assertLeafNotSymlink(this.#fs, targetPath, "rename");
-        if (await this.#fs.lexists(newPath)) throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
+        const dstParentWitness = captureDestinationParentWitnessSync(this.#fs, newPath);
+        if (joinPosix(dstParentWitness.expectedParentRealpath, newBasename) !== newPath) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `rename destination parent shifted: ${newPath}`);
+        }
+        if (this.#fs.lstatEntrySync?.(newPath) !== null) throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
         shouldRecoverSource = prepared.closure.workspaces.length > 0;
         await executeManualRename({
           fs: this.#fs, git: this.#git, fsMoveFence: this.#fsMoveFence, triesRoot: this.#triesRoot,
-          layout, targetPath, newPath, preSourceInfo: src.info, detachHost: () => this.#detachHost("rename", prepared),
+          layout, targetPath, newPath, preSourceInfo: src.info, dstParentWitness, detachHost: () => this.#detachHost("rename", prepared),
           ...(this.#manualCommitHooks !== undefined ? { hooks: this.#manualCommitHooks } : {}),
           ...(this.#onManualMutationCommitted !== undefined ? { onManualMutationCommitted: this.#onManualMutationCommitted } : {}),
         });
@@ -664,8 +676,14 @@ export class LifecycleService {
       try {
         const targetPath = assertInsideRoots(rawPath, roots, "cleanup path");
         const lockKey = await this.#lockKeyFor(targetPath);
-        const outcome = await this.#locks.runExclusive([lockKey], () => {
+        const initialReal = await this.#realpathOr(targetPath);
+        const cleanupLocks = initialReal !== null ? [...new Set([lockKey, `path:${initialReal}`])] : [lockKey];
+        const outcome = await this.#locks.runExclusive(cleanupLocks, async () => {
           this.#locks.reservations.assertNotReservedByOther(targetPath, "ERR_CONCURRENT_HOST_CHANGE", "cleanup target");
+          const lockedReal = await this.#realpathOr(targetPath);
+          if (lockedReal !== null) {
+            this.#locks.reservations.assertNotReservedByOther(lockedReal, "ERR_CONCURRENT_HOST_CHANGE", "cleanup target");
+          }
           const run = () => this.#cleanupOne(targetPath, input.mode, input.forceDirty === true);
           return input.mode === "stow" || input.mode === "unlink_alias"
             ? this.#stowFence.runExclusive([STOW_FENCE_KEY], run)
@@ -697,6 +715,7 @@ export class LifecycleService {
     // trash / hard_delete: direct child directories only.
     const src = await this.#locateDirectChild(targetPath, mode, this.#roots, "dir");
     const location = src.location;
+    this.#locks.reservations.assertNotReservedByOther(location, "ERR_CONCURRENT_HOST_CHANGE", "cleanup target");
     const prepared = await this.#prepareMutation(mode, [src.entryPath, location], location, true);
     const layout = await this.#git.inspectLayout(location);
     if (layout.kind === "repo_with_linked_worktrees") {

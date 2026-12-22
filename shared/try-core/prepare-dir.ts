@@ -10,6 +10,7 @@
 
 import {
   AsyncLockRegistry,
+  type LockRelease,
   TryCoreError,
   assertInsideRoots,
   assertValidEntryName,
@@ -18,7 +19,7 @@ import {
 import { parseRemote } from "./intent-parser.ts";
 import { matchesStrictIdentity, normalizeNodeIdentity, type NodeIdentity } from "./deferred-graduate.ts";
 import { formatDatePrefix, resolveUniqueNameAsync, slugify, stripDatePrefix } from "./naming.ts";
-import { basenamePosix, joinPosix, normalizePosix } from "./posix-path.ts";
+import { basenamePosix, dirnamePosix, joinPosix, normalizePosix } from "./posix-path.ts";
 import type { FilesystemPort, GitPort } from "./types.ts";
 
 export interface PreparedDirectoryResult {
@@ -38,6 +39,44 @@ export interface PrepareContext {
 }
 
 const MAX_EXCLUSIVE_ATTEMPTS = 64;
+let prepareTokenSeq = 0;
+
+function nextPrepareHex(): string {
+  prepareTokenSeq += 1;
+  const rand = Math.floor(Math.random() * 0x1_0000_0000).toString(16).padStart(8, "0");
+  return `${Date.now().toString(16)}${prepareTokenSeq.toString(16)}${rand}`;
+}
+
+async function isOwnedEmptyDirectory(
+  fs: FilesystemPort,
+  target: string,
+  reservedIdentity: NodeIdentity,
+): Promise<boolean> {
+  const info = await fs.lstatEntry(target).catch(() => null);
+  if (info === null || info.isSymlink || !info.isDirectory) return false;
+  if (!matchesStrictIdentity(reservedIdentity, normalizeNodeIdentity(info))) return false;
+  const children = await fs.listEntries(target).catch(() => null);
+  return children !== null && children.length === 0;
+}
+
+async function createEmptyStagingDirectory(fs: FilesystemPort, stagingDir: string): Promise<void> {
+  if (fs.mkdirExclusive) {
+    if (!(await fs.mkdirExclusive(stagingDir))) {
+      throw new TryCoreError("ERR_TARGET_EXISTS", `clone staging directory already exists: ${stagingDir}`);
+    }
+    return;
+  }
+  await fs.mkdir(stagingDir);
+}
+
+async function removeEmptyPlaceholderOnly(fs: FilesystemPort, target: string): Promise<void> {
+  if (fs.rmdirEmpty) {
+    await fs.rmdirEmpty(target);
+    return;
+  }
+  const children = await fs.listEntries(target);
+  if (children.length === 0) await fs.removeRecursive(target);
+}
 
 /**
  * Reserves and creates a unique directory under `triesRoot` while holding
@@ -48,14 +87,18 @@ export async function createUniqueDirectoryExclusive(
   ctx: PrepareContext,
   desired: string,
   label: string,
-  signal?: AbortSignal,
+  options?: { readonly signal?: AbortSignal; readonly holdReservation?: boolean },
 ): Promise<{
   readonly name: string;
   readonly target: string;
   readonly canonicalTarget: string;
+  readonly realTriesRoot: string;
   readonly pathLocks: readonly string[];
   readonly reservedIdentity: NodeIdentity;
+  readonly reservationToken?: string;
+  readonly releaseReservation?: LockRelease;
 }> {
+  const signal = options?.signal;
   await ctx.fs.mkdir(ctx.triesRoot);
   const realTriesRoot = normalizePosix(await ctx.fs.realpath(ctx.triesRoot));
   const tried = new Set<string>();
@@ -64,7 +107,10 @@ export async function createUniqueDirectoryExclusive(
       if (tried.has(candidate)) return true;
       const rawCand = joinPosix(ctx.triesRoot, candidate);
       const canonCand = joinPosix(realTriesRoot, candidate);
-      if (ctx.locks.reservations.isReservedByOther(rawCand) || ctx.locks.reservations.isReservedByOther(canonCand)) {
+      if (
+        ctx.locks.reservations.hasConflictingReservation(rawCand) ||
+        ctx.locks.reservations.hasConflictingReservation(canonCand)
+      ) {
         return true;
       }
       return ctx.fs.lexists(rawCand);
@@ -76,8 +122,15 @@ export async function createUniqueDirectoryExclusive(
     const pathLocks = canonicalTarget === target ? [`path:${target}`] : [`path:${target}`, `path:${canonicalTarget}`];
     const reserved = await ctx.locks.runExclusive(
       pathLocks,
-      async (): Promise<NodeIdentity | null> => {
-        if (ctx.locks.reservations.isReservedByOther(target) || ctx.locks.reservations.isReservedByOther(canonicalTarget)) {
+      async (): Promise<{
+        readonly identity: NodeIdentity;
+        readonly token?: string;
+        readonly release?: LockRelease;
+      } | null> => {
+        if (
+          ctx.locks.reservations.hasConflictingReservation(target) ||
+          ctx.locks.reservations.hasConflictingReservation(canonicalTarget)
+        ) {
           return null;
         }
         if (await ctx.fs.lexists(target)) return null;
@@ -88,33 +141,48 @@ export async function createUniqueDirectoryExclusive(
           await ctx.fs.mkdir(target);
         }
         const createdInfo = await ctx.fs.lstatEntry(target);
-        return createdInfo ? normalizeNodeIdentity(createdInfo) : { deviceId: null, ino: null };
+        const identity = createdInfo ? normalizeNodeIdentity(createdInfo) : { deviceId: null, ino: null };
+        if (options?.holdReservation !== true) return { identity };
+        const token = `prepare:${canonicalTarget}:${nextPrepareHex()}`;
+        const release = ctx.locks.reservations.tryReserve([target, canonicalTarget], token);
+        if (release === null) {
+          await removeEmptyPlaceholderOnly(ctx.fs, target).catch(() => {});
+          return null;
+        }
+        return { identity, token, release };
       },
       signal ? { signal } : {},
     );
-    if (reserved !== null) return { name, target, canonicalTarget, pathLocks, reservedIdentity: reserved };
+    if (reserved !== null) {
+      return {
+        name,
+        target,
+        canonicalTarget,
+        realTriesRoot,
+        pathLocks,
+        reservedIdentity: reserved.identity,
+        ...(reserved.token !== undefined ? { reservationToken: reserved.token } : {}),
+        ...(reserved.release !== undefined ? { releaseReservation: reserved.release } : {}),
+      };
+    }
     tried.add(name);
   }
   throw new TryCoreError("ERR_NAME_EXHAUSTED", `Could not atomically reserve unique name for ${desired}`);
 }
 
-async function cleanupFailedReservedDirectory(
-  ctx: PrepareContext,
-  target: string,
-  pathLocks: readonly string[],
-  reservedIdentity: NodeIdentity,
-): Promise<void> {
+async function cleanupFailedReservedDirectory(params: {
+  readonly ctx: PrepareContext;
+  readonly target: string;
+  readonly pathLocks: readonly string[];
+  readonly reservedIdentity: NodeIdentity;
+  readonly ownToken?: string;
+}): Promise<void> {
+  const { ctx, target, pathLocks, reservedIdentity, ownToken } = params;
   await ctx.locks
     .runExclusive(pathLocks, async () => {
-      if (ctx.locks.reservations.isReservedByOther(target)) return;
-      const info = await ctx.fs.lstatEntry(target).catch(() => null);
-      if (
-        info !== null &&
-        !info.isSymlink &&
-        info.isDirectory &&
-        matchesStrictIdentity(reservedIdentity, normalizeNodeIdentity(info))
-      ) {
-        await ctx.fs.removeRecursive(target).catch(() => {});
+      if (ctx.locks.reservations.hasConflictingReservation(target, ownToken)) return;
+      if (await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity)) {
+        await removeEmptyPlaceholderOnly(ctx.fs, target).catch(() => {});
       }
     })
     .catch(() => {});
@@ -130,7 +198,9 @@ export async function prepareNewTryDirectory(
   return ctx.locks.runExclusive(
     [`create:${ctx.triesRoot}`],
     async () => {
-      const { name, target } = await createUniqueDirectoryExclusive(ctx, desired, "new try", input.signal);
+      const { name, target } = await createUniqueDirectoryExclusive(ctx, desired, "new try", {
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      });
       let warning: string | null = null;
       if (ctx.autoGitInit) {
         try {
@@ -169,25 +239,45 @@ export async function prepareCloneDirectory(
   return ctx.locks.runExclusive(
     [`create:${ctx.triesRoot}`],
     async () => {
-      const { name, target, pathLocks, reservedIdentity } = await createUniqueDirectoryExclusive(
-        ctx,
-        desired,
-        "clone target",
-        input.signal,
-      );
+      const { name, target, pathLocks, reservedIdentity, reservationToken, releaseReservation } =
+        await createUniqueDirectoryExclusive(ctx, desired, "clone target", {
+          ...(input.signal !== undefined ? { signal: input.signal } : {}),
+          holdReservation: true,
+        });
+      const stagingDir = joinPosix(dirnamePosix(target), `.paseo-try-clone-${nextPrepareHex()}`);
       try {
+        await createEmptyStagingDirectory(ctx.fs, stagingDir);
         await ctx.git.cloneRepository({
           remoteUrl: parsed.remoteUrl,
-          targetDir: target,
+          targetDir: stagingDir,
           ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
           ...(input.signal !== undefined ? { signal: input.signal } : {}),
         });
+        await ctx.locks.runExclusive(pathLocks, async () => {
+          if (ctx.locks.reservations.hasConflictingReservation(target, reservationToken)) {
+            throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", `clone target became reserved: ${target}`);
+          }
+          if (!(await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity))) {
+            throw new TryCoreError("ERR_SOURCE_REPLACED", `clone destination modified during clone: ${target}`);
+          }
+          await removeEmptyPlaceholderOnly(ctx.fs, target);
+          await ctx.fs.rename(stagingDir, target);
+          await ctx.fs.touch(target, ctx.now());
+        });
       } catch (error) {
-        await cleanupFailedReservedDirectory(ctx, target, pathLocks, reservedIdentity);
+        await ctx.fs.removeRecursive(stagingDir).catch(() => {});
+        await cleanupFailedReservedDirectory({
+          ctx,
+          target,
+          pathLocks,
+          reservedIdentity,
+          ...(reservationToken !== undefined ? { ownToken: reservationToken } : {}),
+        });
         throw error;
+      } finally {
+        releaseReservation?.();
       }
-      await ctx.fs.touch(target, ctx.now());
       return { cwd: target, basename: name, warning: null };
     },
     input.signal ? { signal: input.signal } : {},
@@ -199,6 +289,7 @@ export async function prepareCutWorktreeDirectory(
   ctx: PrepareContext,
   input: { readonly sourceRealPath: string; readonly topic?: string | null; readonly nowMs?: number },
 ): Promise<{ readonly target: string; readonly branchName: string }> {
+  ctx.locks.reservations.assertNotReservedByOther(input.sourceRealPath, "ERR_CONCURRENT_HOST_CHANGE", "worktree source");
   const layout = await ctx.git.inspectLayout(input.sourceRealPath);
   if (layout.kind === "non_git") throw new TryCoreError("ERR_NOT_A_GIT_REPO", `Not a git repository: ${input.sourceRealPath}`);
   if (layout.kind === "submodule_or_unsupported") {
@@ -208,37 +299,42 @@ export async function prepareCutWorktreeDirectory(
   const repoSlug = slugify(stripDatePrefix(basenamePosix(input.sourceRealPath)).rest, "repo");
   const topicSlug = input.topic ? slugify(input.topic, "wt") : "wt";
   const desired = `${date}-${repoSlug}-${topicSlug}`;
-  const { name, target, canonicalTarget, reservedIdentity } = await ctx.locks.runExclusive([`create:${ctx.triesRoot}`], () =>
-    createUniqueDirectoryExclusive(ctx, desired, "worktree target"),
-  );
+  const { name, target, canonicalTarget, reservedIdentity, reservationToken, releaseReservation } =
+    await ctx.locks.runExclusive([`create:${ctx.triesRoot}`], () =>
+      createUniqueDirectoryExclusive(ctx, desired, "worktree target", { holdReservation: true }),
+    );
   const rest = name.slice(date.length + 1);
   const topicPart = rest.startsWith(`${repoSlug}-`) ? rest.slice(repoSlug.length + 1) : rest;
   const branchName = `try/${date}-${topicPart}`;
   const pathKeys = [`path:${input.sourceRealPath}`, `path:${target}`, `path:${canonicalTarget}`];
-  await ctx.locks.runExclusive(pathKeys, async () => {
-    const preInfo = await ctx.fs.lstatEntry(target);
-    if (
-      preInfo === null ||
-      preInfo.isSymlink ||
-      !preInfo.isDirectory ||
-      !matchesStrictIdentity(reservedIdentity, normalizeNodeIdentity(preInfo))
-    ) {
-      throw new TryCoreError("ERR_SOURCE_REPLACED", `worktree destination replaced before addWorktree: ${target}`);
-    }
-    try {
-      await ctx.git.addWorktree({ repoDir: input.sourceRealPath, targetDir: target, branchName });
-    } catch (error) {
-      const errInfo = await ctx.fs.lstatEntry(target).catch(() => null);
-      if (
-        errInfo !== null &&
-        !errInfo.isSymlink &&
-        errInfo.isDirectory &&
-        matchesStrictIdentity(reservedIdentity, normalizeNodeIdentity(errInfo))
-      ) {
-        await ctx.fs.removeRecursive(target).catch(() => {});
+  try {
+    await ctx.locks.runExclusive(pathKeys, async () => {
+      try {
+        ctx.locks.reservations.assertNotReservedByOther(
+          input.sourceRealPath,
+          "ERR_CONCURRENT_HOST_CHANGE",
+          "worktree source",
+          reservationToken,
+        );
+        ctx.locks.reservations.assertNotReservedByOther(
+          canonicalTarget,
+          "ERR_CONCURRENT_HOST_CHANGE",
+          "worktree target",
+          reservationToken,
+        );
+        if (!(await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity))) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `worktree destination replaced before addWorktree: ${target}`);
+        }
+        await ctx.git.addWorktree({ repoDir: input.sourceRealPath, targetDir: target, branchName });
+      } catch (error) {
+        if (await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity)) {
+          await removeEmptyPlaceholderOnly(ctx.fs, target).catch(() => {});
+        }
+        throw error;
       }
-      throw error;
-    }
-  });
+    });
+  } finally {
+    releaseReservation?.();
+  }
   return { target, branchName };
 }

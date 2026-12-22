@@ -413,6 +413,16 @@ export class MemoryFs implements FilesystemPort {
     }
   }
 
+  async rmdirEmpty(targetPath: string): Promise<void> {
+    this.#record(`rmdir ${targetPath}`);
+    const p = this.#lpath(targetPath);
+    const node = this.nodes.get(p);
+    if (node === undefined) throw fsError("ENOENT", targetPath);
+    if (node.type !== "dir") throw fsError("ENOTDIR", targetPath);
+    if (this.#children(p).length > 0) throw fsError("ENOTEMPTY", targetPath);
+    this.nodes.delete(p);
+  }
+
   realpathSync(targetPath: string): string {
     const p = normalizePosix(targetPath);
     const errCode = this.realpathFailures.get(p);

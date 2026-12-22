@@ -1060,10 +1060,12 @@ test("LA-02 & LA-04: realpath(triesRoot) EIO fails closed without symlink fallba
       fsClone.addDir(TRIES);
       fsClone.addDir(CODE);
       const gitClone = new FakeGit(fsClone);
+      const reservedCloneCwd = `${TRIES}/2026-12-15-exp1`;
       gitClone.cloneRepository = async ({ targetDir }) => {
-        fsClone.moveRaw(targetDir, `${TRIES}/moved-aside`);
-        fsClone.addDir(targetDir); // New user inode!
-        fsClone.addFile(`${targetDir}/note.txt`);
+        assert.notEqual(targetDir, reservedCloneCwd, "R2-03: clone must run inside hidden sibling staging dir");
+        fsClone.moveRaw(reservedCloneCwd, `${TRIES}/moved-aside`);
+        fsClone.addDir(reservedCloneCwd); // New user inode!
+        fsClone.addFile(`${reservedCloneCwd}/note.txt`);
         throw new Error("clone timed out");
       };
       const lcClone = new LifecycleService(

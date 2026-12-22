@@ -17,10 +17,8 @@ import type {
   VerifiedAliasTarget,
 } from "./deferred-graduate.ts";
 import {
-  basenamePosix,
   dirnamePosix,
   joinDialectWalkSegment,
-  joinPosix,
   normalizePosix,
   parseDialectSymlinkStep,
 } from "./posix-path.ts";
@@ -63,6 +61,39 @@ export async function captureDestinationParentWitness(
     throw new TryCoreError("ERR_NOT_A_DIRECTORY", `destination parent is not a directory: ${parentPath}`);
   }
   const expectedParentRealpath = normalizePosix(await fs.realpath(parentPath));
+  return {
+    parentPath,
+    expectedParentIdentity: normalizeNodeIdentity(parentInfo),
+    expectedParentRealpath,
+  };
+}
+
+/**
+ * Synchronously captures the destination parent's `(deviceId, ino)` and canonical
+ * `realpathSync` inside held path locks with zero async await gaps (`R2-01`).
+ */
+export function captureDestinationParentWitnessSync(
+  fs: FilesystemPort,
+  destinationPath: string,
+): DestinationParentWitness {
+  assertSyncFsAvailable(fs);
+  const parentPath = dirnamePosix(normalizePosix(destinationPath));
+  const parentInfo = fs.lstatEntrySync(parentPath);
+  if (parentInfo === null) {
+    throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent does not exist: ${parentPath}`);
+  }
+  if (parentInfo.isSymlink) {
+    throw new TryCoreError("ERR_SYMLINK_MUTATION_FORBIDDEN", `destination parent is a symlink: ${parentPath}`);
+  }
+  if (!parentInfo.isDirectory) {
+    throw new TryCoreError("ERR_NOT_A_DIRECTORY", `destination parent is not a directory: ${parentPath}`);
+  }
+  let expectedParentRealpath: string;
+  try {
+    expectedParentRealpath = normalizePosix(fs.realpathSync(parentPath));
+  } catch {
+    throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent realpathSync failed: ${parentPath}`);
+  }
   return {
     parentPath,
     expectedParentIdentity: normalizeNodeIdentity(parentInfo),
@@ -150,15 +181,10 @@ export function assertFinalMovePreconditionsSync(params: {
 
 const MAX_ALIAS_WALK_HOPS = 40;
 
-async function resolveExpectedTargetCanonical(fs: FilesystemPort, expectedTargetPath: string): Promise<string | null> {
-  const normExpected = normalizePosix(expectedTargetPath);
-  const direct = await fs.realpath(normExpected).then(normalizePosix, () => null);
-  if (direct !== null) return direct;
-  const parentReal = await fs.realpath(dirnamePosix(normExpected)).then(normalizePosix, () => null);
-  return parentReal !== null ? joinPosix(parentReal, basenamePosix(normExpected)) : null;
-}
-
-async function resolveSymlinkTargetWalkingFs(fs: FilesystemPort, aliasPath: string): Promise<string | null> {
+async function resolveSymlinkTargetWalkingParentSegments(
+  fs: FilesystemPort,
+  aliasPath: string,
+): Promise<string | null> {
   const st = await fs.lstatEntry(aliasPath).catch(() => null);
   if (st?.isSymlink !== true) return null;
   if (typeof fs.readlink !== "function") {
@@ -180,9 +206,11 @@ async function resolveSymlinkTargetWalkingFs(fs: FilesystemPort, aliasPath: stri
       continue;
     }
     const candidate = joinDialectWalkSegment(resolved, seg);
+    if (queue.length === 0) {
+      return candidate;
+    }
     const node = await fs.lstatEntry(candidate).catch(() => undefined);
-    if (node === undefined) return null;
-    if (node === null) return queue.length === 0 ? candidate : null;
+    if (node === undefined || node === null) return null;
     if (node.isSymlink) {
       hops += 1;
       if (hops > MAX_ALIAS_WALK_HOPS) return null;
@@ -193,31 +221,33 @@ async function resolveSymlinkTargetWalkingFs(fs: FilesystemPort, aliasPath: stri
       queue.unshift(...nextStep.segments);
       continue;
     }
-    if (queue.length > 0 && !node.isDirectory) return null;
+    if (!node.isDirectory) return null;
     resolved = candidate;
   }
   return resolved;
 }
 
-/** Resolves a symlink's target by walking filesystem segments without pre-folding `..` (`LA-05`). */
+/** Resolves a symlink's target by walking parent directory symlinks without pre-folding `..` (`LA-05` / `R2-04`). */
 export async function resolveAliasSymlinkTarget(fs: FilesystemPort, aliasPath: string): Promise<string | null> {
-  return resolveSymlinkTargetWalkingFs(fs, aliasPath);
+  const leafCandidate = await resolveSymlinkTargetWalkingParentSegments(fs, aliasPath);
+  if (leafCandidate === null) return null;
+  const realLeaf = await fs.realpath(leafCandidate).then(normalizePosix, () => null);
+  return realLeaf ?? leafCandidate;
 }
 
 /**
  * Verifies under move lock that `aliasPath` is currently a symlink whose
- * filesystem-walked target matches `expectedTargetPath` (`A-05` / `A-R4` / `LA-05`).
+ * parent-walked target equals the immutable `pinnedExpectedRealpath` without
+ * re-resolving `realpath(pinnedExpectedRealpath)` (`A-05` / `LA-05` / `R2-04`).
  */
 export async function verifyAliasSymlinkPointsToTarget(
   fs: FilesystemPort,
   aliasPath: string,
-  expectedTargetPath: string,
+  pinnedExpectedRealpath: string,
 ): Promise<boolean> {
-  const [resolvedTarget, expectedCanon] = await Promise.all([
-    resolveSymlinkTargetWalkingFs(fs, aliasPath),
-    resolveExpectedTargetCanonical(fs, expectedTargetPath),
-  ]);
-  return resolvedTarget !== null && expectedCanon !== null && resolvedTarget === expectedCanon;
+  const pinned = normalizePosix(pinnedExpectedRealpath);
+  const walked = await resolveSymlinkTargetWalkingParentSegments(fs, aliasPath);
+  return walked !== null && walked === pinned;
 }
 
 export async function captureMatchingTriesAliases(
@@ -254,29 +284,35 @@ export async function unlinkAliasesAndNotifyUnderFence(params: {
   await params.fsMoveFence.runExclusive([FS_MOVE_FENCE_KEY], async () => {
     const verifiedPaths: string[] = [];
     const verifiedAliases: VerifiedAliasTarget[] = [];
-    const expectedNorm = params.expectedOldTargetPath ? normalizePosix(params.expectedOldTargetPath) : null;
-    for (const aliasPath of params.aliasPaths) {
-      if (
-        expectedNorm !== null &&
-        !(await verifyAliasSymlinkPointsToTarget(params.fs, aliasPath, expectedNorm))
-      ) {
-        continue;
-      }
-      try {
-        await params.fs.unlink(aliasPath);
-        verifiedPaths.push(aliasPath);
-        if (expectedNorm !== null) verifiedAliases.push({ aliasPath, targetPath: expectedNorm });
-      } catch (error) {
-        void error;
+    const pinnedOldTarget = params.expectedOldTargetPath ? normalizePosix(params.expectedOldTargetPath) : null;
+    const oldTargetStat =
+      pinnedOldTarget !== null ? await params.fs.lstatEntry(pinnedOldTarget).catch(() => undefined) : null;
+    const oldTargetOccupied = pinnedOldTarget !== null && oldTargetStat !== null;
+    if (!oldTargetOccupied) {
+      for (const aliasPath of params.aliasPaths) {
+        if (
+          pinnedOldTarget !== null &&
+          !(await verifyAliasSymlinkPointsToTarget(params.fs, aliasPath, pinnedOldTarget))
+        ) {
+          continue;
+        }
+        try {
+          await params.fs.unlink(aliasPath);
+          verifiedPaths.push(aliasPath);
+          if (pinnedOldTarget !== null) verifiedAliases.push({ aliasPath, targetPath: pinnedOldTarget });
+        } catch (error) {
+          void error;
+        }
       }
     }
     const nextEvent: ManualMutationEvent =
-      expectedNorm === null
+      pinnedOldTarget === null
         ? params.event
         : {
             ...params.event,
             aliasPaths: verifiedPaths,
             verifiedAliases,
+            ...(oldTargetOccupied ? { oldTargetOccupied: true } : {}),
           };
     notifyManualMutationSafe(params.onManualMutationCommitted, nextEvent);
   });
@@ -339,21 +375,23 @@ export async function executeManualRename(params: {
   readonly targetPath: string;
   readonly newPath: string;
   readonly preSourceInfo: LstatInfo;
+  readonly dstParentWitness: DestinationParentWitness;
   readonly detachHost: () => Promise<void>;
   readonly hooks?: ManualMutationCommitHooks;
   readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
 }): Promise<void> {
-  const triesAliases = await captureMatchingTriesAliases(params.fs, params.triesRoot, params.targetPath);
+  const pinnedOldTargetRealpath = normalizePosix(await params.fs.realpath(params.targetPath));
+  const triesAliases = await captureMatchingTriesAliases(params.fs, params.triesRoot, pinnedOldTargetRealpath);
   await params.detachHost();
-  const normOldTarget = normalizePosix(params.targetPath);
+  const preSourceIdentity = normalizeNodeIdentity(params.preSourceInfo);
   const renameEvent: ManualMutationEvent = {
     kind: "rename",
-    sourcePath: params.targetPath,
+    sourcePath: pinnedOldTargetRealpath,
     targetPath: params.newPath,
     ...(triesAliases.length > 0
       ? {
           aliasPaths: triesAliases,
-          verifiedAliases: triesAliases.map((aliasPath) => ({ aliasPath, targetPath: normOldTarget })),
+          verifiedAliases: triesAliases.map((aliasPath) => ({ aliasPath, targetPath: pinnedOldTargetRealpath })),
         }
       : {}),
   };
@@ -368,23 +406,32 @@ export async function executeManualRename(params: {
         ? { onManualMutationCommitted: params.onManualMutationCommitted }
         : {}),
       skipNotifyOnSuccess: true,
-      mutate: () =>
-        moveDirectoryPort({
+      mutate: () => {
+        assertFinalMovePreconditionsSync({
+          fs: params.fs,
+          fromPath: params.targetPath,
+          toPath: params.newPath,
+          expectedFromIdentity: preSourceIdentity,
+          dstParentWitness: params.dstParentWitness,
+        });
+        return moveDirectoryPort({
           fs: params.fs,
           git: params.git,
           layout: params.layout,
           from: params.targetPath,
           to: params.newPath,
-        }),
+        });
+      },
     });
   } catch (error) {
+    if (error instanceof TryCoreError && error.code !== "ERR_MOVE_FAILED") throw error;
     throw new TryCoreError("ERR_MOVE_FAILED", `rename failed: ${errorMessage(error)}`);
   }
   await unlinkAliasesAndNotifyUnderFence({
     fs: params.fs,
     fsMoveFence: params.fsMoveFence,
     aliasPaths: triesAliases,
-    expectedOldTargetPath: params.targetPath,
+    expectedOldTargetPath: pinnedOldTargetRealpath,
     event: renameEvent,
     ...(params.onManualMutationCommitted !== undefined
       ? { onManualMutationCommitted: params.onManualMutationCommitted }
@@ -404,16 +451,16 @@ export async function executeManualTrashOrDelete(params: {
   readonly hooks?: ManualMutationCommitHooks;
   readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
 }): Promise<{ outcome: "trashed" | "deleted"; trashedTo?: string }> {
-  const triesAliases = await captureMatchingTriesAliases(params.fs, params.triesRoot, params.location);
+  const pinnedOldTargetRealpath = normalizePosix(await params.fs.realpath(params.location));
+  const triesAliases = await captureMatchingTriesAliases(params.fs, params.triesRoot, pinnedOldTargetRealpath);
   await params.detachHost();
-  const normLoc = normalizePosix(params.location);
   const baseEvent: ManualMutationEvent = {
     kind: params.mode,
-    sourcePath: params.location,
+    sourcePath: pinnedOldTargetRealpath,
     ...(triesAliases.length > 0
       ? {
           aliasPaths: triesAliases,
-          verifiedAliases: triesAliases.map((aliasPath) => ({ aliasPath, targetPath: normLoc })),
+          verifiedAliases: triesAliases.map((aliasPath) => ({ aliasPath, targetPath: pinnedOldTargetRealpath })),
         }
       : {}),
   };
@@ -439,7 +486,7 @@ export async function executeManualTrashOrDelete(params: {
         fs: params.fs,
         fsMoveFence: params.fsMoveFence,
         aliasPaths: triesAliases,
-        expectedOldTargetPath: params.location,
+        expectedOldTargetPath: pinnedOldTargetRealpath,
         event: baseEvent,
         ...(params.onManualMutationCommitted !== undefined
           ? { onManualMutationCommitted: params.onManualMutationCommitted }
@@ -454,7 +501,7 @@ export async function executeManualTrashOrDelete(params: {
     fs: params.fs,
     fsMoveFence: params.fsMoveFence,
     aliasPaths: triesAliases,
-    expectedOldTargetPath: params.location,
+    expectedOldTargetPath: pinnedOldTargetRealpath,
     event: trashedTo !== undefined ? { ...baseEvent, targetPath: trashedTo } : baseEvent,
     ...(params.onManualMutationCommitted !== undefined
       ? { onManualMutationCommitted: params.onManualMutationCommitted }

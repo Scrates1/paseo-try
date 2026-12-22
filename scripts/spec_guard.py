@@ -162,15 +162,41 @@ def resolve_contained_file(repo_root: Path, rel_or_abs: str, label: str) -> Path
     return resolved
 
 
-def parse_spec_variables(spec_path: Path) -> List[str]:
-    text = spec_path.read_text(encoding="utf-8")
-    match = re.search(r"^\s*VARIABLES\s+(.+?)\n\s*\n", text, flags=re.MULTILINE | re.DOTALL)
-    if not match:
-        raise SpecGuardError(f"failed to parse VARIABLES block from {spec_path}")
-    names = [tok.strip() for tok in match.group(1).replace("\n", " ").split(",") if tok.strip()]
-    if not names:
-        raise SpecGuardError(f"empty VARIABLES block in {spec_path}")
-    return names
+TLA_SECTION_BOUNDARY_RE = re.compile(
+    r"(?m)^[ \t]*(?:(?:VARIABLE|VARIABLES|CONSTANT|CONSTANTS|ASSUME|THEOREM|AXIOM|LEMMA|COROLLARY|PROPOSITION|INSTANCE|EXTENDS)\b|----+.*|====+.*)"
+)
+TLA_OPERATOR_HEADER_RE = re.compile(
+    r"(?m)^[ \t]*(?:LOCAL[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\(([^)\n]*)\))?[ \t]*==(?!=)[ \t]*"
+)
+TLA_PURE_BUILTINS: Set[str] = {
+    "TRUE",
+    "FALSE",
+    "BOOLEAN",
+    "Nat",
+    "Int",
+    "STRING",
+    "SUBSET",
+    "UNION",
+    "DOMAIN",
+    "UNCHANGED",
+    "EXCEPT",
+    "Len",
+    "Seq",
+    "Head",
+    "Tail",
+    "Append",
+    "SubSeq",
+    "SelectSeq",
+    "Cardinality",
+    "IsFiniteSet",
+}
+
+
+class TlaOperatorDef:
+    def __init__(self, name: str, params: List[str], body: str) -> None:
+        self.name = name
+        self.params = params
+        self.body = body
 
 
 def strip_tla_comments(text: str) -> str:
@@ -182,80 +208,348 @@ def strip_tla_string_literals(text: str) -> str:
     return re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
 
 
-def parse_tla_operator_bodies(clean_text: str) -> Dict[str, str]:
-    header_re = re.compile(r"(?m)^([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?\s*==\s*")
-    headers = list(header_re.finditer(clean_text))
-    bodies: Dict[str, str] = {}
+def _find_next_tla_boundary(clean_text: str, start_pos: int) -> int:
+    end_pos = len(clean_text)
+    op_m = TLA_OPERATOR_HEADER_RE.search(clean_text, start_pos)
+    if op_m is not None and op_m.start() < end_pos:
+        end_pos = op_m.start()
+    sec_m = TLA_SECTION_BOUNDARY_RE.search(clean_text, start_pos)
+    if sec_m is not None and sec_m.start() < end_pos:
+        end_pos = sec_m.start()
+    return end_pos
+
+
+def parse_tla_declared_symbols(clean_text: str, keyword_pattern: str) -> List[str]:
+    names: List[str] = []
+    kw_re = re.compile(rf"(?m)^[ \t]*(?:{keyword_pattern})\b[ \t]*")
+    for match in kw_re.finditer(clean_text):
+        end_pos = _find_next_tla_boundary(clean_text, match.end())
+        chunk = clean_text[match.end() : end_pos]
+        cleaned_chunk = re.sub(r"\([^)]*\)", "", chunk)
+        for tok in cleaned_chunk.replace("\n", " ").split(","):
+            ident = tok.strip()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+                names.append(ident)
+    return names
+
+
+def parse_spec_variables(spec_path: Path) -> List[str]:
+    clean_text = strip_tla_comments(spec_path.read_text(encoding="utf-8"))
+    names = parse_tla_declared_symbols(clean_text, "VARIABLE|VARIABLES")
+    if not names:
+        raise SpecGuardError(f"failed to parse VARIABLES block from {spec_path}")
+    return names
+
+
+def parse_tla_operators(clean_text: str) -> Dict[str, TlaOperatorDef]:
+    headers = list(TLA_OPERATOR_HEADER_RE.finditer(clean_text))
+    ops: Dict[str, TlaOperatorDef] = {}
     for idx, match in enumerate(headers):
         name = match.group(1)
+        raw_params = match.group(2) or ""
+        params = [
+            re.sub(r"\([^)]*\)", "", p).strip()
+            for p in raw_params.split(",")
+            if p.strip()
+        ]
         start = match.end()
-        end = headers[idx + 1].start() if idx + 1 < len(headers) else len(clean_text)
-        raw_body = re.split(r"(?m)^====+", clean_text[start:end], maxsplit=1)[0]
-        bodies[name] = strip_tla_string_literals(raw_body)
-    return bodies
+        next_op_start = headers[idx + 1].start() if idx + 1 < len(headers) else len(clean_text)
+        sec_m = TLA_SECTION_BOUNDARY_RE.search(clean_text, start)
+        end = min(next_op_start, sec_m.start()) if sec_m is not None else next_op_start
+        ops[name] = TlaOperatorDef(name, params, strip_tla_string_literals(clean_text[start:end]))
+    return ops
 
 
-def expand_tla_operator_body(
-    name: str,
-    bodies: Dict[str, str],
-    stack: Optional[Set[str]] = None,
-) -> Optional[str]:
-    if name not in bodies:
-        return None
-    active = set(stack or set())
-    if name in active:
-        return None
-    active.add(name)
-    body = bodies[name]
-    ref_names = {
-        tok
-        for tok in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", body)
-        if tok in bodies and tok != "vars" and tok != name
-    }
-    for ref in sorted(ref_names, key=len, reverse=True):
-        expanded_ref = expand_tla_operator_body(ref, bodies, active)
-        if expanded_ref is None:
-            return None
-        rep = f"({expanded_ref})"
-        body = re.sub(rf"\b{re.escape(ref)}\b(?:\s*\([^)]*\))?", lambda _m, r=rep: r, body)
-    return body
+def parse_tla_operator_bodies(clean_text: str) -> Dict[str, str]:
+    return {name: op.body for name, op in parse_tla_operators(clean_text).items()}
 
 
-def is_unconditional_unchanged_vars_body(expanded: str) -> bool:
-    if re.search(r"\b[A-Za-z_][A-Za-z0-9_]*'", expanded) is not None:
-        return False
-    if re.search(r"\bUNCHANGED\s*<<", expanded) is not None:
-        return False
-    if re.search(r"\b(?:IF|THEN|ELSE|CASE|OTHER)\b", expanded) is not None:
-        return False
-    if re.search(r"\bUNCHANGED\s+vars\b", expanded) is None:
-        return False
-    for part in re.split(r"(?:^|\s)/\\\s*", expanded.strip()):
-        stripped = part.strip().strip("()")
-        if re.fullmatch(r"UNCHANGED\s+vars", stripped):
+def _split_top_level_args(arg_str: str) -> List[str]:
+    args: List[str] = []
+    depth = 0
+    cur: List[str] = []
+    i = 0
+    while i < len(arg_str):
+        ch = arg_str[i]
+        if arg_str[i : i + 2] == "<<":
+            depth += 1
+            cur.append("<<")
+            i += 2
+            continue
+        if arg_str[i : i + 2] == ">>":
+            depth = max(0, depth - 1)
+            cur.append(">>")
+            i += 2
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail or args:
+        args.append(tail)
+    return args
+
+
+def _extract_balanced_calls(expr: str) -> Tuple[List[Tuple[str, List[str]]], str]:
+    calls: List[Tuple[str, List[str]]] = []
+    stripped_out: List[str] = []
+    ident_re = re.compile(r"(?<!\\)\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(")
+    pos = 0
+    while pos < len(expr):
+        m = ident_re.search(expr, pos)
+        if m is None:
+            stripped_out.append(expr[pos:])
+            break
+        stripped_out.append(expr[pos : m.start()])
+        callee = m.group(1)
+        open_idx = m.end() - 1
+        depth = 1
+        j = open_idx + 1
+        while j < len(expr) and depth > 0:
+            if expr[j] == "(":
+                depth += 1
+            elif expr[j] == ")":
+                depth -= 1
+            j += 1
+        if depth != 0:
+            return calls, expr
+        inner = expr[open_idx + 1 : j - 1]
+        calls.append((callee, _split_top_level_args(inner) if inner.strip() else []))
+        stripped_out.append(" ")
+        pos = j
+    return calls, "".join(stripped_out)
+
+
+def _extract_quantifier_bound_vars(expr: str) -> Set[str]:
+    bound: Set[str] = set()
+    for m in re.finditer(r"\\[AE]\b([^:]+):", expr):
+        header = re.split(r"\\in\b", m.group(1))[0]
+        for tok in header.replace("<<", " ").replace(">>", " ").split(","):
+            ident = tok.strip()
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+                bound.add(ident)
+    return bound
+
+
+def _has_forbidden_action_syntax(expr: str) -> bool:
+    if re.search(r"\b[A-Za-z_][A-Za-z0-9_]*[ \t]*'", expr) is not None:
+        return True
+    if re.search(r"\b(?:IF|THEN|ELSE|CASE|OTHER|CHOOSE)\b", expr) is not None:
+        return True
+    for m in re.finditer(r"\bUNCHANGED\b[ \t]*([A-Za-z_<][A-Za-z0-9_]*|<<)?", expr):
+        target = (m.group(1) or "").strip()
+        if target != "vars":
             return True
+    if re.search(r"(?<!UNCHANGED )(?<!UNCHANGED  )\bvars\b", re.sub(r"\bUNCHANGED[ \t]+vars\b", "", expr)) is not None:
+        return True
+    return False
+
+
+def _is_pure_value_or_guard_expr(
+    expr: str,
+    ops: Dict[str, TlaOperatorDef],
+    allowed_symbols: Set[str],
+    stack: Set[str],
+) -> bool:
+    if _has_forbidden_action_syntax(expr):
+        return False
+    local_allowed = allowed_symbols | _extract_quantifier_bound_vars(expr)
+    calls, remainder = _extract_balanced_calls(expr)
+    for callee, args in calls:
+        op = ops.get(callee)
+        if op is None or callee == "vars" or callee in stack or len(args) != len(op.params):
+            return False
+        for arg in args:
+            if not _is_pure_value_or_guard_expr(arg, ops, local_allowed, stack):
+                return False
+        if not _is_pure_value_or_guard_expr(
+            op.body,
+            ops,
+            allowed_symbols | set(op.params),
+            stack | {callee},
+        ):
+            return False
+    no_backslash_ops = re.sub(r"\\[A-Za-z]+", " ", remainder)
+    no_record_fields = re.sub(r"\[[A-Za-z_][A-Za-z0-9_]*[ \t]*\|->", "[ |->", no_backslash_ops)
+    no_dot_fields = re.sub(r"\.[A-Za-z_][A-Za-z0-9_]*", " ", no_record_fields)
+    for ident in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", no_dot_fields):
+        if ident == "vars" or ident in TLA_PURE_BUILTINS or ident in local_allowed:
+            continue
+        op = ops.get(ident)
+        if op is None or ident in stack:
+            return False
+        if not _is_pure_value_or_guard_expr(
+            op.body,
+            ops,
+            allowed_symbols | set(op.params),
+            stack | {ident},
+        ):
+            return False
+    return True
+
+
+def _split_top_level_boolean_ops(expr: str, token: str) -> List[str]:
+    parts: List[str] = []
+    depth = 0
+    quant_colon_active = False
+    cur: List[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        if expr[i : i + 2] in ("\\A", "\\E") and (i + 2 == n or not expr[i + 2].isalnum()):
+            if depth == 0:
+                quant_colon_active = True
+        if expr[i : i + 2] == "<<":
+            depth += 1
+            cur.append("<<")
+            i += 2
+            continue
+        if expr[i : i + 2] == ">>":
+            depth = max(0, depth - 1)
+            cur.append(">>")
+            i += 2
+            continue
+        ch = expr[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and expr[i : i + 2] == token:
+            if token == "\\/" and quant_colon_active:
+                pass
+            else:
+                if token == "/\\":
+                    quant_colon_active = False
+                parts.append("".join(cur).strip())
+                cur = []
+                i += 2
+                continue
+        cur.append(ch)
+        i += 1
+    parts.append("".join(cur).strip())
+    return [p for p in parts if p]
+
+
+def _unwrap_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        matched_end = False
+        for idx, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    matched_end = False
+                    break
+                if depth == 0 and idx == len(s) - 1:
+                    matched_end = True
+        if not matched_end:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
+def _guarantees_unconditional_unchanged_vars(
+    expr: str,
+    ops: Dict[str, TlaOperatorDef],
+    allowed_symbols: Set[str],
+    stack: Set[str],
+) -> bool:
+    s = _unwrap_outer_parens(expr)
+    if not s or not _is_pure_value_or_guard_expr(s, ops, allowed_symbols, stack):
+        return False
+    if re.fullmatch(r"UNCHANGED[ \t]+vars", s):
+        return True
+    m_quant = re.match(r"^\\E\b([^:]+):([\s\S]+)$", s)
+    if m_quant is not None:
+        q_vars = _extract_quantifier_bound_vars(s)
+        return _guarantees_unconditional_unchanged_vars(m_quant.group(2), ops, allowed_symbols | q_vars, stack)
+    or_parts = _split_top_level_boolean_ops(s, "\\/")
+    if len(or_parts) > 1:
+        return all(_guarantees_unconditional_unchanged_vars(p, ops, allowed_symbols, stack) for p in or_parts)
+    and_parts = _split_top_level_boolean_ops(s, "/\\")
+    if len(and_parts) > 1:
+        return any(_guarantees_unconditional_unchanged_vars(p, ops, allowed_symbols, stack) for p in and_parts)
+    m_ident = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)", s)
+    if m_ident is not None:
+        callee = m_ident.group(1)
+        op = ops.get(callee)
+        if op is None or op.params or callee in stack:
+            return False
+        return _guarantees_unconditional_unchanged_vars(op.body, ops, allowed_symbols, stack | {callee})
+    calls, rem = _extract_balanced_calls(s)
+    if len(calls) == 1 and not rem.strip():
+        callee, args = calls[0]
+        op = ops.get(callee)
+        if op is None or len(args) != len(op.params) or callee in stack:
+            return False
+        return _guarantees_unconditional_unchanged_vars(
+            op.body,
+            ops,
+            allowed_symbols | set(op.params),
+            stack | {callee},
+        )
     return False
 
 
 def find_stuttering_operators(clean_text: str) -> Set[str]:
-    bodies = parse_tla_operator_bodies(clean_text)
+    ops = parse_tla_operators(clean_text)
+    base_symbols = set(parse_tla_declared_symbols(clean_text, "CONSTANT|CONSTANTS")) | set(
+        parse_tla_declared_symbols(clean_text, "VARIABLE|VARIABLES")
+    )
     stuttering: Set[str] = set()
-    for name in bodies:
-        if name in ("Init", "Next", "Spec", "LiveSpec", "vars"):
+    for name, op in ops.items():
+        if name in ("Init", "Next", "Spec", "LiveSpec", "vars") or op.params:
             continue
-        expanded = expand_tla_operator_body(name, bodies)
-        if expanded is not None and is_unconditional_unchanged_vars_body(expanded):
+        if _guarantees_unconditional_unchanged_vars(op.body, ops, base_symbols, {name}):
             stuttering.add(name)
     return stuttering
 
 
+def _collect_next_disjunct_actions(
+    expr: str,
+    ops: Dict[str, TlaOperatorDef],
+    allowed_symbols: Set[str],
+) -> Set[str]:
+    s = _unwrap_outer_parens(expr)
+    if not s:
+        return set()
+    m_quant = re.match(r"^\\E\b([^:]+):([\s\S]+)$", s)
+    if m_quant is not None:
+        q_vars = _extract_quantifier_bound_vars(s)
+        return _collect_next_disjunct_actions(m_quant.group(2), ops, allowed_symbols | q_vars)
+    or_parts = _split_top_level_boolean_ops(s, "\\/")
+    if len(or_parts) > 1:
+        out: Set[str] = set()
+        for part in or_parts:
+            out |= _collect_next_disjunct_actions(part, ops, allowed_symbols)
+        return out
+    if _guarantees_unconditional_unchanged_vars(s, ops, allowed_symbols, set()):
+        return set()
+    m_head = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", s)
+    return {m_head.group(1)} if m_head is not None else set()
+
+
 def parse_spec_next_actions(spec_path: Path) -> Set[str]:
     clean_text = strip_tla_comments(spec_path.read_text(encoding="utf-8"))
-    match = re.search(r"^\s*Next\s*==\s*(.+?)(?:\n\s*\n|\n====)", clean_text, flags=re.MULTILINE | re.DOTALL)
-    if not match:
+    ops = parse_tla_operators(clean_text)
+    next_op = ops.get("Next")
+    if next_op is None:
         raise SpecGuardError(f"failed to parse Next == block from {spec_path}")
-    actions = {m.group(1) for m in re.finditer(r"\\/\s*([A-Za-z_][A-Za-z0-9_]*)", match.group(1))}
-    actions -= find_stuttering_operators(clean_text)
+    base_symbols = set(parse_tla_declared_symbols(clean_text, "CONSTANT|CONSTANTS")) | set(
+        parse_tla_declared_symbols(clean_text, "VARIABLE|VARIABLES")
+    )
+    actions = _collect_next_disjunct_actions(next_op.body, ops, base_symbols)
     if not actions:
         raise SpecGuardError(f"no non-stuttering actions parsed from Next == in {spec_path}")
     return actions

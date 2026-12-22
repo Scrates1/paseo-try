@@ -67,11 +67,16 @@ function DeferredStatusRow({ deferred, sourcePath, colors, canCommit, refresh }:
     if (busy || isSubmitting() || (canCommit && !canCommit())) return;
     const expectedIntentId = deferred.id;
     return submit(async isMounted => {
-      await cancelGraduate({ sourcePath, expectedIntentId });
-      if (!isMounted() || latestDeferredIdRef.current !== expectedIntentId) return;
-      if (!canCommit || canCommit()) {
+      const stillCurrent = () =>
+        isMounted() && latestDeferredIdRef.current === expectedIntentId && (!canCommit || canCommit());
+      try {
+        await cancelGraduate({ sourcePath, expectedIntentId });
+        if (!stillCurrent()) return;
         toast.show(t("deferredCanceled"));
         refresh?.();
+      } catch (error) {
+        if (!stillCurrent()) return;
+        throw error;
       }
     });
   }

@@ -46,6 +46,20 @@ function canOfferScheduleCta(
   return isCatalogBusy || latchedActiveSessionError;
 }
 
+function isLiveScheduleOutcome(
+  live: boolean,
+  curId: string | null,
+  expectedId: string | null,
+  createdId?: string,
+): boolean {
+  if (!live) return false;
+  return curId === expectedId || (createdId !== undefined && curId === createdId);
+}
+
+function isLiveCancelOutcome(live: boolean, curId: string | null, expectedId: string): boolean {
+  return live && curId === expectedId;
+}
+
 export interface GraduateModalProps {
   readonly sourcePath: string;
   readonly codeRoot: string;
@@ -83,7 +97,8 @@ export function GraduateModal(props: GraduateModalProps) {
         refresh(entryPath); dismiss();
         if (res.workspaceId) navigate(screen.navigation, { serverId: screen.host.id, workspaceId: res.workspaceId }, () => toast.show(t("noNav")));
       } catch (error) {
-        if (isLive() && decodeWireError(error).code === "ERR_ACTIVE_SESSION") setLatchedActiveSessionError(true);
+        if (!isLive()) return;
+        if (decodeWireError(error).code === "ERR_ACTIVE_SESSION") setLatchedActiveSessionError(true);
         throw error;
       }
     });
@@ -92,24 +107,30 @@ export function GraduateModal(props: GraduateModalProps) {
     if (!isLive() || busy || isSubmitting() || !name.trim()) return;
     const expectedIntentId = deferred ? deferred.id : null;
     return submit(async () => {
-      const res = await scheduleGraduate({ sourcePath, targetName: name.trim(), expectedIntentId });
-      if (!isLive()) return;
-      const curId = latestDeferredIdRef.current;
-      if (curId !== expectedIntentId && curId !== res.id) return;
-      toast.show(t("deferredScheduled"));
-      refreshSchedule(); dismiss();
+      try {
+        const res = await scheduleGraduate({ sourcePath, targetName: name.trim(), expectedIntentId });
+        if (!isLiveScheduleOutcome(isLive(), latestDeferredIdRef.current, expectedIntentId, res.id)) return;
+        toast.show(t("deferredScheduled"));
+        refreshSchedule(); dismiss();
+      } catch (error) {
+        if (!isLiveScheduleOutcome(isLive(), latestDeferredIdRef.current, expectedIntentId)) return;
+        throw error;
+      }
     });
   }
   function cancelDeferred() {
     if (!isLive() || !deferred || busy || isSubmitting()) return;
     const expectedIntentId = deferred.id;
     return submit(async () => {
-      await cancelGraduate({ sourcePath, expectedIntentId });
-      if (!isLive()) return;
-      const curId = latestDeferredIdRef.current;
-      if (curId !== expectedIntentId && curId !== null) return;
-      toast.show(t("deferredCanceled"));
-      refreshSchedule();
+      try {
+        await cancelGraduate({ sourcePath, expectedIntentId });
+        if (!isLiveCancelOutcome(isLive(), latestDeferredIdRef.current, expectedIntentId)) return;
+        toast.show(t("deferredCanceled"));
+        refreshSchedule();
+      } catch (error) {
+        if (!isLiveCancelOutcome(isLive(), latestDeferredIdRef.current, expectedIntentId)) return;
+        throw error;
+      }
     });
   }
   const canSchedule = canOfferScheduleCta(deferred, isCatalogEntryBusy(entry), latchedActiveSessionError);

@@ -17,6 +17,7 @@ import {
   isValidEntryName,
   isWindowsDriveAbsolute,
   normalizePosix,
+  observedPathsOverlap,
 } from "./posix-path.ts";
 import type {
   AutoStowBlockReason,
@@ -146,13 +147,23 @@ export class MovePathReservationRegistry {
     };
   }
 
+  hasConflictingReservation(canonicalPath: string, ownToken?: string): boolean {
+    const norm = normalizePosix(canonicalPath);
+    for (const [reservedPath, owner] of this.#ownersByPath.entries()) {
+      if (owner === ownToken) continue;
+      if (reservedPath === norm || observedPathsOverlap(reservedPath, norm)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   isReservedByOther(path: string, ownToken?: string): boolean {
-    const owner = this.#ownersByPath.get(normalizePosix(path));
-    return owner !== undefined && owner !== ownToken;
+    return this.hasConflictingReservation(path, ownToken);
   }
 
   assertNotReservedByOther(path: string, code: TryErrorCode, label: string, ownToken?: string): void {
-    if (this.isReservedByOther(path, ownToken)) {
+    if (this.hasConflictingReservation(path, ownToken)) {
       throw new TryCoreError(code, `${label} is reserved by an active deferred move: ${path}`);
     }
   }
@@ -161,6 +172,11 @@ export class MovePathReservationRegistry {
 export class AsyncLockRegistry {
   readonly #keys = new Map<string, LockKeyState>();
   readonly reservations = new MovePathReservationRegistry();
+
+  /** `true` while any lock key is currently held or has queued waiters. */
+  hasActiveLocks(): boolean {
+    return this.#keys.size > 0;
+  }
 
   /** `true` while some holder owns `key`. */
   isLocked(key: string): boolean {

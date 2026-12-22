@@ -180,6 +180,7 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
   }
   async unlink(path: string) { await fs.unlink(this.expand(path)); }
   async removeRecursive(path: string) { await fs.rm(this.expand(path), { recursive: true }); }
+  async rmdirEmpty(path: string) { await fs.rmdir(this.expand(path)); }
   async realpath(path: string) { return posix(await fs.realpath(this.expand(path))); }
   realpathSync(path: string) { return posix(fsSync.realpathSync(this.expand(path))); }
   async readlink(path: string) { return fs.readlink(this.expand(path)); }

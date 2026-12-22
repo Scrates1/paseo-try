@@ -519,13 +519,6 @@ async function runManualMoveInFence(params: {
   readonly manualCommitHooks?: ManualMutationCommitHooks;
 }): Promise<GraduateFsMoveOutcome> {
   const preSourceIdentity = normalizeNodeIdentity(params.latestInfo);
-  assertFinalMovePreconditionsSync({
-    fs: params.fs,
-    fromPath: params.sourcePath,
-    toPath: params.targetPath,
-    expectedFromIdentity: preSourceIdentity,
-    dstParentWitness: params.dstParentWitness,
-  });
   const manualEvent: ManualMutationEvent = {
     kind: "graduate",
     sourcePath: params.sourcePath,
@@ -539,6 +532,20 @@ async function runManualMoveInFence(params: {
         committedOnDisk: false,
       })
     : undefined;
+  try {
+    assertFinalMovePreconditionsSync({
+      fs: params.fs,
+      fromPath: params.sourcePath,
+      toPath: params.targetPath,
+      expectedFromIdentity: preSourceIdentity,
+      dstParentWitness: params.dstParentWitness,
+    });
+  } catch (preMoveSyncErr) {
+    if (suppressionId !== undefined) {
+      await params.manualCommitHooks?.rollbackManualMutationCommit?.(suppressionId).catch(() => {});
+    }
+    throw preMoveSyncErr;
+  }
   let movedVia: GraduateResult["movedVia"];
   try {
     movedVia = await moveDirectoryPort({

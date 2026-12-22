@@ -246,6 +246,8 @@ export interface FilesystemPort {
   unlink(targetPath: string): Promise<void>;
   moveToTrash(targetPath: string, trashRoot: string): Promise<{ readonly trashedTo: string }>;
   removeRecursive(targetPath: string): Promise<void>;
+  /** Removes a single directory ONLY when it is completely empty (throws ENOTEMPTY otherwise). */
+  rmdirEmpty?(targetPath: string): Promise<void>;
   realpath(targetPath: string): Promise<string>;
   readonly listEntriesSync?: (rootPath: string) => readonly RawDirEntry[];
   readonly lstatEntrySync?: (targetPath: string) => LstatInfo | null;

@@ -225,6 +225,7 @@ export async function reconcilePersistedIntent(
   if (isMatchingDirectory(srcInfo, expected) && tgtInfo === null) {
     return reconcileInPlaceSource(intent, nowMs);
   }
+  if (suppress) return { kind: "retired" };
   return reconcileIncompatibleState({ intent, srcInfo, tgtInfo, expected, targetMatches, nowMs });
 }
 
@@ -641,6 +642,7 @@ function shouldPruneAliasForEvent(
       (v) => pathsOverlap(aliasKey, v.aliasPath) && pathsOverlap(aliasTarget, v.targetPath),
     );
     if (matchedVerified) return true;
+    if (event.oldTargetOccupied === true) return false;
     const oldDest = normalizeDeferredPath(event.sourcePath);
     if (event.kind === "unlinked" || event.kind === "unlink_alias") return false;
     return oldDest !== null && (pathsOverlap(aliasTarget, oldDest) || pathsOverlap(aliasKey, oldDest));
@@ -661,6 +663,7 @@ function shouldPruneRecoveryForEvent(
         (v) => pathsOverlap(recFrom, v.aliasPath) && pathsOverlap(recTargetKey, v.targetPath),
       );
     if (matchedVerified) return true;
+    if (event.oldTargetOccupied === true) return false;
     const oldDest = normalizeDeferredPath(event.sourcePath);
     if (event.kind === "unlinked" || event.kind === "unlink_alias") return false;
     return oldDest !== null && (pathsOverlap(recTargetKey, oldDest) || (recFrom !== null && pathsOverlap(recFrom, oldDest)));
@@ -844,6 +847,13 @@ export function pauseIntentState(params: {
 }): boolean {
   if (params.intent.status === "opening") return false;
   if (params.intent.status === "moving" && params.allowFromMoving !== true) return false;
+  if (
+    params.intent.status === "paused" &&
+    params.intent.pauseCode === "ERR_MANUAL_CLEANUP_INCOMPLETE" &&
+    params.code !== "ERR_MANUAL_CLEANUP_INCOMPLETE"
+  ) {
+    return false;
+  }
   params.intent.status = "paused";
   params.intent.revision = params.nextRevision();
   params.intent.quietSinceMs = null;

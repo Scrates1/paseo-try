@@ -3,9 +3,11 @@ import {
   STOW_FENCE_KEY,
   TryCoreError,
   collectAttentionPauseReasons,
+  collectManualMutationPaths,
   describeActivityBlockers,
   intentToSummary,
   normalizeDeferredPath,
+  pathsOverlap,
   snapshotIntentClosure,
 } from "../shared/try-core/index.ts";
 import type {
@@ -13,6 +15,7 @@ import type {
   DeferredGraduateSummary,
   HostSnapshot,
   ImmutableIntentClosureSnapshot,
+  ManualMutationEvent,
   MutableIntent,
   TryErrorCode,
 } from "../shared/try-core/index.ts";
@@ -31,6 +34,8 @@ import {
 
 export interface ActiveReplacementTransaction {
   readonly sourcePath: string;
+  readonly originalIntentId: string;
+  readonly originalTargetPath: string;
   readonly replacementIntentId: string;
   readonly prevClosureSnapshot: ImmutableIntentClosureSnapshot;
   readonly originalStatus: DeferredGraduateStatus;
@@ -44,6 +49,36 @@ export interface ActiveReplacementTransaction {
     readonly details?: readonly string[];
   } | null;
   latchedActivityReset: boolean;
+  invalidatedByConcurrentRemoval: boolean;
+}
+
+export function invalidateReplacementsForManualMutation(
+  st: SchedulerStateCore,
+  event: ManualMutationEvent,
+): boolean {
+  if (st.activeReplacementBySource.size === 0 || event.kind === "stow") return false;
+  const candidates = collectManualMutationPaths(event);
+  if (candidates.length === 0) return false;
+  let changed = false;
+  for (const [src, tx] of st.activeReplacementBySource.entries()) {
+    const cur = st.intents.get(src);
+    const paths = [src, tx.originalTargetPath, cur?.targetPath, cur?.uncommittedPreviousIntent?.targetPath].filter(
+      (p): p is string => typeof p === "string",
+    );
+    if (!paths.some((tp) => candidates.some((cp) => pathsOverlap(tp, cp)))) continue;
+    if (event.incompleteCleanup === true) {
+      const reason = "manual cleanup did not complete; verify files on disk";
+      tx.latchedPause = { code: "ERR_MANUAL_CLEANUP_INCOMPLETE", reason, details: [reason] };
+      continue;
+    }
+    tx.invalidatedByConcurrentRemoval = true;
+    if (cur !== undefined) {
+      delete cur.uncommittedPreviousIntent;
+      st.intents.delete(src);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 export function buildReplacementClosureMap(
@@ -203,6 +238,8 @@ function buildInitialReplacementTx(canonicalSource: string, existing: MutableInt
   if (existing === undefined) return null;
   return {
     sourcePath: canonicalSource,
+    originalIntentId: existing.id,
+    originalTargetPath: existing.targetPath,
     replacementIntentId: "",
     prevClosureSnapshot: snapshotIntentClosure(existing),
     originalStatus: existing.status,
@@ -212,6 +249,7 @@ function buildInitialReplacementTx(canonicalSource: string, existing: MutableInt
     originalQuietSinceMs: existing.quietSinceMs,
     latchedPause: null,
     latchedActivityReset: false,
+    invalidatedByConcurrentRemoval: false,
   };
 }
 
@@ -224,12 +262,21 @@ function assertScheduleBeforeBuild(params: {
   readonly expectedIntentId: string | null | undefined;
 }): void {
   const { st, canonicalSource, intent, existing, boundTx, expectedIntentId } = params;
+  if (boundTx?.invalidatedByConcurrentRemoval === true) {
+    throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "deferred graduate intent retired concurrently during replacement");
+  }
   if (st.intents.get(canonicalSource) !== intent) {
     throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "schedule superseded before commit");
   }
   const prevCommittedId = existing?.id ?? null;
   if (expectedIntentId !== undefined && prevCommittedId !== expectedIntentId) {
     throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "deferred graduate intent ID changed before commit");
+  }
+  if (
+    typeof expectedIntentId === "string" &&
+    (intent.uncommittedPreviousIntent === undefined || intent.uncommittedPreviousIntent.id !== expectedIntentId)
+  ) {
+    throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "previous deferred graduate intent retired before commit");
   }
   if (existing !== undefined && !CANCELLABLE_DEFERRED_STATUSES.has(boundTx?.originalStatus ?? existing.status)) {
     throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "deferred graduate status not replaceable before commit");
@@ -261,10 +308,12 @@ export async function executeScheduleTransaction(params: {
   return st.locks.runExclusive([`path:${canonicalSource}`], async () => {
     const result = await st.stowFence.runExclusive([STOW_FENCE_KEY], async () => {
       st.locks.reservations.assertNotReservedByOther(canonicalSource, "ERR_CONCURRENT_HOST_CHANGE", "schedule source");
-      const existing = st.intents.get(canonicalSource);
-      assertSchedulePreconditions(existing, input.expectedIntentId);
+      const initialExisting = st.intents.get(canonicalSource);
+      assertSchedulePreconditions(initialExisting, input.expectedIntentId);
       const { targetPath, ino, deviceId } = await validateScheduleUnderLocks({ rt, canonicalSource, targetName });
       st.locks.reservations.assertNotReservedByOther(targetPath, "ERR_TARGET_EXISTS", "schedule target");
+      const existing = st.intents.get(canonicalSource);
+      assertSchedulePreconditions(existing, input.expectedIntentId);
       const prevTerminal = st.lastTerminalOutcomeBySource.get(canonicalSource);
       const tx = buildInitialReplacementTx(canonicalSource, existing);
       const intent = createArmedIntent({
@@ -290,6 +339,12 @@ export async function executeScheduleTransaction(params: {
         rolledBack = true;
         st.activeReplacementBySource.delete(canonicalSource);
         intent.uncommittedSchedule = true;
+        if (boundTx?.invalidatedByConcurrentRemoval === true) {
+          const cur = st.intents.get(canonicalSource);
+          if (cur === intent || cur === existing) st.intents.delete(canonicalSource);
+          st.queuePersist();
+          return;
+        }
         if (st.intents.get(canonicalSource) === intent) {
           if (existing !== undefined && boundTx !== null) {
             st.intents.set(canonicalSource, existing);

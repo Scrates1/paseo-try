@@ -32,7 +32,6 @@ import type {
   FilesystemPort,
   GitPort,
   LifecycleService,
-  LstatInfo,
   ManualMutationEvent,
   MutableIntent,
   NodeIdentity,
@@ -92,6 +91,7 @@ export interface PersistedKnownAgentLocationInfo {
 export interface PersistedStateFile extends PersistedLineageState {
   readonly version: 1;
   readonly mutationSeq?: number;
+  readonly liftedSuppressionSeqById?: Readonly<Record<string, number>>;
   readonly intents: readonly PersistedDeferredIntent[];
   readonly pendingRecoveryOpens: readonly PendingRecoveryOpen[];
   readonly graduatedAliases: readonly PersistedGraduatedAlias[];
@@ -210,10 +210,24 @@ function decodeKnownAgentLocations(raw: unknown, defaultLive: boolean): Record<s
   return out;
 }
 
+function decodeNonNegativeIntMap(raw: unknown): Record<string, number> {
+  if (raw === undefined) return {};
+  if (!isPlainObject(raw)) throw new Error("Invalid deferred-graduates state envelope");
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = nonEmpty(k);
+    if (key !== null && typeof v === "number" && Number.isInteger(v) && v >= 0) {
+      out[key] = v;
+    }
+  }
+  return out;
+}
+
 function emptyStateFile(): PersistedStateFile {
   return {
     version: 1,
     mutationSeq: 0,
+    liftedSuppressionSeqById: {},
     intents: [],
     pendingRecoveryOpens: [],
     graduatedAliases: [],
@@ -265,6 +279,7 @@ export async function readStateFile(filePath: string): Promise<PersistedStateFil
   return {
     version: 1,
     mutationSeq,
+    liftedSuppressionSeqById: decodeNonNegativeIntMap(raw.liftedSuppressionSeqById),
     intents: raw.intents as readonly PersistedDeferredIntent[],
     pendingRecoveryOpens: raw.pendingRecoveryOpens as readonly PendingRecoveryOpen[],
     graduatedAliases: raw.graduatedAliases as readonly PersistedGraduatedAlias[],
@@ -417,22 +432,19 @@ export function journalRecordOverlapsPair(
   return evPaths.some((p) => pathsOverlap(p, sourcePath) || pathsOverlap(p, targetPath));
 }
 
-export function matchesIncompleteCleanupRecord(params: {
+export function matchesCleanupSuppressionForIntent(params: {
   readonly rec: ManualSuppressionJournalRecord;
-  readonly intentId: string;
-  readonly sourcePath: string;
-  readonly targetPath: string;
-  readonly currentSourceInfo: LstatInfo | null;
+  readonly storedIntent: PersistedDeferredIntent;
 }): boolean {
-  const { rec, intentId, sourcePath, targetPath, currentSourceInfo } = params;
+  const { rec, storedIntent } = params;
   if (rec.event.kind !== "hard_delete" && rec.event.kind !== "trash") return false;
-  if (!journalRecordOverlapsPair(rec, sourcePath, targetPath)) return false;
-  const byIntentId = rec.affectedIntentIds !== null && rec.affectedIntentIds.includes(intentId);
-  const byStrictInode =
-    currentSourceInfo !== null &&
-    !currentSourceInfo.isSymlink &&
-    matchesStrictIdentity(rec.preSourceIdentity, normalizeNodeIdentity(currentSourceInfo));
-  return byIntentId || byStrictInode;
+  if (!journalRecordOverlapsPair(rec, storedIntent.sourcePath, storedIntent.targetPath)) return false;
+  if (rec.affectedIntentIds !== null && rec.affectedIntentIds.includes(storedIntent.id)) return true;
+  if (rec.scopedIntentIds === null || rec.scopedIntentIds.includes(storedIntent.id)) return true;
+  return matchesStrictIdentity(rec.preSourceIdentity, {
+    deviceId: storedIntent.expectedDeviceId,
+    ino: storedIntent.expectedIno,
+  });
 }
 
 export async function drainRecoveryOpenEntries(params: {

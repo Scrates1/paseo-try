@@ -38,20 +38,37 @@ export function reconcileLoadedMutationSeqAndScope(
   st: SchedulerStateCore,
   stored: PersistedStateFile,
 ): boolean {
+  const activeJournalIds = new Set(st.durableManualSuppressions.map((r) => r.id));
+  for (const [id, seq] of Object.entries(stored.liftedSuppressionSeqById ?? {})) {
+    if (activeJournalIds.has(id) && !st.liftedSuppressionSeqById.has(id)) {
+      st.liftedSuppressionSeqById.set(id, seq);
+    }
+  }
+  for (const id of [...st.liftedSuppressionSeqById.keys()]) {
+    if (!activeJournalIds.has(id)) st.liftedSuppressionSeqById.delete(id);
+  }
   let maxSeq = Math.max(
     st.mutationSeq,
     stored.mutationSeq ?? 0,
     ...stored.graduatedAliases.map((a) => a.mutationSeq ?? 0),
     ...stored.pendingRecoveryOpens.map((r) => r.mutationSeq ?? 0),
+    ...st.liftedSuppressionSeqById.values(),
     ...st.durableManualSuppressions.filter((r) => r.pendingStateSeqLift !== true).map((r) => r.mutationSeq),
   );
   let liftedAny = false;
   for (const rec of st.durableManualSuppressions) {
     if (rec.pendingStateSeqLift === true) {
-      maxSeq += 1;
-      rec.mutationSeq = maxSeq;
-      rec.pendingStateSeqLift = false;
-      liftedAny = true;
+      const priorLifted = st.liftedSuppressionSeqById.get(rec.id);
+      if (priorLifted !== undefined) {
+        rec.mutationSeq = priorLifted;
+        rec.pendingStateSeqLift = false;
+      } else {
+        maxSeq += 1;
+        rec.mutationSeq = maxSeq;
+        rec.pendingStateSeqLift = false;
+        st.liftedSuppressionSeqById.set(rec.id, maxSeq);
+        liftedAny = true;
+      }
     }
   }
   st.mutationSeq = maxSeq;
@@ -101,6 +118,7 @@ export function buildPersistedStateSnapshotFromCore(st: SchedulerStateCore): Per
   return {
     version: 1,
     mutationSeq: st.mutationSeq,
+    liftedSuppressionSeqById: Object.fromEntries(st.liftedSuppressionSeqById),
     intents: serializeIntents(st.intents.values()),
     pendingRecoveryOpens: cleanRecovery,
     graduatedAliases: [...st.graduatedAliases.values()],

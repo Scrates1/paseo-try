@@ -63,6 +63,7 @@ import {
   buildReplacementClosureMap,
   executeCancelTransaction,
   executeScheduleTransaction,
+  invalidateReplacementsForManualMutation,
 } from "./deferred-graduate-tx.ts";
 
 export { PASEO_TRY_CREATE_SEQ_ENV };
@@ -408,6 +409,7 @@ export class DeferredGraduateScheduler {
     }
     this.#st.runOrBufferMapMutation(() => {
       const maxMutationSeq = this.#st.nextMutationSeq();
+      const txInvalidated = invalidateReplacementsForManualMutation(this.#st, event);
       const changed = applyManualMutationToMaps({
         event,
         intents: this.#st.intents,
@@ -428,7 +430,7 @@ export class DeferredGraduateScheduler {
           this.#st.lastTerminalOutcomeBySource.delete(n);
         }
       }
-      if (changed) this.#st.queuePersist();
+      if (changed || txInvalidated) this.#st.queuePersist();
     });
   }
 
@@ -627,6 +629,11 @@ export class DeferredGraduateScheduler {
     options?: { readonly fromReentrantHook?: boolean },
   ): Promise<void> {
     if (this.#st.reconciled) return Promise.resolve();
+    if (options?.fromReentrantHook === true) {
+      if (this.#reconcilePromise !== null || this.#st.locks.hasActiveLocks()) {
+        return Promise.resolve();
+      }
+    }
     if (this.#reconcilePromise !== null) return this.#reconcilePromise;
     const promise = this.#st.runStartupReconciliation(fallbackFs, options).finally(() => {
       if (this.#reconcilePromise === promise) this.#reconcilePromise = null;

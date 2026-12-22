@@ -137,21 +137,32 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   }
 }
 
+function extractTlaNextBody(rawTla: string): string {
+  const clean = rawTla.replace(/\(\*[\s\S]*?\*\)/g, "").replace(/\\\*[^\n]*/g, "");
+  const headerRe = /^[ \t]*(?:LOCAL[ \t]+)?Next[ \t]*==(?!=)[ \t]*/m;
+  const m = headerRe.exec(clean);
+  assert.ok(m, "Next == block not found in TLA+ spec");
+  const start = m.index + m[0].length;
+  const rest = clean.slice(start);
+  const boundaryRe =
+    /^[ \t]*(?:(?:LOCAL[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*(?:\([^)\n]*\))?[ \t]*==(?!=)|(?:VARIABLE|VARIABLES|CONSTANT|CONSTANTS|ASSUME|THEOREM|AXIOM|LEMMA|COROLLARY|PROPOSITION|INSTANCE|EXTENDS)\b|----+.*|====+.*)/m;
+  const b = boundaryRe.exec(rest);
+  return b ? rest.slice(0, b.index) : rest;
+}
+
 describe("formal spec guard & dual-model 29 + 10 action Next coverage", () => {
   it("verifies DeferredGraduate.tla + RemoteTryProtocol.tla (4 specs, 8 broken mutations, 11 traces, 29/29 + 10/10 actions) via spec_guard.py from inside npm test", () => {
     const deferredTla = readFileSync(join(REPO_ROOT, "specs", "DeferredGraduate.tla"), "utf8");
-    const deferredNextMatch = /Next ==\s*\n([\s\S]*?)\n\n/.exec(deferredTla);
-    assert.ok(deferredNextMatch, "Next == block not found in DeferredGraduate.tla");
-    const expectedDeferredActions = [...deferredNextMatch[1]!.matchAll(/\\\/\s+([A-Za-z_][A-Za-z0-9_]*)/g)]
+    const deferredNextBody = extractTlaNextBody(deferredTla);
+    const expectedDeferredActions = [...deferredNextBody.matchAll(/\\\/\s+([A-Za-z_][A-Za-z0-9_]*)/g)]
       .map((m) => m[1]!)
       .filter((name) => name !== "Terminated")
       .sort();
     assert.equal(expectedDeferredActions.length, 29);
 
     const remoteTla = readFileSync(join(REPO_ROOT, "specs", "RemoteTryProtocol.tla"), "utf8");
-    const remoteNextMatch = /Next ==\s*\n([\s\S]*?)\n\n/.exec(remoteTla);
-    assert.ok(remoteNextMatch, "Next == block not found in RemoteTryProtocol.tla");
-    const expectedRemoteActions = [...remoteNextMatch[1]!.matchAll(/\\\/\s+([A-Za-z_][A-Za-z0-9_]*)/g)]
+    const remoteNextBody = extractTlaNextBody(remoteTla);
+    const expectedRemoteActions = [...remoteNextBody.matchAll(/\\\/\s+([A-Za-z_][A-Za-z0-9_]*)/g)]
       .map((m) => m[1]!)
       .filter((name) => name !== "TerminalIdle")
       .sort();
@@ -1889,10 +1900,25 @@ describe("LB-03 spec_guard.py recursive stuttering & manifest schema validation"
       "vars == <<gen, done>>",
       "MaxGen == 2",
       "InvalidateContext == /\\\\ gen' = gen + 1 /\\\\ UNCHANGED <<done>>",
+      "  HiddenAction == /\\\\ gen' = gen + 1 /\\\\ UNCHANGED <<done>>",
+      "Apply(step) == step",
+      "ApplyWithUnchanged(step) == /\\\\ step /\\\\ UNCHANGED vars",
       "SneakyIf == IF gen < MaxGen THEN InvalidateContext ELSE UNCHANGED vars",
       "SneakyOr == \\\\/ InvalidateContext \\\\/ UNCHANGED vars",
+      "SneakyIndented == /\\\\ HiddenAction /\\\\ UNCHANGED vars",
+      "SneakyApply == ApplyWithUnchanged(InvalidateContext)",
+      "ExtraTransition == /\\\\ done' = TRUE /\\\\ UNCHANGED <<gen>>",
       "RealTerm == /\\\\ done = TRUE /\\\\ UNCHANGED vars",
-      "Next == \\\\/ InvalidateContext \\\\/ SneakyIf \\\\/ SneakyOr \\\\/ RealTerm",
+      "Next ==",
+      "  \\\\/ InvalidateContext",
+      "  \\\\/ SneakyIf",
+      "  \\\\/ SneakyOr",
+      "  \\\\/ SneakyIndented",
+      "  \\\\/ SneakyApply",
+      "  \\\\/ Apply(InvalidateContext)",
+      "",
+      "  \\\\/ ExtraTransition",
+      "  \\\\/ RealTerm",
       "===='''",
       "stut = sg.find_stuttering_operators(sg.strip_tla_comments(sample_tla))",
       "assert stut == {'RealTerm'}, f'unexpected stuttering set: {stut}'",
@@ -1901,7 +1927,8 @@ describe("LB-03 spec_guard.py recursive stuttering & manifest schema validation"
       "    tla_file = root / 'Sample.tla'",
       "    tla_file.write_text(sample_tla, encoding='utf-8')",
       "    acts = sg.parse_spec_next_actions(tla_file)",
-      "    assert acts == {'InvalidateContext', 'SneakyIf', 'SneakyOr'}, f'unexpected actions: {acts}'",
+      "    expected_acts = {'InvalidateContext', 'SneakyIf', 'SneakyOr', 'SneakyIndented', 'SneakyApply', 'Apply', 'ExtraTransition'}",
+      "    assert acts == expected_acts, f'unexpected actions: {acts}'",
       "    base = json.loads(pathlib.Path('specs/spec-guard.json').read_text(encoding='utf-8'))",
       "    for idx, extra_key in ((0, 'producer'), (1, 'producerCmd')):",
       "        both_null = json.loads(json.dumps(base))",

@@ -25,6 +25,7 @@ interface TsFunctionLikeNode extends TsNode {
 
 interface TsNamedParentNode extends TsNode {
   readonly name?: TsNode;
+  readonly initializer?: TsNode;
 }
 
 interface TsCallNode extends TsNode {
@@ -50,6 +51,7 @@ interface TsReturnNode extends TsNode {
 
 interface TsElementAccessNode extends TsNode {
   readonly expression: TsNode;
+  readonly questionDotToken?: TsNode;
   readonly argumentExpression: TsNode;
 }
 
@@ -125,6 +127,8 @@ interface TsAuditApi {
   isGetAccessorDeclaration(node: TsNode): node is TsFunctionLikeNode;
   isSetAccessorDeclaration(node: TsNode): node is TsFunctionLikeNode;
   isVariableDeclaration(node: TsNode): node is TsNamedParentNode;
+  isObjectBindingPattern(node: TsNode): boolean;
+  isArrayBindingPattern(node: TsNode): boolean;
   isPropertyAssignment(node: TsNode): node is TsPropertyAssignmentNode;
   isShorthandPropertyAssignment(node: TsNode): node is TsNamedParentNode;
   isSpreadAssignment(node: TsNode): node is TsExpressionWrapperNode;
@@ -188,7 +192,6 @@ export const UNTOUCHED_MAIN_COMPLEXITY_BASELINE: Readonly<Record<string, string>
   "shared/try-core/catalog-service.ts": "8b2a6c529152784d7f07bc1a34624d4daf7dee3a686fef7e213d41bbe3b11bdc",
   "shared/try-core/scorer.ts": "3e25655a3549c1ac6cfdc81b5202393e0bafb6e9ac47b3238403381234fe1e9f",
   "tests/auto-stow.test.ts": "928aa4f7d4591e57f99d8ed4080f9d94bdc1b08121381c68e32e7990d749cb8b",
-  "tests/lifecycle.test.ts": "7803186b5d810a2a875c56162c5536b723f8a9c484f13d32e288617657b93958",
 };
 
 export const LEGACY_COMPLEXITY_EXEMPTIONS: Readonly<Record<string, ComplexityWatermark>> = {
@@ -617,17 +620,24 @@ function isDirectOneArgCall(targetExpr: TsNode): boolean {
   return call.arguments.length === 1 && !ts.isSpreadElement(call.arguments[0]!);
 }
 
-const MUTATING_ARRAY_METHODS = new Set([
-  "copyWithin",
-  "fill",
-  "pop",
-  "push",
-  "reverse",
-  "shift",
-  "sort",
-  "splice",
-  "unshift",
+const ALLOWED_ARGV_READONLY_METHODS = new Set([
+  "filter",
+  "find",
+  "findIndex",
+  "includes",
+  "indexOf",
+  "join",
+  "map",
+  "slice",
 ]);
+
+function unwrapParentExpr(node: TsNode): { readonly outer: TsNode; readonly parent: TsNode | undefined } {
+  let outer = node;
+  while (outer.parent && isAstWrapperNode(outer.parent)) {
+    outer = outer.parent;
+  }
+  return { outer, parent: outer.parent };
+}
 
 function isProcessWrapperOrPatternParent(cur: TsNode, parent: TsNode): boolean {
   if (isAstWrapperNode(parent) || ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent)) return true;
@@ -640,17 +650,8 @@ function isProcessWrapperOrPatternParent(cur: TsNode, parent: TsNode): boolean {
   return false;
 }
 
-function isUnassignedPropertyRead(propAccess: TsNode): boolean {
-  const directParent = propAccess.parent;
-  if (
-    directParent &&
-    ts.isPropertyAccessExpression(directParent) &&
-    directParent.expression === propAccess &&
-    MUTATING_ARRAY_METHODS.has(directParent.name.text)
-  ) {
-    return false;
-  }
-  let cur: TsNode = propAccess;
+function hasNoAncestorMutation(root: TsNode): boolean {
+  let cur: TsNode = root;
   while (cur.parent) {
     const parent = cur.parent;
     if (ts.isDeleteExpression(parent)) return false;
@@ -666,10 +667,55 @@ function isUnassignedPropertyRead(propAccess: TsNode): boolean {
     if ((ts.isForInStatement(parent) || ts.isForOfStatement(parent)) && parent.initializer === cur) {
       return false;
     }
+    if (
+      ts.isVariableDeclaration(parent) &&
+      parent.initializer === cur &&
+      parent.name !== undefined &&
+      (ts.isObjectBindingPattern(parent.name) || ts.isArrayBindingPattern(parent.name))
+    ) {
+      return false;
+    }
     if (!isProcessWrapperOrPatternParent(cur, parent)) break;
     cur = parent;
   }
   return true;
+}
+
+function isDirectCalleeOfCall(node: TsNode): boolean {
+  const { outer, parent } = unwrapParentExpr(node);
+  return Boolean(parent && ts.isCallExpression(parent) && parent.expression === outer);
+}
+
+function isAllowedProcessArgvRead(propAccess: TsNode): boolean {
+  if (!hasNoAncestorMutation(propAccess)) return false;
+  const { outer, parent } = unwrapParentExpr(propAccess);
+  if (parent && ts.isPropertyAccessExpression(parent) && parent.expression === outer) {
+    if (parent.questionDotToken !== undefined) return false;
+    const method = parent.name.text;
+    if (method === "length") return hasNoAncestorMutation(parent) && !isDirectCalleeOfCall(parent);
+    if (!ALLOWED_ARGV_READONLY_METHODS.has(method)) return false;
+    return isDirectCalleeOfCall(parent);
+  }
+  if (parent && ts.isElementAccessExpression(parent) && parent.expression === outer) {
+    if (parent.questionDotToken !== undefined) return false;
+    const idx = unwrapAstExpr(parent.argumentExpression);
+    if (ts.isStringLiteral(idx) || ts.isNoSubstitutionTemplateLiteral(idx)) return false;
+    return hasNoAncestorMutation(parent) && !isDirectCalleeOfCall(parent);
+  }
+  return !isDirectCalleeOfCall(propAccess);
+}
+
+function isAllowedProcessEnvRead(propAccess: TsNode): boolean {
+  if (!hasNoAncestorMutation(propAccess)) return false;
+  const { outer, parent } = unwrapParentExpr(propAccess);
+  if (
+    parent &&
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    parent.expression === outer
+  ) {
+    return hasNoAncestorMutation(parent) && !isDirectCalleeOfCall(parent);
+  }
+  return !isDirectCalleeOfCall(propAccess);
 }
 
 function isAllowedProcessIdentifier(id: TsStringLikeNode): boolean {
@@ -678,7 +724,8 @@ function isAllowedProcessIdentifier(id: TsStringLikeNode): boolean {
     return false;
   }
   const member = pa.name.text;
-  if (member === "argv" || member === "env") return isUnassignedPropertyRead(pa);
+  if (member === "argv") return isAllowedProcessArgvRead(pa);
+  if (member === "env") return isAllowedProcessEnvRead(pa);
   if (member === "exit") return isDirectOneArgCall(pa);
   if (member !== "stdout") return false;
   const pa2 = pa.parent;

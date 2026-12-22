@@ -1501,3 +1501,152 @@ test("LB-10: Integration Checklist Row 4 genuinely schedules 1500ms active-defer
     (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = origClearTimeout;
   }
 });
+
+function installManual1500PollHook() {
+  let pollFn: (() => void) | null = null;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void, ms?: number) => {
+    if (ms === 1_500) {
+      pollFn = fn;
+      return 999_101 as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origSetTimeout(fn, ms);
+  }) as typeof setTimeout;
+  (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    if ((id as unknown as number) === 999_101) {
+      pollFn = null;
+      return;
+    }
+    origClearTimeout(id);
+  }) as typeof clearTimeout;
+  return {
+    firePoll() {
+      assert.ok(pollFn, "expected active 1500ms poll timer");
+      pollFn();
+    },
+    restore() {
+      (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout;
+      (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = origClearTimeout;
+    },
+  };
+}
+
+test("R2-08(a) & (b): GraduateModal and CatalogRow suppress stale schedule/cancel rejections and stale modal cancel resolutions after 1.5s polling switches intent ID", async () => {
+  resetHarness();
+  let curIntentId: string | null = "intent-a";
+  let curTarget = "target-a";
+  const poll = installManual1500PollHook();
+  try {
+    rpcHandlers["try.catalog.query"] = () =>
+      makeDeferredLocalCatalog({ status: curIntentId ? "armed" : null, intentId: curIntentId ?? "none", targetName: curTarget });
+    let rejectStaleSchedule!: (e: Error) => void;
+    rpcHandlers["try.lifecycle.graduate.schedule"] = () => new Promise((_, rej) => { rejectStaleSchedule = rej; });
+    const cancelDeferreds: Array<{ id: string; resolve: (v: unknown) => void; reject: (e: Error) => void }> = [];
+    rpcHandlers["try.lifecycle.graduate.cancel"] = input =>
+      new Promise((resolve, reject) => {
+        cancelDeferreds.push({ id: String(input.expectedIntentId), resolve, reject });
+      });
+
+    const screen = mount(TryScreen, baseProps());
+    await screen.settle();
+    (screen.find("Pressable", "🎓 Graduate").onPress as () => void)();
+    screen.render();
+    (screen.find("Pressable", "⏳ Graduate when idle").onPress as () => void)();
+
+    curIntentId = "intent-c";
+    curTarget = "target-c";
+    poll.firePoll();
+    await screen.settle();
+    toastLog.length = 0;
+    rejectStaleSchedule(new Error("[ERR_CONCURRENT_HOST_CHANGE] stale schedule A"));
+    await screen.settle();
+    assert.equal(toastLog.length, 0, "R2-08(a): stale schedule rejection must NOT emit error toast on intent-c");
+
+    // Modal cancel in-flight while polling switches intent-c -> intent-d (stale resolution) and intent-d -> intent-e (stale rejection)!
+    (screen.find("Pressable", "Cancel schedule").onPress as () => void)();
+    curIntentId = "intent-d";
+    curTarget = "target-d";
+    poll.firePoll();
+    await screen.settle();
+    toastLog.length = 0;
+    cancelDeferreds.shift()!.resolve({ canceled: true, sourcePath: "/local/shared-app" });
+    await screen.settle();
+    assert.equal(toastLog.length, 0, "R2-08(b): stale modal cancel resolution must NOT emit toast");
+
+    (screen.find("Pressable", "Cancel schedule").onPress as () => void)();
+    curIntentId = "intent-e";
+    curTarget = "target-e";
+    poll.firePoll();
+    await screen.settle();
+    toastLog.length = 0;
+    cancelDeferreds.shift()!.reject(new Error("[ERR_CONCURRENT_HOST_CHANGE] stale modal cancel D"));
+    await screen.settle();
+    assert.equal(toastLog.length, 0, "R2-08(a): stale modal cancel rejection must NOT emit error toast");
+
+    // CatalogRow cancel rejection superseded by polling intent-e -> intent-f!
+    (screen.find("Modal").onOpenChange as (o: boolean) => void)(false);
+    screen.render();
+    (screen.find("Pressable", "Cancel schedule").onPress as () => void)();
+    curIntentId = "intent-f";
+    curTarget = "target-f";
+    poll.firePoll();
+    await screen.settle();
+    toastLog.length = 0;
+    cancelDeferreds.shift()!.reject(new Error("[ERR_CONCURRENT_HOST_CHANGE] stale row cancel E"));
+    await screen.settle();
+    assert.equal(toastLog.length, 0, "R2-08(a): stale CatalogRow cancel rejection must NOT emit error toast");
+    screen.unmount();
+  } finally {
+    poll.restore();
+  }
+});
+
+test("R2-08(c): in-flight 1.5s polling catalog query resolving after device switch or unmount is ignored", async () => {
+  resetHarness();
+  const poll = installManual1500PollHook();
+  try {
+    let interceptNextLocalPoll = false;
+    let resolveStaleLocalPoll!: (v: unknown) => void;
+    rpcHandlers["try.catalog.query"] = () => {
+      if (interceptNextLocalPoll) {
+        interceptNextLocalPoll = false;
+        return new Promise(r => { resolveStaleLocalPoll = r; });
+      }
+      return makeDeferredLocalCatalog({ status: "armed", intentId: "poll-c", targetName: "local-only-target" });
+    };
+
+    const screen = mount(TryScreen, baseProps());
+    await screen.settle();
+    interceptNextLocalPoll = true;
+    poll.firePoll();
+
+    // Switch target to remote Linux Box BEFORE the in-flight 1.5s local poll query resolves!
+    openDevicePicker(screen, "Target: MacBook (Default)");
+    (screen.find("Pressable", "Linux Box").onPress as () => void)();
+    screen.render();
+    await screen.settle();
+
+    resolveStaleLocalPoll(makeDeferredLocalCatalog({ status: "paused", intentId: "stale-poll", targetName: "STALE_LOCAL_POLL_PAYLOAD" }));
+    await screen.settle();
+    assert.equal(
+      screen.texts().some(t => t.includes("STALE_LOCAL_POLL_PAYLOAD")),
+      false,
+      "R2-08(c): stale local 1.5s poll resolving after device switch must NOT overwrite remote view",
+    );
+
+    // Switch back to local, start another in-flight 1.5s poll, unmount BEFORE it resolves!
+    openDevicePicker(screen, "Target: Linux Box");
+    (screen.find("Pressable", "MacBook · Default").onPress as () => void)();
+    screen.render();
+    await screen.settle();
+    interceptNextLocalPoll = true;
+    poll.firePoll();
+    screen.unmount();
+    resolveStaleLocalPoll(makeDeferredLocalCatalog({ status: "armed", intentId: "post-unmount" }));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(toastLog.length, 0);
+  } finally {
+    poll.restore();
+  }
+});

@@ -34,7 +34,7 @@ import type {
 import {
   applicableDurableEventsForIntent,
   isDurableSuppressionCommittedOnDisk,
-  matchesIncompleteCleanupRecord,
+  matchesCleanupSuppressionForIntent,
   type ManualSuppressionJournalRecord,
   type PersistedStateFile,
 } from "./deferred-graduate-store.ts";
@@ -564,24 +564,24 @@ async function handleR2RecoveryStep4(params: {
   }
 }
 
-function tryPauseIncompleteCleanupOnStartup(params: {
+async function tryHandleCleanupSuppressionOnStartup(params: {
   readonly storedIntent: PersistedDeferredIntent;
   readonly srcInfo: Awaited<ReturnType<FilesystemPort["lstatEntry"]>>;
-  readonly tgtInfo: Awaited<ReturnType<FilesystemPort["lstatEntry"]>>;
+  readonly incompleteCleanupIds: ReadonlySet<string>;
   readonly st: StartupRecoveryState;
-}): boolean {
-  const { storedIntent, srcInfo, tgtInfo, st } = params;
-  if (srcInfo === null || srcInfo.isSymlink || !srcInfo.isDirectory || tgtInfo !== null) return false;
-  const incompleteCleanupRec = st.durableManualSuppressions.find((rec) =>
-    matchesIncompleteCleanupRecord({
-      rec,
-      intentId: storedIntent.id,
-      sourcePath: storedIntent.sourcePath,
-      targetPath: storedIntent.targetPath,
-      currentSourceInfo: srcInfo,
-    }),
+}): Promise<boolean> {
+  const { storedIntent, srcInfo, incompleteCleanupIds, st } = params;
+  const matchingCleanup = st.durableManualSuppressions.filter((rec) =>
+    matchesCleanupSuppressionForIntent({ rec, storedIntent }),
   );
-  if (incompleteCleanupRec === undefined) return false;
+  if (matchingCleanup.length === 0) return false;
+  const incompleteRec = matchingCleanup.find((rec) => incompleteCleanupIds.has(rec.id));
+  if (incompleteRec === undefined) {
+    // Destructive hard_delete / trash already removed the original source inode on disk: retire intent completely!
+    for (const rec of matchingCleanup) rec.appliedToMaps = true;
+    void srcInfo;
+    return true;
+  }
   const reason = "manual cleanup did not complete; verify files on disk";
   st.intents.set(
     storedIntent.sourcePath,
@@ -600,18 +600,19 @@ function tryPauseIncompleteCleanupOnStartup(params: {
       st,
     ),
   );
-  incompleteCleanupRec.appliedToMaps = true;
+  incompleteRec.appliedToMaps = true;
   return true;
 }
 
 async function reconcileOneStoredIntentStep4(
   stored: PersistedStateFile,
   storedIntent: PersistedDeferredIntent,
+  incompleteCleanupIds: ReadonlySet<string>,
   st: StartupRecoveryState,
 ): Promise<void> {
   const srcInfo = await st.fs.lstatEntry(storedIntent.sourcePath);
   const tgtInfo = await st.fs.lstatEntry(storedIntent.targetPath);
-  if (tryPauseIncompleteCleanupOnStartup({ storedIntent, srcInfo, tgtInfo, st })) return;
+  if (await tryHandleCleanupSuppressionOnStartup({ storedIntent, srcInfo, incompleteCleanupIds, st })) return;
 
   const durableEvents = applicableDurableEventsForIntent(st.durableManualSuppressions, storedIntent.id);
   const allEvents = [...st.preReconcileManualMutations, ...durableEvents];
@@ -669,21 +670,29 @@ async function reconcileOneStoredIntentStep4(
 /** Step 4: Restore persisted intents inside FS_MOVE_FENCE_KEY with R1/R2 & durable suppressions. */
 export async function reconcileStoredIntentsStep4(stored: PersistedStateFile, st: StartupRecoveryState): Promise<void> {
   const committedSuppressions: ManualSuppressionJournalRecord[] = [];
+  const incompleteCleanupIds = new Set<string>();
   for (const rec of st.durableManualSuppressions) {
     if (await isDurableSuppressionCommittedOnDisk(st.fs, rec)) {
       committedSuppressions.push(rec);
+      if (rec.event.kind === "hard_delete" || rec.event.kind === "trash") {
+        const curInfo = await st.fs.lstatEntry(rec.event.sourcePath);
+        if (!rec.preSourceIsSymlink && isMatchingDirectory(curInfo, rec.preSourceIdentity)) {
+          incompleteCleanupIds.add(rec.id);
+        }
+      }
     }
   }
   st.durableManualSuppressions.length = 0;
   st.durableManualSuppressions.push(...committedSuppressions);
 
   for (const storedIntent of stored.intents) {
-    await reconcileOneStoredIntentStep4(stored, storedIntent, st);
+    await reconcileOneStoredIntentStep4(stored, storedIntent, incompleteCleanupIds, st);
   }
 
   for (const rec of st.durableManualSuppressions) {
+    const replayEvent = incompleteCleanupIds.has(rec.id) ? { ...rec.event, incompleteCleanup: true } : rec.event;
     applyManualMutationToMaps({
-      event: rec.event,
+      event: replayEvent,
       intents: new Map(),
       graduatedAliases: st.graduatedAliases,
       pendingRecoveryOpens: st.pendingRecoveryOpens,

@@ -47,6 +47,7 @@ import type {
 export {
   assertFinalMovePreconditionsSync,
   captureDestinationParentWitness,
+  captureDestinationParentWitnessSync,
   resolveAliasSymlinkTarget,
   verifyAliasSymlinkPointsToTarget,
   type DestinationParentWitness,
@@ -390,6 +391,7 @@ export interface ManualMutationEvent {
   readonly aliasPaths?: readonly string[];
   readonly verifiedAliases?: readonly VerifiedAliasTarget[];
   readonly incompleteCleanup?: boolean;
+  readonly oldTargetOccupied?: boolean;
 }
 
 export interface ManualMutationCommitHooks {

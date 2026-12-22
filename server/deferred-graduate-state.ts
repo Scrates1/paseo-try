@@ -127,6 +127,7 @@ export class SchedulerStateCore {
   readonly preReconcileEvents: Array<() => void> = [];
   readonly preReconcileManualMutations: ManualMutationEvent[] = [];
   readonly durableManualSuppressions: ManualSuppressionJournalRecord[] = [];
+  readonly liftedSuppressionSeqById = new Map<string, number>();
   readonly lastTerminalOutcomeBySource = new Map<string, "graduated" | "canceled">();
   readonly activeReplacementBySource = new Map<string, ActiveReplacementTransaction>();
   readonly activeClaimStateBySource = new Map<
@@ -311,9 +312,14 @@ export class SchedulerStateCore {
       await ensureSuppressionJournalLoaded(this);
       const remaining = this.durableManualSuppressions.filter((r) => !appliedIds.has(r.id));
       if (remaining.length === this.durableManualSuppressions.length) return;
-      this.durableManualSuppressions.length = 0;
-      this.durableManualSuppressions.push(...remaining);
-      await flushSuppressionJournalBestEffort(this);
+      try {
+        await writeSuppressionJournalAtomic(this.suppressionPath, remaining);
+        this.durableManualSuppressions.length = 0;
+        this.durableManualSuppressions.push(...remaining);
+        for (const id of appliedIds) this.liftedSuppressionSeqById.delete(id);
+      } catch (error) {
+        void error;
+      }
     });
   }
 
