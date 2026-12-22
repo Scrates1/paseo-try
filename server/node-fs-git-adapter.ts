@@ -1,3 +1,4 @@
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import { basename, join, sep } from "node:path";
 import { homedir } from "node:os";
@@ -43,7 +44,52 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
   async lstatEntry(path: string) {
     const stat = await ifPresent(fs.lstat(this.expand(path)));
     return stat && { isSymlink: stat.isSymbolicLink(), isDirectory: stat.isDirectory(), isFile: stat.isFile(),
-      deviceId: stat.dev, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
+      deviceId: stat.dev, ino: stat.ino, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
+  }
+
+  lstatEntrySync(path: string) {
+    try {
+      const stat = fsSync.lstatSync(this.expand(path));
+      return {
+        isSymlink: stat.isSymbolicLink(),
+        isDirectory: stat.isDirectory(),
+        isFile: stat.isFile(),
+        deviceId: stat.dev,
+        ino: stat.ino,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+      };
+    } catch (error) {
+      if (missing(error)) return null;
+      throw error;
+    }
+  }
+
+  listEntriesSync(root: string): RawDirEntry[] {
+    const expanded = this.expand(root);
+    const entries: RawDirEntry[] = [];
+    for (const name of fsSync.readdirSync(expanded)) {
+      const entryPath = posix(join(expanded, name));
+      let isSymlink = false;
+      try {
+        const leaf = fsSync.lstatSync(entryPath);
+        isSymlink = leaf.isSymbolicLink();
+        const realPath = posix(fsSync.realpathSync(entryPath));
+        const stat = isSymlink ? fsSync.statSync(realPath) : leaf;
+        entries.push({
+          name, entryPath, realPath, isDirectory: stat.isDirectory(), isSymlink, deviceId: stat.dev,
+          mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, brokenSymlink: false,
+          gitKind: null, shallowActivityMs: null, diskProbeComplete: false,
+        });
+      } catch (error) {
+        void error;
+        entries.push({
+          name, entryPath, realPath: null, isDirectory: false, isSymlink, deviceId: null,
+          mtimeMs: 0, ctimeMs: 0, brokenSymlink: true, gitKind: null, shallowActivityMs: null, diskProbeComplete: false,
+        });
+      }
+    }
+    return entries;
   }
 
   async probeShallowActivity(dir: string): Promise<ShallowActivityProbe> {
@@ -124,10 +170,20 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
   }
   async touch(path: string, ms = Date.now()) { await fs.utimes(this.expand(path), ms / 1000, ms / 1000); }
   async rename(from: string, to: string) { await fs.rename(this.expand(from), this.expand(to)); }
-  async symlink(target: string, link: string) { await fs.symlink(this.expand(target), this.expand(link)); }
+  async symlink(target: string, link: string) {
+    const expandedTarget = target === "~" || target.startsWith("~/") ? this.expand(target) : target;
+    await fs.symlink(expandedTarget, this.expand(link));
+  }
+  symlinkSync(target: string, link: string) {
+    const expandedTarget = target === "~" || target.startsWith("~/") ? this.expand(target) : target;
+    fsSync.symlinkSync(expandedTarget, this.expand(link));
+  }
   async unlink(path: string) { await fs.unlink(this.expand(path)); }
   async removeRecursive(path: string) { await fs.rm(this.expand(path), { recursive: true }); }
   async realpath(path: string) { return posix(await fs.realpath(this.expand(path))); }
+  realpathSync(path: string) { return posix(fsSync.realpathSync(this.expand(path))); }
+  async readlink(path: string) { return fs.readlink(this.expand(path)); }
+  readlinkSync(path: string) { return fsSync.readlinkSync(this.expand(path)); }
 
   async moveToTrash(path: string, trash: string) {
     await this.mkdir(trash);
@@ -203,5 +259,23 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
   }
   async moveWorktree({ mainRepoRoot, oldWorktreeDir, newWorktreeDir }: Parameters<GitPort["moveWorktree"]>[0]) {
     await git(["-C", this.expand(mainRepoRoot), "worktree", "move", "--", this.expand(oldWorktreeDir), this.expand(newWorktreeDir)]);
+  }
+  async pruneWorktrees(dir: string): Promise<void> {
+    try {
+      await git(["-C", this.expand(dir), "worktree", "prune"]);
+    } catch (error) {
+      void error;
+    }
+  }
+  async repairWorktree(input: { readonly worktreeDir: string; readonly mainRepoRoot?: string | null }): Promise<void> {
+    const wt = this.expand(input.worktreeDir);
+    if (input.mainRepoRoot) {
+      await git(["-C", this.expand(input.mainRepoRoot), "worktree", "repair", "--", wt]);
+      return;
+    }
+    const marker = await ifPresent(fs.lstat(join(wt, ".git")));
+    if (marker?.isFile()) {
+      await git(["-C", wt, "worktree", "repair"]);
+    }
   }
 }

@@ -794,6 +794,27 @@ test("other-device groups decode structured RPC wire errors with clear device at
     assert.deepEqual(remoteOpened, ["/remote/host-b/target-app"]);
     assert.deepEqual(navEvents[0], { kind: "workspace", workspaceId: "ws_host-b_open", serverId: "host-b", focusHost: true });
     screen.unmount();
+  }
+});
+
+test("other-device groups in Quick Popover decode RAW-escaped and structured RPC wire errors without blocking Go", async () => {
+  for (const locale of ["en", "zh-CN"] as const) {
+    resetHarness();
+    activeLocale = locale;
+    currentHosts = [
+      { serverId: "host-a", label: "MacBook", status: "online" },
+      { serverId: "host-b", label: "Linux Box", status: "online" },
+      { serverId: "host-c", label: "Staging Box", status: "online" },
+    ];
+    remoteClients.set("host-b", makeRemoteApi("host-b", {
+      projects: [{ projectId: "prj_b", projectRootPath: "/remote/host-b/target-app", projectDisplayName: "target-app", projectKind: "git" }],
+    }));
+    const remoteWireError = Object.assign(new Error("Request failed: [paseo-try:ERR_ACTIVE_SESSION] remote session active"), {
+      code: "handler_error",
+      requestType: "plugin.rpc.invoke.request",
+    });
+    remoteClients.set("host-c", { ...makeRemoteApi("host-c"), projects: { list() { throw remoteWireError; } } });
+    const expectedRemoteMsg = locale === "zh-CN" ? "请先结束活跃会话。" : "Finish active sessions first.";
 
     // Quick Popover also decodes RAW-escaped wire errors without spoofing i18n and keeps main target unblocked.
     rpcHandlers["try.catalog.query"] = () => Promise.reject(Object.assign(
@@ -929,10 +950,19 @@ test("explicit other-device Open and +Agent while target A is loading cancel que
   await screen.settle();
   assert.equal(rpcCalls.filter(c => c.name === "try.intent.execute").length, 0);
   screen.unmount();
+});
 
-  // 2. Quick Popover: same counterexample for both failed +Agent and successful Open on B.
+test("Quick Popover explicit other-device Open and +Agent while target A is loading cancel queued Shift+Enter without self-cancelling B", async () => {
   resetHarness();
-  failRemoteOpen = true;
+  let failRemoteOpen = true;
+  const emptyCatalog = (query: string) => ({
+    ...makeLocalCatalog(),
+    intent: { kind: "search_or_create", query, slug: query },
+    entries: [],
+    synthesizedAction: { action: "create", query, basename: `2026-12-14-${query}`, targetPath: `/local/2026-12-14-${query}` },
+    observationComplete: true,
+    rootErrors: [],
+  });
   const popOpened: { screenId: string; params?: Record<string, string> }[] = [];
   const popRemoteProjects = [
     { projectId: "prj_p1", projectRootPath: "/remote/host-b/pop-exp-1", projectDisplayName: "pop-exp-1", projectKind: "git" as const },
@@ -1079,7 +1109,9 @@ test("host removal without offline transition invalidates cache, drops stale in-
   assert.ok(screen.texts().some(t => t.includes("repo-v3-fresh")));
   assert.deepEqual(openedB, []);
   screen.unmount();
+});
 
+test("host removal without offline transition invalidates Other Devices and Quick Popover caches and drops stale replies", async () => {
   // 2. Main Screen Other Devices group: host B removed while in-flight -> re-added online -> old reply dropped, fresh renders.
   resetHarness();
   let otherCalls = 0;
@@ -1119,7 +1151,9 @@ test("host removal without offline transition invalidates cache, drops stale in-
   await otherScreen.settle();
   assert.ok(otherScreen.texts().some(t => t.includes("other-fresh")));
   otherScreen.unmount();
+});
 
+test("Quick Popover host removal without offline transition refreshes cache, drops stale reply, and clears queued Enter", async () => {
   // 3. Quick Popover: target host B removed without offline -> re-added online -> refreshes, drops stale reply, clears queued Enter.
   resetHarness();
   let popCallsB = 0;
@@ -1195,4 +1229,156 @@ test("host removal without offline transition invalidates cache, drops stale in-
   assert.deepEqual(popOpenedB, []);
   assert.equal(popScreens.length, 0);
   pop.unmount();
+});
+
+function makeDeferredLocalCatalog(options: {
+  readonly status?: string | null;
+  readonly intentId?: string;
+  readonly targetName?: string;
+  readonly pauseCode?: string | null;
+  readonly aggregateState?: string;
+} = {}) {
+  const base = makeLocalCatalog("shared-app");
+  const entry = base.entries[0]!;
+  const deferred = options.status
+    ? {
+        id: options.intentId ?? "intent-1",
+        sourcePath: "/local/shared-app",
+        targetName: options.targetName ?? "grad-app",
+        targetPath: `/code/${options.targetName ?? "grad-app"}`,
+        status: options.status,
+        blockingReasons: [],
+        pauseReason: options.pauseCode ? "paused" : null,
+        pauseCode: options.pauseCode ?? null,
+        createdAtMs: 1_000,
+        updatedAtMs: 1_500,
+        quietSinceMs: options.status === "settling" ? 1_200 : null,
+        settleMs: 15_000,
+      }
+    : null;
+  return {
+    ...base,
+    entries: [{
+      ...entry,
+      item: {
+        ...entry.item,
+        aggregateState: options.aggregateState ?? "idle",
+        deferredGraduate: deferred,
+      },
+    }],
+  };
+}
+
+test("Integration Checklist Row 1 & Row 2: GraduateModal displays existing schedule, cancels preserving multi-selection, hides committing CTAs, and guards modal/device generations", async () => {
+  resetHarness();
+  let curStatus: string | null = "settling";
+  let curIntentId = "intent-row1";
+  rpcHandlers["try.catalog.query"] = () => makeDeferredLocalCatalog({ status: curStatus, intentId: curIntentId, targetName: "grad-app" });
+  rpcHandlers["try.lifecycle.graduate.cancel"] = input => {
+    assert.equal(input.expectedIntentId, curIntentId);
+    curStatus = null;
+    return { canceled: true, sourcePath: input.sourcePath };
+  };
+  let resolveSched1!: (v: unknown) => void;
+  let schedCalls = 0;
+  rpcHandlers["try.lifecycle.graduate.schedule"] = input => {
+    schedCalls += 1;
+    if (schedCalls === 1) {
+      assert.equal(input.expectedIntentId, null);
+      return new Promise(resolve => { resolveSched1 = resolve; });
+    }
+    curStatus = "armed";
+    curIntentId = "intent-row2";
+    return Promise.resolve(makeDeferredLocalCatalog({ status: "armed", intentId: curIntentId }).entries[0]!.item.deferredGraduate);
+  };
+
+  const screen = mount(TryScreen, baseProps());
+  await screen.settle();
+
+  // Select the local row, open GraduateModal -> sees scheduled targetName, status, and Cancel schedule CTA; cancel preserves selection!
+  (screen.find("Pressable", "Select").onPress as () => void)();
+  screen.render();
+  assert.ok(screen.all("Pressable").some(p => p.accessibilityLabel === "Selected"));
+  (screen.find("Pressable", "🎓 Graduate").onPress as () => void)();
+  screen.render();
+  assert.ok(screen.texts().some(t => t.includes("grad-app")));
+  await (screen.all("Pressable").filter(p => p.accessibilityLabel === "Cancel schedule").pop()!.onPress as () => Promise<void>)();
+  await screen.settle();
+  assert.equal(rpcCalls.filter(c => c.name === "try.lifecycle.graduate.cancel").length, 1);
+  assert.ok(screen.all("Pressable").some(p => p.accessibilityLabel === "Selected"), "Row 1: canceling deferred schedule must preserve multi-selection");
+
+  // Committing state ('archiving') hides both replace and cancel CTAs inside GraduateModal!
+  curStatus = "archiving";
+  (screen.find("Modal").onOpenChange as (o: boolean) => void)(false);
+  screen.render();
+  rpcHandlers["try.catalog.query"] = () => makeDeferredLocalCatalog({ status: "archiving", intentId: "intent-arch", aggregateState: "archiving" });
+  (screen.find("TextInput", "Search or create an experiment").onChangeText as (v: string) => void)("sh");
+  screen.render();
+  await screen.settle();
+  (screen.find("Pressable", "🎓 Graduate").onPress as () => void)();
+  screen.render();
+  await screen.settle();
+  assert.equal(screen.all("Pressable").some(p => p.accessibilityLabel === "Cancel schedule"), false);
+  assert.equal(screen.all("Pressable").some(p => p.accessibilityLabel === "⏳ Graduate when idle"), false);
+  (screen.find("Modal").onOpenChange as (o: boolean) => void)(false);
+  screen.render();
+
+  // Row 2: busy local entry without schedule shows schedule CTA; stale request from closed modal 1 NEVER closes reopened modal 2!
+  rpcHandlers["try.catalog.query"] = () => makeDeferredLocalCatalog({ status: null, aggregateState: "running" });
+  (screen.find("TextInput", "Search or create an experiment").onChangeText as (v: string) => void)("shared");
+  screen.render();
+  await screen.settle();
+  (screen.find("Pressable", "🎓 Graduate").onPress as () => void)();
+  screen.render();
+  await screen.settle();
+  (screen.find("Pressable", "⏳ Graduate when idle").onPress as () => void)();
+  // Force-replace modal 1 via new host graduate command (modal 2), then resolve modal 1's stale RPC!
+  screen.unmount();
+  const screen2 = mount(TryScreen, baseProps({ params: { graduatePath: "/local/shared-app", commandNonce: "m2" } }));
+  await screen2.settle();
+  resolveSched1(makeDeferredLocalCatalog({ status: "armed", intentId: "stale" }).entries[0]!.item.deferredGraduate);
+  await screen2.settle();
+  assert.equal(screen2.all("Modal").length, 1, "Row 2: stale schedule completion from old modal instance must NOT close newer modal");
+  screen2.unmount();
+});
+
+test("Integration Checklist Row 3 & Row 4: CatalogRow cancel refreshes preserving selection, remoteOnly rows never expose local deferred RPCs, and 1.5s polling stops when local catalog disables", async () => {
+  resetHarness();
+  let curStatus: string | null = "paused";
+  let queryCount = 0;
+  rpcHandlers["try.catalog.query"] = () => {
+    queryCount += 1;
+    return makeDeferredLocalCatalog({ status: curStatus, intentId: "intent-row3", pauseCode: "ERR_MANUAL_CLEANUP_INCOMPLETE" });
+  };
+  rpcHandlers["try.lifecycle.graduate.cancel"] = input => {
+    assert.equal(input.expectedIntentId, "intent-row3");
+    curStatus = null;
+    return { canceled: true, sourcePath: input.sourcePath };
+  };
+
+  const screen = mount(TryScreen, baseProps());
+  await screen.settle();
+  assert.ok(screen.texts().some(t => t.includes("Auto-graduate paused")));
+  assert.ok(screen.texts().some(t => t.includes("Cleanup was interrupted before finishing")));
+  (screen.find("Pressable", "Select").onPress as () => void)();
+  screen.render();
+  await (screen.find("Pressable", "Cancel schedule").onPress as () => Promise<void>)();
+  await screen.settle();
+  assert.equal(rpcCalls.filter(c => c.name === "try.lifecycle.graduate.cancel").length, 1);
+  assert.ok(screen.all("Pressable").some(p => p.accessibilityLabel === "Selected"));
+
+  // Switch active target to remote host-b while local entry has active schedule: remote target rows & OtherDevicesSection NEVER expose Cancel schedule!
+  curStatus = "settling";
+  openDevicePicker(screen, "Target: MacBook (Default)");
+  (screen.find("Pressable", "Linux Box").onPress as () => void)();
+  screen.render();
+  await screen.settle();
+  assert.equal(screen.all("Pressable").some(p => p.accessibilityLabel === "Cancel schedule"), false);
+  assert.equal(screen.all("Pressable").some(p => p.accessibilityLabel === "🎓 Graduate"), false);
+
+  // Row 4: unmounting while 1.5s active-schedule polling is armed stops polling immediately with zero further queries or post-unmount updates!
+  const countBeforeUnmount = queryCount;
+  screen.unmount();
+  await new Promise(r => setTimeout(r, 40));
+  assert.equal(queryCount, countBeforeUnmount);
 });

@@ -1,0 +1,147 @@
+import {
+  isMissingPathError,
+  normalizePosix,
+  serializeIntents,
+} from "../shared/try-core/index.ts";
+import type {
+  CachedRealpathEntry,
+  KnownAgentLocation,
+  KnownWorkspaceEntry,
+} from "../shared/try-core/index.ts";
+import type { SchedulerStateCore } from "./deferred-graduate-state.ts";
+import type { PersistedStateFile } from "./deferred-graduate-store.ts";
+
+export function buildPersistedStateSnapshotFromCore(st: SchedulerStateCore): PersistedStateFile {
+  const sortedWtEntries = [...st.worktreeSourceByPath.entries()]
+    .sort((a, b) => (st.worktreeWriteSeqByKey.get(a[0]) ?? 0) - (st.worktreeWriteSeqByKey.get(b[0]) ?? 0))
+    .map(([path, sourceCheckout]) => ({ path, sourceCheckout }));
+  const persistedKnownWorkspaces: Record<string, { readonly cwd: string; readonly projectId: string }> = {};
+  for (const [wsId, info] of st.knownWorkspacePaths.entries()) {
+    persistedKnownWorkspaces[wsId] = { cwd: info.cwd, projectId: info.projectId };
+  }
+  const persistedKnownLiveAgents: Record<string, { readonly cwd: string; readonly workspaceId: string | null }> = {};
+  const persistedKnownAgentLocations: Record<string, KnownAgentLocation> = {};
+  for (const [agId, info] of st.knownAgentPaths.entries()) {
+    if (st.lineage.foreignChildIds.has(agId)) continue;
+    persistedKnownAgentLocations[agId] = { cwd: info.cwd, workspaceId: info.workspaceId, isLive: info.isLive };
+    if (info.isLive) persistedKnownLiveAgents[agId] = { cwd: info.cwd, workspaceId: info.workspaceId };
+  }
+  const cleanRecovery = [...st.pendingRecoveryOpens.values()].map((r) => ({
+    targetPath: r.targetPath,
+    graduatedFromPath: r.graduatedFromPath,
+    expectedIno: r.expectedIno,
+    expectedDeviceId: r.expectedDeviceId,
+    recordedAtMs: r.recordedAtMs,
+    ...(r.mutationSeq !== undefined ? { mutationSeq: r.mutationSeq } : {}),
+  }));
+  return {
+    version: 1,
+    mutationSeq: st.mutationSeq,
+    intents: serializeIntents(st.intents.values()),
+    pendingRecoveryOpens: cleanRecovery,
+    graduatedAliases: [...st.graduatedAliases.values()],
+    ...st.lineage.serializeLineage(),
+    retiredLiveAgentIds: [...st.retiredLiveAgentIds],
+    reopenedLiveAgentIds: [...st.reopenedLiveAgentIds],
+    persistedWorktreeSources: sortedWtEntries,
+    persistedKnownWorkspaces,
+    persistedKnownLiveAgents,
+    persistedKnownAgentLocations,
+  };
+}
+
+export function reconcileCanonicalWorktreeKeys(st: SchedulerStateCore, canonicalRealpath: string): void {
+  const matching: string[] = [];
+  for (const k of st.worktreeSourceByPath.keys()) {
+    const canon = st.fs !== undefined ? st.verifiedCanonicalWorktreePath(k) : k;
+    if (canon === canonicalRealpath) matching.push(k);
+  }
+  if (matching.length <= 1) return;
+  let winner = matching[0]!;
+  let winnerSeq = st.worktreeWriteSeqByKey.get(winner) ?? -Infinity;
+  for (let i = 1; i < matching.length; i += 1) {
+    const seq = st.worktreeWriteSeqByKey.get(matching[i]!) ?? -Infinity;
+    if (seq > winnerSeq) {
+      winner = matching[i]!;
+      winnerSeq = seq;
+    }
+  }
+  for (const k of matching) {
+    if (k === winner) continue;
+    st.worktreeSourceByPath.delete(k);
+    st.worktreeRealpathByKey.delete(k);
+    st.worktreePendingAttemptByKey.delete(k);
+  }
+}
+
+export async function lookupWorkspaceRealpathForCore(
+  st: SchedulerStateCore,
+  wsId: string,
+  options?: { readonly suppressRecompute?: boolean },
+): Promise<void> {
+  const cur = st.knownWorkspacePaths.get(wsId);
+  if (cur === undefined || st.fs === undefined) return;
+  const attemptSeq = ++st.workspaceRealpathAttemptSeq;
+  st.knownWorkspacePaths.set(wsId, { ...cur, pendingAttemptSeq: attemptSeq });
+  let nextFields: Pick<KnownWorkspaceEntry, "realCwd" | "realpathState" | "realpathPending">;
+  let cachedEntry: CachedRealpathEntry;
+  try {
+    const r = normalizePosix(await st.fs.realpath(cur.cwd));
+    nextFields = { realCwd: r, realpathState: "resolved", realpathPending: false };
+    cachedEntry = { state: "resolved", canonicalPath: r };
+  } catch (err) {
+    if (!isMissingPathError(err)) return;
+    nextFields = { realCwd: null, realpathState: "missing", realpathPending: false };
+    cachedEntry = { state: "missing" };
+  }
+  const latest = st.knownWorkspacePaths.get(wsId);
+  if (latest === undefined || latest.writeSeq !== cur.writeSeq || latest.pendingAttemptSeq !== attemptSeq) return;
+  st.knownWorkspacePaths.set(wsId, { ...latest, ...nextFields });
+  st.targetRealpathByRawPath.set(cur.cwd, cachedEntry);
+  st.basePathRealpathByRawPath.set(cur.cwd, cachedEntry);
+  if (options?.suppressRecompute !== true) {
+    st.lineageSeq += 1;
+    st.recomputeAllIntentsFromCaches();
+    st.queuePersist();
+  }
+}
+
+export async function lookupWorktreeKeyRealpathBestEffort(
+  st: SchedulerStateCore,
+  params: { readonly normPath: string; readonly normSrc: string; readonly writeSeq: number; readonly attemptSeq: number },
+): Promise<void> {
+  if (st.fs === undefined) return;
+  const { normPath, normSrc, writeSeq, attemptSeq } = params;
+  let changed = false;
+  try {
+    const realWt = normalizePosix(await st.fs.realpath(normPath));
+    if (
+      st.worktreeWriteSeqByKey.get(normPath) === writeSeq &&
+      st.worktreePendingAttemptByKey.get(normPath) === attemptSeq
+    ) {
+      st.worktreeRealpathByKey.set(normPath, { canonicalPath: realWt, writeSeq });
+      st.targetRealpathByRawPath.set(normPath, { state: "resolved", canonicalPath: realWt });
+      reconcileCanonicalWorktreeKeys(st, realWt);
+      changed = true;
+    }
+  } catch (error) {
+    if (isMissingPathError(error) && st.worktreeWriteSeqByKey.get(normPath) === writeSeq) {
+      st.targetRealpathByRawPath.set(normPath, { state: "missing" });
+    }
+  }
+  try {
+    const realSrc = normalizePosix(await st.fs.realpath(normSrc));
+    st.sourceCheckoutRealpathByRawPath.set(normSrc, { state: "resolved", canonicalPath: realSrc });
+    changed = true;
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      st.sourceCheckoutRealpathByRawPath.set(normSrc, { state: "missing" });
+      changed = true;
+    }
+  }
+  if (changed) {
+    st.lineageSeq += 1;
+    st.recomputeAllIntentsFromCaches();
+    st.queuePersist();
+  }
+}

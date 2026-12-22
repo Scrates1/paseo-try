@@ -14,7 +14,7 @@ import { useCatalog, useTryRpc, type Catalog, type CatalogReply, type Intent } f
 import { errorText, useText } from "./i18n.ts";
 
 export function SidebarHeader(props: PluginSidebarItemProps) {
-  const catalog = useCatalog("", "all", 6);
+  const catalog = useCatalog({ query: "", tierFilter: "all", limit: 6 });
   const data = catalog.status === "ready" ? catalog.data : undefined;
   const { t } = useText();
   const badge = data ? (data.idleCandidateCount ? "🧹 " + data.idleCandidateCount : t("active") + " " + data.stats.activeTryWorkspaces) : "";
@@ -80,6 +80,65 @@ function isRemotePartialCatalog(targetReady: boolean, isLocalTarget: boolean, ca
     && (!catalog.data.observationComplete || catalog.data.rootErrors.length > 0);
 }
 
+function QuickPopoverContent(props: {
+  readonly compact: boolean;
+  readonly platform: string;
+  readonly colors: PluginPopoverProps["theme"]["colors"];
+  readonly busy: boolean;
+  readonly targetUnavailable: boolean;
+  readonly query: string;
+  readonly scope: ReturnType<typeof useMultiHostCatalog>["scope"];
+  readonly remotePartial: boolean;
+  readonly catalog: CatalogReply;
+  readonly entries: NonNullable<Extract<CatalogReply, { status: "ready" }>["data"]>["entries"];
+  readonly otherGroups: ReturnType<typeof useMultiHostCatalog>["otherGroups"];
+  readonly inputRef: { current: NativeInput | null };
+  readonly webNodeRef: { readonly current: EventTarget | null };
+  readonly t: ReturnType<typeof useText>["t"];
+  readonly picker: import("react/jsx-runtime").JSX.Element | null;
+  readonly onEdit: (query: string) => void;
+  readonly onSubmitTop: (spawnAgent?: boolean) => void;
+  readonly onKeyPress: (e: InputKeyEvent, prevent: () => void) => void;
+  readonly onPress: (intent: Intent) => unknown;
+  readonly onOpenOther: (hostId: string, targetPath: string, spawnAgent: boolean) => unknown;
+}) {
+  const { colors, busy, targetUnavailable, t } = props;
+  return (
+    <View style={{ flexShrink: 1, maxHeight: 400, padding: 12, gap: 8 }}>
+      {props.picker}
+      <View style={{ ...row, flexWrap: "nowrap" }}>
+        <TextInput
+          ref={props.inputRef} autoFocus={!props.compact} value={props.query} onChangeText={props.onEdit} returnKeyType="go"
+          blurOnSubmit={props.platform === "web" ? false : undefined} submitBehavior={props.platform === "web" ? "submit" : undefined}
+          style={{ flex: 1, minHeight: 44, paddingHorizontal: 10, color: colors.foreground, backgroundColor: colors.surface1,
+            borderColor: colors.border, borderWidth: 1, borderRadius: 8 }}
+          accessibilityLabel={t("search")} placeholder={t("search")} placeholderTextColor={colors.foregroundMuted}
+          onSubmitEditing={props.platform === "ios" ? () => props.onSubmitTop(false) : undefined}
+          onKeyPress={event => { if (!props.webNodeRef.current) props.onKeyPress(event.nativeEvent, () => event.preventDefault()); }}
+        />
+        <Button colors={colors} disabled={busy || targetUnavailable} label={t("go")} onPress={() => props.onSubmitTop(false)} />
+      </View>
+      {props.scope === "registered_only" && (
+        <Text style={{ color: props.remotePartial ? colors.statusWarning : colors.foregroundMuted, fontSize: 12 }}>
+          {props.remotePartial ? `${t("ERR_OBSERVATION_INCOMPLETE")} · ${t("remoteScopeHint")}` : t("remoteScopeHint")}
+        </Text>
+      )}
+      {props.catalog.status === "error" && <Text style={{ color: colors.statusDanger }}>{errorText(props.catalog.error, t)}</Text>}
+      <ScrollView style={{ flexGrow: 0, flexShrink: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6 }}>
+        {props.entries.map(({ item }) => (
+          <Button key={item.id} colors={colors} disabled={busy || targetUnavailable} label={item.basename}
+            onPress={() => props.onPress({ action: "open", targetPath: item.realPath })} />
+        ))}
+        <View>
+          <Button colors={colors} disabled={busy || targetUnavailable} label={t("create")}
+            onPress={() => props.onPress({ action: "create", query: props.query })} />
+        </View>
+        <OtherDevicesSection groups={props.otherGroups} colors={colors} busy={busy || targetUnavailable} onOpen={props.onOpenOther} />
+      </ScrollView>
+    </View>
+  );
+}
+
 export function TryQuickPopover(props: PluginPopoverProps) {
   const [ui, setUi] = useState<PopoverState>({ query: "", targetHostId: null, localReturnSeq: 0, epoch: 0, pending: null });
   const { t } = useText(), toast = useToast(), settings = useSettings(trySettings);
@@ -99,29 +158,16 @@ export function TryQuickPopover(props: PluginPopoverProps) {
   const colors = props.theme.colors, platform = props.layout.platform;
 
   const { unsupportedHosts, contextGen, isLiveContext, executeOnHost, openOtherHost } = useHostLauncher({
-    localHostId: props.host.id,
-    targetHostId: targetHost?.serverId ?? null,
-    targetReady,
-    hosts,
-    agentProfile: settingsValues?.shiftEnterAgentProfile ?? "auto",
-    worktreeProjectId,
-    executeLocal: executeIntent,
-    submit,
+    localHostId: props.host.id, targetHostId: targetHost?.serverId ?? null, targetReady, hosts,
+    agentProfile: settingsValues?.shiftEnterAgentProfile ?? "auto", worktreeProjectId, executeLocal: executeIntent, submit,
     onWarning: message => toast.show(errorText(message, t)),
     onPendingConfirmation: () => toast.show(t("remotePendingConfirmation")),
-    onComplete: outcome => {
-      props.close();
-      props.openScreen({ screenId: "try", params: buildPopoverJumpParams(outcome) });
-    },
+    onComplete: outcome => { props.close(); props.openScreen({ screenId: "try", params: buildPopoverJumpParams(outcome) }); },
   });
 
   const expected = {
-    epoch: ui.epoch,
-    requestId: catalog.requestId,
-    status: catalog.status as CatalogReply["status"],
-    hostId: targetHost?.serverId ?? null,
-    targetReady,
-    contextGen,
+    epoch: ui.epoch, requestId: catalog.requestId, status: catalog.status as CatalogReply["status"],
+    hostId: targetHost?.serverId ?? null, targetReady, contextGen,
   };
   const { isLive: isLivePopover, supersede, supersededEpochs } = useLiveActionContext(expected, isMounted, isLiveContext);
 
@@ -137,26 +183,19 @@ export function TryQuickPopover(props: PluginPopoverProps) {
     setUi(prev => ({ ...prev, epoch: prev.epoch + 1, pending: null }));
     return openOtherHost(hostId, targetPath, spawnAgent);
   };
-  const edit = (query: string) => {
-    if (isMounted()) setUi(prev => ({ ...prev, query, epoch: prev.epoch + 1, pending: null }));
-  };
+  const edit = (query: string) => { if (isMounted()) setUi(prev => ({ ...prev, query, epoch: prev.epoch + 1, pending: null })); };
   const selectHost = (serverId: string) => {
     if (!isMounted() || busy || isSubmitting() || (targetReady && serverId === targetHost.serverId)) return;
     supersede();
     setUi(prev => ({
-      ...prev,
-      targetHostId: serverId,
+      ...prev, targetHostId: serverId,
       localReturnSeq: serverId === props.host.id ? prev.localReturnSeq + 1 : prev.localReturnSeq,
-      epoch: prev.epoch + 1,
-      pending: null,
+      epoch: prev.epoch + 1, pending: null,
     }));
   };
   const pinDefaultHost = usePinDefaultHost({
-    localHostId: props.host.id,
-    settings,
-    canAct: () => isMounted() && !busy && !isSubmitting(),
-    submit,
-    onSaved: () => toast.show(t("saved")),
+    localHostId: props.host.id, settings, canAct: () => isMounted() && !busy && !isSubmitting(),
+    submit, onSaved: () => toast.show(t("saved")),
   });
 
   function submitTop(spawnAgent = false) {
@@ -179,57 +218,24 @@ export function TryQuickPopover(props: PluginPopoverProps) {
   const webNode = useWebInputKeydown(platform, input, keyPress);
 
   usePendingSubmitEffect({
-    pending: ui.pending,
-    catalog,
-    targetHostId: targetHost?.serverId ?? null,
-    targetReady,
-    contextGen,
-    epoch: ui.epoch,
-    blocked: busy || isSubmitting() || !targetReady,
-    supersededEpochs,
+    pending: ui.pending, catalog, targetHostId: targetHost?.serverId ?? null, targetReady, contextGen, epoch: ui.epoch,
+    blocked: busy || isSubmitting() || !targetReady, supersededEpochs,
     clearPending: pending => setUi(prev => prev.pending === pending ? { ...prev, pending: null } : prev),
     resolveIntent: readyData => topIntent(readyData, ui.query, isLocalTarget),
     onExecute: (intent, spawnAgent) => { if (targetHost) void executeOnHost(targetHost, intent, spawnAgent || undefined); },
   });
 
-  const entries = targetReady && catalog.status === "ready" ? catalog.data.entries : [];
-  const remotePartial = isRemotePartialCatalog(targetReady, isLocalTarget, catalog);
-  const targetUnavailable = !targetReady;
   return (
-    <View style={{ flexShrink: 1, maxHeight: 400, padding: 12, gap: 8 }}>
-      <DevicePicker hosts={hosts} targetHost={targetHost} targetStatus={target.status} targetReasonDetail={target.reasonDetail}
+    <QuickPopoverContent
+      compact={props.layout.compact} platform={platform} colors={colors} busy={busy} targetUnavailable={!targetReady}
+      query={ui.query} scope={scope} remotePartial={isRemotePartialCatalog(targetReady, isLocalTarget, catalog)}
+      catalog={catalog} entries={targetReady && catalog.status === "ready" ? catalog.data.entries : []}
+      otherGroups={otherGroups} inputRef={input} webNodeRef={webNode} t={t}
+      picker={<DevicePicker hosts={hosts} targetHost={targetHost} targetStatus={target.status} targetReasonDetail={target.reasonDetail}
         defaultHostId={target.effectiveDefaultHostId} unsupportedHostIds={new Set(unsupportedHosts)} colors={colors} compact
         presentation="inline" disabled={busy} onSelectHost={selectHost}
-        onPinDefault={settings.status === "ready" ? pinDefaultHost : undefined} />
-      <View style={{ ...row, flexWrap: "nowrap" }}>
-        <TextInput ref={input} autoFocus={!props.layout.compact} value={ui.query} onChangeText={edit} returnKeyType="go"
-          blurOnSubmit={platform === "web" ? false : undefined} submitBehavior={platform === "web" ? "submit" : undefined}
-          style={{ flex: 1, minHeight: 44, paddingHorizontal: 10, color: colors.foreground, backgroundColor: colors.surface1,
-            borderColor: colors.border, borderWidth: 1, borderRadius: 8 }}
-          accessibilityLabel={t("search")} placeholder={t("search")} placeholderTextColor={colors.foregroundMuted}
-          onSubmitEditing={platform === "ios" ? () => submitTop(false) : undefined}
-          onKeyPress={event => { if (!webNode.current) keyPress(event.nativeEvent, () => event.preventDefault()); }} />
-        <Button colors={colors} disabled={busy || targetUnavailable} label={t("go")} onPress={() => submitTop(false)} />
-      </View>
-      {scope === "registered_only" && (
-        <Text style={{ color: remotePartial ? colors.statusWarning : colors.foregroundMuted, fontSize: 12 }}>
-          {remotePartial ? `${t("ERR_OBSERVATION_INCOMPLETE")} · ${t("remoteScopeHint")}` : t("remoteScopeHint")}
-        </Text>
-      )}
-      {catalog.status === "error" && <Text style={{ color: colors.statusDanger }}>{errorText(catalog.error, t)}</Text>}
-      <ScrollView style={{ flexGrow: 0, flexShrink: 1 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6 }}>
-        {entries.map(({ item }) => (
-          <Button key={item.id} colors={colors} disabled={busy || targetUnavailable} label={item.basename}
-            onPress={() => press({ action: "open", targetPath: item.realPath })} />
-        ))}
-        <View>
-          <Button colors={colors} disabled={busy || targetUnavailable} label={t("create")}
-            onPress={() => press({ action: "create", query: ui.query })} />
-        </View>
-        <OtherDevicesSection groups={otherGroups} colors={colors} busy={busy || targetUnavailable} onOpen={(hostId, targetPath, spawnAgent) => {
-          void openOther(hostId, targetPath, spawnAgent);
-        }} />
-      </ScrollView>
-    </View>
+        onPinDefault={settings.status === "ready" ? pinDefaultHost : undefined} />}
+      onEdit={edit} onSubmitTop={submitTop} onKeyPress={keyPress} onPress={press} onOpenOther={openOther}
+    />
   );
 }

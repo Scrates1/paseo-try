@@ -38,26 +38,27 @@ function extractSpecifiers(source: string): string[] {
 
 const BUILTIN_SET = new Set(builtinModules.map((m) => m.replace(/^node:/, "")));
 
+function classifySpecifierViolation(spec: string, fileLabel: string): string | null {
+  const bare = spec.replace(/^node:/, "").split("/")[0] ?? spec;
+  if (spec.startsWith("node:") || isBuiltin(spec) || BUILTIN_SET.has(bare)) {
+    return `${fileLabel}: builtin import ${spec}`;
+  }
+  if (spec.startsWith("@getpaseo")) return `${fileLabel}: Paseo SDK import ${spec}`;
+  if (/^react(?:$|[-/])/.test(spec)) return `${fileLabel}: React import ${spec}`;
+  if (!spec.startsWith("./")) return `${fileLabel}: non-local import ${spec}`;
+  if (spec.split("/").includes("..")) return `${fileLabel}: parent traversal import ${spec}`;
+  if (!spec.endsWith(".ts")) return `${fileLabel}: import without .ts extension ${spec}`;
+  return null;
+}
+
 /** Returns every purity violation of one core source file. */
 export function purityViolations(source: string, fileLabel: string): string[] {
   const violations: string[] = [];
   if (/\/\/\/\s*<reference/.test(source)) violations.push(`${fileLabel}: triple-slash reference`);
   if (/\brequire\s*\(/.test(source)) violations.push(`${fileLabel}: require() call`);
   for (const spec of extractSpecifiers(source)) {
-    const bare = spec.replace(/^node:/, "").split("/")[0] ?? spec;
-    if (spec.startsWith("node:") || isBuiltin(spec) || BUILTIN_SET.has(bare)) {
-      violations.push(`${fileLabel}: builtin import ${spec}`);
-    } else if (spec.startsWith("@getpaseo")) {
-      violations.push(`${fileLabel}: Paseo SDK import ${spec}`);
-    } else if (/^react(?:$|[-/])/.test(spec)) {
-      violations.push(`${fileLabel}: React import ${spec}`);
-    } else if (!spec.startsWith("./")) {
-      violations.push(`${fileLabel}: non-local import ${spec}`);
-    } else if (spec.split("/").includes("..")) {
-      violations.push(`${fileLabel}: parent traversal import ${spec}`);
-    } else if (!spec.endsWith(".ts")) {
-      violations.push(`${fileLabel}: import without .ts extension ${spec}`);
-    }
+    const issue = classifySpecifierViolation(spec, fileLabel);
+    if (issue !== null) violations.push(issue);
   }
   return violations;
 }

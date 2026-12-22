@@ -5,10 +5,13 @@ import { Button, row } from "./controls.tsx";
 import { CleanupModal } from "./cleanup-modal.tsx";
 import { GraduateModal } from "./graduate-modal.tsx";
 import { useText } from "./i18n.ts";
-import type { Item } from "./use-try-rpc.ts";
+import type { Catalog, Item } from "./use-try-rpc.ts";
 
 export interface TryModalsProps {
   readonly screen: PluginScreenProps;
+  readonly entries: Catalog["entries"];
+  readonly isLocalTarget: boolean;
+  readonly isLiveGraduateModal: () => boolean;
   readonly settingsStatus: "loading" | "error" | "invalid" | "ready";
   readonly settingsError: string | null;
   readonly codeRoot: string | null;
@@ -35,6 +38,7 @@ export interface TryModalsProps {
   readonly closeRename: () => void;
   readonly cancelLoadingOverlay: () => void;
   readonly onRefreshAfterMove: (path: string) => void;
+  readonly onRefreshPreservingSelection: () => void;
   readonly onRefreshAfterCleanup: (paths: string[]) => void;
   readonly onChangeRename: (name: string) => void;
   readonly onSaveRename: () => void;
@@ -50,14 +54,17 @@ export function TryModals(props: TryModalsProps) {
 
   return (
     <View>
-      {props.graduatePath && ready ? (
+      {props.isLocalTarget && props.graduatePath && ready ? (
         <GraduateModal
           key={`${props.expectedGradId}\n${props.graduatePath}`}
           screen={props.screen}
           sourcePath={props.graduatePath}
           codeRoot={props.codeRoot}
+          entries={props.entries}
+          isLiveModal={props.isLiveGraduateModal}
           close={props.closeGraduate}
           refresh={props.onRefreshAfterMove}
+          refreshPreservingSelection={props.onRefreshPreservingSelection}
         />
       ) : null}
       {props.cleanItems.length && ready ? (

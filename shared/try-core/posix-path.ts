@@ -138,6 +138,109 @@ export function isSameOrSubpath(parent: string, child: string): boolean {
 }
 
 /**
+ * Normalizes an observed host/filesystem absolute path (POSIX `/` or Windows `C:/`),
+ * rejecting non-strings, NUL bytes, and non-absolute paths while allowing legal
+ * POSIX filename characters (whitespace, backslashes, tabs).
+ */
+export function normalizeObservedPath(raw: unknown): string | null {
+  if (typeof raw !== "string" || raw.includes("\u0000") || !isAbsolutePosix(raw)) return null;
+  return normalizePosix(raw);
+}
+
+/**
+ * Observed-path containment check (for observed host/filesystem paths; never sandbox validation).
+ * Rejects only NUL bytes and non-absolute paths so legal POSIX characters like `\t` still match
+ * strictly on `/` segment boundaries within the same root dialect/drive.
+ */
+export function isObservedSameOrSubpath(parent: string, child: string): boolean {
+  if (parent.includes("\u0000") || child.includes("\u0000")) return false;
+  if (!isAbsolutePosix(parent) || !isAbsolutePosix(child)) return false;
+  const p = normalizePosix(parent);
+  const c = normalizePosix(child);
+  if (p === c) return true;
+  if (p === "/") return c.startsWith("/");
+  if (WINDOWS_DRIVE_ROOT_RE.test(p)) return c.startsWith(p);
+  return c.startsWith(`${p}/`);
+}
+
+/**
+ * Observed-path bidirectional overlap check on `/` segment boundaries.
+ * Rejects NUL bytes and non-absolute paths; roots (`/` or `C:/`) overlap only themselves (`na === nb`).
+ */
+export function observedPathsOverlap(a: string, b: string): boolean {
+  if (a.includes("\u0000") || b.includes("\u0000")) return false;
+  if (!isAbsolutePosix(a) || !isAbsolutePosix(b)) return false;
+  const na = normalizePosix(a);
+  const nb = normalizePosix(b);
+  if (na === nb) return true;
+  if (isFilesystemRoot(na) || isFilesystemRoot(nb)) return false;
+  return nb.startsWith(`${na}/`) || na.startsWith(`${nb}/`);
+}
+
+export interface DialectWalkStep {
+  readonly nextRoot: string;
+  readonly segments: readonly string[];
+}
+
+function splitNonDotSegments(raw: string): string[] {
+  return raw.split("/").filter((s) => s.length > 0 && s !== ".");
+}
+
+function parseWindowsSymlinkStep(normDir: string, linkTarget: string): DialectWalkStep | null {
+  if (isWindowsDriveAbsolute(linkTarget)) {
+    const drive = linkTarget[0]!.toUpperCase();
+    return { nextRoot: `${drive}:/`, segments: splitNonDotSegments(linkTarget.slice(2).replace(/\\/g, "/")) };
+  }
+  if (linkTarget.startsWith("//") || linkTarget.startsWith("\\\\")) return null;
+  if (linkTarget.startsWith("/") || linkTarget.startsWith("\\")) {
+    const currentDrive = normDir[0]!.toUpperCase();
+    return { nextRoot: `${currentDrive}:/`, segments: splitNonDotSegments(linkTarget.replace(/\\/g, "/")) };
+  }
+  return { nextRoot: normDir, segments: splitNonDotSegments(linkTarget.replace(/\\/g, "/")) };
+}
+
+/**
+ * Parses a symlink target or absolute path into a walk root and raw segments
+ * strictly according to `containingDir`'s filesystem dialect (`/` vs `C:/`).
+ */
+export function parseDialectSymlinkStep(containingDir: string, linkTarget: string): DialectWalkStep | null {
+  if (linkTarget.length === 0 || linkTarget.includes("\u0000") || !isAbsolutePosix(containingDir)) return null;
+  const normDir = normalizePosix(containingDir);
+  if (isWindowsDriveAbsolute(normDir)) return parseWindowsSymlinkStep(normDir, linkTarget);
+  if (linkTarget.startsWith("/")) return { nextRoot: "/", segments: splitNonDotSegments(linkTarget) };
+  return { nextRoot: normDir, segments: splitNonDotSegments(linkTarget) };
+}
+
+/**
+ * Parses an absolute POSIX or Windows-drive path into an initial walk root and segment queue,
+ * preserving raw backslashes on POSIX `/` paths.
+ */
+export function parseDialectInitialWalk(rawPath: string): DialectWalkStep | null {
+  if (rawPath.length === 0 || rawPath.includes("\u0000") || !isAbsolutePosix(rawPath)) return null;
+  if (isWindowsDriveAbsolute(rawPath)) return parseWindowsSymlinkStep("C:/", rawPath);
+  return { nextRoot: "/", segments: splitNonDotSegments(rawPath) };
+}
+
+/** Joins a single segment onto an already-normalized walk directory (`/` or `C:/` or `/a/b`). */
+export function joinDialectWalkSegment(walkDir: string, segment: string): string {
+  return isFilesystemRoot(walkDir) ? `${walkDir}${segment}` : `${walkDir}/${segment}`;
+}
+
+/**
+ * Syntactically resolves `linkTarget` relative to `containingDir` using `containingDir`'s
+ * filesystem dialect (`/` vs `C:/`), preserving raw POSIX backslashes on `/` paths.
+ */
+export function resolveDialectSymlinkTarget(containingDir: string, linkTarget: string): string | null {
+  const step = parseDialectSymlinkStep(containingDir, linkTarget);
+  if (step === null) return null;
+  let cur = step.nextRoot;
+  for (const seg of step.segments) {
+    cur = seg === ".." ? dirnamePosix(cur) : joinDialectWalkSegment(cur, seg);
+  }
+  return cur;
+}
+
+/**
  * Validates a single directory entry name (never a path):
  * non-empty, at most 255 bytes-ish characters, no `/` or `\`, not `.`/`..`,
  * and no NUL/control characters.

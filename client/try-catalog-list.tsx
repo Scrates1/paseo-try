@@ -31,6 +31,8 @@ export interface TryCatalogListProps {
   readonly onToggleMark: (item: Item) => void;
   readonly onOpenOther: (hostId: string, targetPath: string, spawnAgent: boolean) => void;
   readonly onWorktreeOther: (hostId: string, repoName: string) => void;
+  readonly isLiveLocalContext?: () => boolean;
+  readonly onRefreshPreservingSelection?: () => void;
 }
 
 function formatActionLabel(
@@ -76,6 +78,8 @@ export function TryCatalogList(props: TryCatalogListProps) {
             rename={() => props.onRename(item)}
             cleanup={() => props.onCleanup(item)}
             mark={() => props.onToggleMark(item)}
+            canCommit={props.isLiveLocalContext}
+            refresh={props.onRefreshPreservingSelection}
           />
         </View>
       ))}

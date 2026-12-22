@@ -149,33 +149,20 @@ function pruneCacheHosts(
  * and forces a fresh fetch when it returns online. When the target host is remote, the local host
  * remains enabled and appears in `otherGroups` for explicit-only open.
  */
-export function useMultiHostCatalog(input: MultiHostCatalogInput): MultiHostCatalogState {
-  const { hosts, targetHost, targetReady = targetHost !== null && (targetHost.isLocal || targetHost.status === "online"), query, tier, limit, revision, localRevisionOffset = 0, includeOtherHosts = true } = input;
-  const otherOnlineHosts = includeOtherHosts && targetHost !== null
-    ? hosts.filter(host => host.serverId !== targetHost.serverId && (host.isLocal || host.status === "online"))
-    : [];
-  const localCatalog = useCatalog(
-    query,
-    tier,
-    limit,
-    revision + localRevisionOffset,
-    targetHost !== null && ((targetReady && targetHost.isLocal) || otherOnlineHosts.some(host => host.isLocal)),
-  );
-
+function useRemoteSnapshotCache(params: {
+  readonly hosts: readonly DeviceHost[];
+  readonly targetHost: DeviceHost | null;
+  readonly targetReady: boolean;
+  readonly otherOnlineHosts: readonly DeviceHost[];
+  readonly revision: number;
+}) {
+  const { hosts, targetHost, targetReady, otherOnlineHosts, revision } = params;
   const prevOnlineRef = useRef(new Map<string, boolean>());
   const reconnectGenRef = useRef(new Map<string, number>());
   const hostTransitions = computeCatalogHostTransitions(prevOnlineRef.current, reconnectGenRef.current, hosts);
   const targetReconnectGen = targetHost && !targetHost.isLocal
     ? (hostTransitions.nextGen.get(targetHost.serverId) ?? 0)
     : 0;
-
-  const reqKey = JSON.stringify([targetHost?.serverId ?? null, targetReady, targetReconnectGen, query, tier, limit, revision]);
-  const [req, setReq] = useState({ key: reqKey, id: 1 });
-  const sameReq = req.key === reqKey;
-  const remoteRequestId = sameReq ? req.id : req.id + 1;
-  useLayoutEffect(() => {
-    if (!sameReq) setReq(prev => prev.key === reqKey ? prev : { key: reqKey, id: prev.id + 1 });
-  });
 
   const mountedRef = useRef(true);
   useLayoutEffect(() => {
@@ -220,16 +207,12 @@ export function useMultiHostCatalog(input: MultiHostCatalogInput): MultiHostCata
     for (const part of loadSignature.split("\n")) {
       const sep = part.lastIndexOf("@");
       if (sep <= 0) continue;
-      const serverId = part.slice(0, sep);
-      const cacheKey = part.slice(sep + 1);
-      if (cacheRef.current[serverId]?.cacheKey === cacheKey) continue;
-      if (inFlightRef.current.get(serverId)?.cacheKey === cacheKey) continue;
-
+      const serverId = part.slice(0, sep), cacheKey = part.slice(sep + 1);
+      if (cacheRef.current[serverId]?.cacheKey === cacheKey || inFlightRef.current.get(serverId)?.cacheKey === cacheKey) continue;
       const token = ++tokenSeqRef.current;
       activeTokenRef.current.set(serverId, token);
       inFlightRef.current.set(serverId, { cacheKey, token });
-
-      const load = async () => {
+      void (async () => {
         try {
           const snapshot = await fetchRemoteHostSnapshot(serverId, borrowRemoteClient(serverId));
           if (!mountedRef.current || activeTokenRef.current.get(serverId) !== token) return;
@@ -244,10 +227,36 @@ export function useMultiHostCatalog(input: MultiHostCatalogInput): MultiHostCata
         } finally {
           if (inFlightRef.current.get(serverId)?.token === token) inFlightRef.current.delete(serverId);
         }
-      };
-      void load();
+      })();
     }
   }, [loadSignature]);
+
+  return { cache, targetReconnectGen, cacheKeyFor };
+}
+
+export function useMultiHostCatalog(input: MultiHostCatalogInput): MultiHostCatalogState {
+  const { hosts, targetHost, targetReady = targetHost !== null && (targetHost.isLocal || targetHost.status === "online"), query, tier, limit, revision, localRevisionOffset = 0, includeOtherHosts = true } = input;
+  const otherOnlineHosts = includeOtherHosts && targetHost !== null
+    ? hosts.filter(host => host.serverId !== targetHost.serverId && (host.isLocal || host.status === "online"))
+    : [];
+  const localCatalog = useCatalog({
+    query,
+    tierFilter: tier,
+    limit,
+    revision: revision + localRevisionOffset,
+    enabled: targetHost !== null && ((targetReady && targetHost.isLocal) || otherOnlineHosts.some(host => host.isLocal)),
+  });
+  const { cache, targetReconnectGen, cacheKeyFor } = useRemoteSnapshotCache({
+    hosts, targetHost, targetReady, otherOnlineHosts, revision,
+  });
+
+  const reqKey = JSON.stringify([targetHost?.serverId ?? null, targetReady, targetReconnectGen, query, tier, limit, revision]);
+  const [req, setReq] = useState({ key: reqKey, id: 1 });
+  const sameReq = req.key === reqKey;
+  const remoteRequestId = sameReq ? req.id : req.id + 1;
+  useLayoutEffect(() => {
+    if (!sameReq) setReq(prev => prev.key === reqKey ? prev : { key: reqKey, id: prev.id + 1 });
+  });
 
   const resolved = targetHost === null
     ? { targetCatalog: { status: "loading" as const, requestId: remoteRequestId }, worktreeProjectId: null }
@@ -265,15 +274,7 @@ export function useMultiHostCatalog(input: MultiHostCatalogInput): MultiHostCata
 
   const cap = Math.min(limit, 20);
   const otherGroups: OtherHostGroup[] = otherOnlineHosts.map(host =>
-    buildOtherHostGroup({
-      host,
-      localCatalog,
-      cache,
-      expectedKey: cacheKeyFor(host.serverId),
-      query,
-      tier,
-      cap,
-    }),
+    buildOtherHostGroup({ host, localCatalog, cache, expectedKey: cacheKeyFor(host.serverId), query, tier, cap }),
   );
 
   return {

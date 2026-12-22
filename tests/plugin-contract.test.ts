@@ -16,23 +16,30 @@ const { PaseoDaemonHostAdapter } = await import("../server/paseo-host-adapter.ts
 const { trySettings } = await import("../shared/settings.ts");
 const rpc = await import("../shared/contracts.ts");
 const modules = join(runtimeApp, "node_modules");
+const { pluginHookRegistry } = await import(join(modules, "@getpaseo/plugin/dist/server/lifecycle.js")) as {
+  pluginHookRegistry: Record<string, { waits: boolean }>;
+};
+const { validateBeforeResult } = await import(join(modules, "@getpaseo/server/dist/server/server/plugins/lifecycle/index.js")) as {
+  validateBeforeResult(name: string, input: unknown, output: unknown): Promise<Record<string, unknown>>;
+};
+const SUPPORTS_V20_HOOKS = Object.hasOwn(pluginHookRegistry, "terminal.create.before");
 const old = "2000-01-01T00:00:00Z";
 const done = { hasMore: false, nextCursor: null };
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 async function fixture(testCase: (root: string) => Promise<void>) {
   const root = await fs.mkdtemp(join(tmpdir(), "paseo-try-test-"));
-  try { await testCase(root); } finally { await fs.rm(root, { recursive: true, force: true }); }
+  try { await testCase(root); } finally { await fs.rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 25 }); }
 }
 function workspace(cwd: string) {
   return { id: "ws", projectId: "p", projectRootPath: cwd, workspaceDirectory: cwd, name: "ws",
     workspaceKind: "directory" as const, status: "done" as const, archivingAt: null, activityAt: old, statusEnteredAt: old, scripts: [] };
 }
 type Api = PaseoRuntimeApi;
-function harness(root: string, intervalMs?: number, setup = contribute) {
+function harness(root: string, intervalMs?: number, setup = contribute, extraOptions: { deferredPollIntervalMs?: number; deferredSettleMs?: number } = {}) {
   const triesRoot = join(root, "tries"), codeRoot = join(root, "code"), trashRoot = join(root, "trash");
   const values = trySettings.schema.parse({ triesRoot, codeRoot, trashRoot, extraCodeRoots: [], autoGitInit: false });
   const calls: string[] = [];
-  const hooks = new Map<string, (payload: unknown, ctx: { paseo: Api; signal: AbortSignal }) => Promise<unknown>>();
+  const hooks = new Map<string, (payload: unknown, ctx: { paseo: Api; signal: AbortSignal }) => unknown>();
   const handlers = new Map<string, (value: unknown) => Promise<unknown>>();
   let observations = 0;
   const api: Api = {
@@ -59,28 +66,44 @@ function harness(root: string, intervalMs?: number, setup = contribute) {
       settingsIds.push(def.id);
       return { read: async () => { beforeSettingsRead?.(); return { status: "ready", values: def.schema.parse(values) }; } };
     },
-    addHook(name, fn) { hooks.set(name, fn); return () => { hooks.delete(name); }; },
+    addHook(name, fn) {
+      if (!Object.hasOwn(pluginHookRegistry, name)) throw new Error("Unknown lifecycle hook: " + name);
+      hooks.set(name, fn);
+      return () => { hooks.delete(name); };
+    },
     handle(contract, fn) { handlers.set(contract.name, async value => contract.output.parse(await fn(contract.input.parse(value), { paseo: api }))); },
   };
-  const close = setup(server, { home: root, paseoHome: root, paseoBin: join(root, "mock-cli"), intervalMs,
+  const close = setup(server, { home: root, paseoHome: root, paseoBin: join(root, "mock-cli"), intervalMs, ...extraOptions,
     runCli: async (_bin, args) => { calls.push(args.join(" ")); } });
-  function hook(name: string, signal = AbortSignal.timeout(1000)) {
+  function hook(name: string, signal = AbortSignal.timeout(1000), payload: unknown = {}) {
     const handler = hooks.get(name);
-    assert.ok(handler);
-    return handler({}, { paseo: api, signal });
+    assert.ok(handler, `missing hook ${name}`);
+    return Promise.resolve(handler(structuredClone(payload), { paseo: api, signal }));
+  }
+  async function beforeHook<T extends Record<string, unknown>>(name: string, request: T, signal = AbortSignal.timeout(1000)): Promise<T> {
+    const handler = hooks.get(name);
+    assert.ok(handler, `missing before hook ${name}`);
+    const input = structuredClone(request);
+    const out = await handler({ request: structuredClone(input) }, { paseo: api, signal });
+    if (out === undefined) return input;
+    return (await validateBeforeResult(name, input, structuredClone(out))) as T;
   }
   async function invoke<T>(contract: { name: string; output: { parse(value: unknown): T } }, input: unknown): Promise<T> {
     const handler = handlers.get(contract.name);
     assert.ok(handler);
     return contract.output.parse(await handler(input));
   }
-  return { invoke, api, calls, close, hook, hooks, handlers, settingsIds, root, triesRoot, codeRoot, trashRoot, values,
+  return { invoke, api, calls, close, hook, beforeHook, hooks, handlers, settingsIds, root, triesRoot, codeRoot, trashRoot, values,
     observations: () => observations, setBeforeSettingsRead(fn?: () => void) { beforeSettingsRead = fn; } };
 }
 type Harness = ReturnType<typeof harness>;
-async function plugin(testCase: (h: Harness) => Promise<void>, intervalMs?: number) {
+async function plugin(
+  testCase: (h: Harness) => Promise<void>,
+  intervalMs?: number,
+  extraOptions?: { deferredPollIntervalMs?: number; deferredSettleMs?: number },
+) {
   await fixture(async root => {
-    const h = harness(root, intervalMs);
+    const h = harness(root, intervalMs, contribute, extraOptions);
     try {
       await Promise.all([fs.mkdir(h.triesRoot), fs.mkdir(h.codeRoot), fs.writeFile(join(root, "server-id"), "daemon\n")]);
       await testCase(h);
@@ -106,7 +129,7 @@ test("settings enforce defaults, cleanup choices and integral idle thresholds", 
   assert.throws(() => trySettings.schema.parse({ cleanupDefaultMode: "hard_delete" }));
   assert.throws(() => rpc.tryExecuteIntentRpc.input.parse({ action: "checkout_pr", remoteUrl: "x", prNumber: -1 }));
 }));
-test("catalog previews and six registered RPCs round-trip through their actual Zod contracts", () => plugin(async h => {
+test("catalog previews and eight registered RPCs round-trip through their actual Zod contracts", () => plugin(async h => {
   const preview = async (query: string) => (await h.invoke(rpc.tryCatalogQueryRpc, { query })).synthesizedAction;
   const create = await preview("demo");
   assert.ok(create?.action === "create");
@@ -117,9 +140,19 @@ test("catalog previews and six registered RPCs round-trip through their actual Z
   const result = await h.invoke(rpc.tryExecuteIntentRpc, next);
   assert.equal(result.cwd, next.targetPath);
   assert.equal(result.createdNew, true);
+  const scheduled = await h.invoke(rpc.tryScheduleGraduateRpc, {
+    sourcePath: result.cwd, targetName: "scheduled-demo", expectedIntentId: null,
+  });
+  assert.equal(scheduled.status, "armed");
+  assert.equal(scheduled.targetName, "scheduled-demo");
+  const catalogWithSchedule = await h.invoke(rpc.tryCatalogQueryRpc, {});
+  assert.equal(catalogWithSchedule.entries[0].item.deferredGraduate?.status, "armed");
+  const canceled = await h.invoke(rpc.tryCancelGraduateRpc, { sourcePath: result.cwd, expectedIntentId: scheduled.id });
+  assert.equal(canceled.canceled, true);
   const catalog = await h.invoke(rpc.tryCatalogQueryRpc, {});
   assert.equal(catalog.stats.totalTries, 1);
   assert.equal(catalog.entries[0].item.realPath, result.cwd);
+  assert.equal(catalog.entries[0].item.deferredGraduate ?? null, null);
   assert.equal(catalog.quarantinedCount, 1);
   assert.equal((await preview("gh:example/project nick"))?.action, "clone");
   const pr = await preview("https://github.com/example/project/pull/42");
@@ -302,7 +335,7 @@ test("Shift+Enter can await the agent-create hook while holding lifecycle locks"
   await h.invoke(rpc.tryExecuteIntentRpc, { action: "open", targetPath: result.cwd, spawnAgent: true });
   assert.equal(h.calls[1], "agent auto/fallback " + result.cwd);
 }));
-test("all waiting hooks honor cancellation while an explicit cleanup owns the stow fence", () => plugin(async h => {
+test("STOW_FENCE_KEY blocks ONLY workspace.create.before and worktree.create.before while agent/teardown hooks do not deadlock", () => plugin(async h => {
   const dir = join(h.triesRoot, "stow");
   await fs.mkdir(dir);
   registered(h, dir);
@@ -318,11 +351,22 @@ test("all waiting hooks honor cancellation while an explicit cleanup owns the st
   const stow = h.invoke(rpc.tryCleanupRpc, { mode: "stow", targetPaths: [dir] });
   try {
     await Promise.race([archiving, stow.then(() => { throw new Error("Expected archive phase"); })]);
-    for (const name of ["agent.open.before", "workspace.create.before", "agent.create.before"]) {
+    for (const name of ["workspace.create.before", "worktree.create.before"]) {
       const abort = new AbortController();
       const waiting = h.hook(name, abort.signal);
       abort.abort();
       await assert.rejects(waiting);
+    }
+    // Agent/terminal/teardown hooks wait on leaf FS_MOVE_FENCE_KEY (or bypass completely), never deadlocking on STOW_FENCE_KEY.
+    await h.beforeHook("agent.create.before", { config: { provider: "codex", cwd: dir }, env: {} });
+    await h.beforeHook("agent.open.before", {
+      agentId: "ag-1", workspaceId: "ws", provider: "codex", cwd: dir,
+      reason: "resume", purpose: "history", title: null, labels: {}, tools: [], env: {}, mcpServers: {},
+    });
+    if (SUPPORTS_V20_HOOKS) {
+      await h.beforeHook("command.run.before", {
+        workspaceId: "ws", cwd: dir, purpose: "teardown", command: "echo bye", env: {},
+      });
     }
   } finally { release(); }
   assert.equal((await stow).processed[0].outcome, "stowed");
@@ -339,7 +383,6 @@ test("real Paseo compiler builds a standalone server bundle without local depend
   assert.equal(result.manifest.id, "paseo-try");
   assert.ok(result.serverBundle?.length > 0);
   const { evaluateBundle } = await import(join(modules, "@getpaseo/server/dist/server/server/plugins/bundle-evaluator.js"));
-  const { pluginHookRegistry } = await import(join(modules, "@getpaseo/plugin/dist/server/lifecycle.js"));
   const setup = evaluateBundle(result.serverBundle);
   const h = harness(root, 5, setup);
   assert.equal(typeof h.close, "function");
@@ -347,10 +390,28 @@ test("real Paseo compiler builds a standalone server bundle without local depend
     assert.deepEqual(h.settingsIds, ["try"]);
     assert.deepEqual([...h.handlers.keys()].sort(), [
       "try.catalog.query", "try.intent.execute", "try.lifecycle.cleanup", "try.lifecycle.graduate",
-      "try.lifecycle.rename", "try.sweeper.run",
+      "try.lifecycle.graduate.cancel", "try.lifecycle.graduate.schedule", "try.lifecycle.rename", "try.sweeper.run",
     ]);
-    assert.deepEqual([...h.hooks.keys()].sort(), ["agent.create.before", "agent.open.before", "workspace.create.after", "workspace.create.before"]);
-    for (const name of h.hooks.keys()) assert.equal(pluginHookRegistry[name].waits, name !== "workspace.create.after");
+    const expectedHooks = [
+      "agent.archive.after",
+      "agent.close.after",
+      "agent.create.after",
+      "agent.create.before",
+      "agent.open.before",
+      "agent.permission.after",
+      "agent.permission.before",
+      "agent.turn.after",
+      "agent.turn.before",
+      "workspace.archive.after",
+      "workspace.create.after",
+      "workspace.create.before",
+      "worktree.create.after",
+      "worktree.create.before",
+      ...(SUPPORTS_V20_HOOKS ? ["command.run.before", "terminal.create.before"] : []),
+    ].sort();
+    assert.deepEqual([...h.hooks.keys()].sort(), expectedHooks);
+    assert.equal(h.hooks.size, SUPPORTS_V20_HOOKS ? 16 : 14);
+    for (const name of h.hooks.keys()) assert.equal(Object.hasOwn(pluginHookRegistry, name), true);
     await h.hook("agent.open.before");
     for (let i = 0; h.observations() === 0 && i < 50; i++) await delay(10);
     assert.ok(h.observations() > 0);
@@ -665,13 +726,15 @@ test("RPC wire framing preserves TryCoreError identity, frozen descriptors, defe
     [rpc.tryCatalogQueryRpc.name]: {},
     [rpc.tryExecuteIntentRpc.name]: { action: "create", query: "x" },
     [rpc.tryGraduateRpc.name]: { sourcePath: src, targetName: "t" },
+    [rpc.tryScheduleGraduateRpc.name]: { sourcePath: src, targetName: "t", expectedIntentId: null },
+    [rpc.tryCancelGraduateRpc.name]: { sourcePath: src, expectedIntentId: "dg-1" },
     [rpc.tryRenameRpc.name]: { targetPath: src, newBasename: "r" },
     [rpc.tryCleanupRpc.name]: { targetPaths: [src], mode: "stow" },
     [rpc.trySweepNowRpc.name]: {},
   };
   const registeredRpcNames = [...h.handlers.keys()].sort();
   assert.deepEqual(registeredRpcNames, Object.keys(rpcFixtures).sort());
-  assert.equal(registeredRpcNames.length, 6);
+  assert.equal(registeredRpcNames.length, 8);
   for (const name of registeredRpcNames) {
     const handler = h.handlers.get(name);
     assert.ok(handler, `missing handler for ${name}`);
@@ -931,4 +994,267 @@ test("RPC wire framing isolates clones from custom or throwing Error.prepareStac
   assert.equal(throwingClone.message, "[paseo-try:ERR_ACTIVE_SESSION] busy");
   assert.equal(throwingClone.stack, "");
   assertFrozenCloneDescriptors(throwingClone);
+}));
+
+test("agent tokens (${bootUuid}:${seq}) strip universally, bind 1-to-1, and fail closed on switchAgentProvider reuse or prior-boot tokens", () => plugin(async h => {
+  const dir = join(h.triesRoot, "2026-12-14-tok");
+  await fs.mkdir(dir);
+  registered(h, dir);
+  const tokSched = await h.invoke(rpc.tryScheduleGraduateRpc, { sourcePath: dir, targetName: "tok", expectedIntentId: null });
+
+  // 1. agent.create.before mints ${bootUuid}:${seq} token and passes real Paseo validateBeforeResult.
+  const created1 = await h.beforeHook("agent.create.before", {
+    config: { provider: "codex", cwd: dir },
+    env: { EXISTING: "1" },
+  });
+  const token1 = (created1.env as Record<string, string>).PASEO_TRY_CREATE_SEQ;
+  assert.match(token1, /^[0-9a-f-]{36}:1$/i);
+  assert.equal((created1.env as Record<string, string>).EXISTING, "1");
+
+  // 2. Universal stripping of PASEO_TRY_CREATE_SEQ across all 4 reasons & both purposes (history first so it doesn't pause).
+  for (const reason of ["create", "resume", "refresh", "import"] as const) {
+    const out = await h.beforeHook("agent.open.before", {
+      agentId: "ag-hist-" + reason, workspaceId: "ws", provider: "codex", cwd: dir,
+      reason, purpose: "history", title: null, labels: {}, tools: [],
+      env: { KEEP: "yes", PASEO_TRY_CREATE_SEQ: token1 }, mcpServers: {},
+    });
+    assert.equal("PASEO_TRY_CREATE_SEQ" in (out.env as Record<string, string>), false, `must strip token on history/${reason}`);
+    assert.equal((out.env as Record<string, string>).KEEP, "yes");
+  }
+
+  // 3. Case A: matching fresh token binds 1-to-1 on interactive/create; intent stays active (not paused!).
+  const open1 = await h.beforeHook("agent.open.before", {
+    agentId: "ag-1", workspaceId: "ws", provider: "codex", cwd: dir,
+    reason: "create", purpose: "interactive", title: null, labels: {}, tools: [],
+    env: { PASEO_TRY_CREATE_SEQ: token1 }, mcpServers: {},
+  });
+  assert.equal("PASEO_TRY_CREATE_SEQ" in (open1.env as Record<string, string>), false);
+  let cat = await h.invoke(rpc.tryCatalogQueryRpc, {});
+  assert.equal(cat.entries[0].item.deferredGraduate?.status, "armed");
+
+  // 4. Case B (0.20.2 switchAgentProvider): reusing already-bound token pauses active intent fail-closed!
+  const openReuse = await h.beforeHook("agent.open.before", {
+    agentId: "ag-1-switched", workspaceId: "ws", provider: "claude", cwd: dir,
+    reason: "create", purpose: "interactive", title: null, labels: {}, tools: [],
+    env: { PASEO_TRY_CREATE_SEQ: token1 }, mcpServers: {},
+  });
+  assert.equal("PASEO_TRY_CREATE_SEQ" in (openReuse.env as Record<string, string>), false);
+  cat = await h.invoke(rpc.tryCatalogQueryRpc, {});
+  assert.equal(cat.entries[0].item.deferredGraduate?.status, "paused");
+  assert.equal(cat.entries[0].item.deferredGraduate?.pauseCode, "ERR_CONCURRENT_HOST_CHANGE");
+
+  // 5. agent.create.after clears ONLY matching boundAgentId (non-matching agent id leaves entry intact).
+  await h.hook("agent.create.after", AbortSignal.timeout(1000), { agent: { id: "ag-unrelated", cwd: dir, workspaceId: "ws" } });
+  await h.hook("agent.create.after", AbortSignal.timeout(1000), { agent: { id: "ag-1", cwd: dir, workspaceId: "ws" } });
+
+  // 6. Prior-boot token (different bootUuid after restart) strips token AND pauses re-scheduled intent fail-closed!
+  await h.invoke(rpc.tryScheduleGraduateRpc, { sourcePath: dir, targetName: "tok", expectedIntentId: tokSched.id });
+  const priorBootOut = await h.beforeHook("agent.open.before", {
+    agentId: "ag-prior", workspaceId: "ws", provider: "codex", cwd: dir,
+    reason: "create", purpose: "interactive", title: null, labels: {}, tools: [],
+    env: { PASEO_TRY_CREATE_SEQ: "00000000-0000-0000-0000-000000000000:1" }, mcpServers: {},
+  });
+  assert.equal("PASEO_TRY_CREATE_SEQ" in (priorBootOut.env as Record<string, string>), false);
+  cat = await h.invoke(rpc.tryCatalogQueryRpc, {});
+  assert.equal(cat.entries[0].item.deferredGraduate?.status, "paused");
+  assert.equal(cat.entries[0].item.deferredGraduate?.pauseCode, "ERR_CONCURRENT_HOST_CHANGE");
+}));
+
+test("agent.create.before + agent.open.before(create) blocks scheduled graduation across quiet window until matching agent.create.after fires", () => plugin(async h => {
+  const dir = join(h.triesRoot, "2026-12-14-tok-gate");
+  const target = join(h.codeRoot, "tok-gate-final");
+  await fs.mkdir(dir);
+  let wsArchived = false;
+  h.api.projects.list = async () => ({
+    projects: wsArchived ? [] : [{ projectId: "p", projectRootPath: dir, projectKind: "directory", projectDisplayName: "project" }],
+  });
+  h.api.workspaces.list = async () => ({ entries: wsArchived ? [] : [workspace(dir)], pageInfo: done });
+  h.api.workspaces.archive = async (id) => {
+    h.calls.push("archive " + id);
+    wsArchived = true;
+    return { archivedAt: old, error: null };
+  };
+
+  await h.invoke(rpc.tryScheduleGraduateRpc, { sourcePath: dir, targetName: "tok-gate-final", expectedIntentId: null });
+  const created = await h.beforeHook("agent.create.before", {
+    config: { provider: "codex", cwd: dir },
+    env: {},
+  });
+  const token = (created.env as Record<string, string>).PASEO_TRY_CREATE_SEQ;
+  assert.ok(token);
+  await h.beforeHook("agent.open.before", {
+    agentId: "ag-bound", workspaceId: "ws", provider: "codex", cwd: dir,
+    reason: "create", purpose: "interactive", title: null, labels: {}, tools: [],
+    env: { PASEO_TRY_CREATE_SEQ: token }, mcpServers: {},
+  });
+
+  // Wait well past quiet window BEFORE agent.create.after fires -> MUST NOT graduate yet!
+  await delay(140);
+  assert.equal((await fs.lstat(dir)).isDirectory(), true, "dir must still be a real directory before agent.create.after");
+  await assert.rejects(fs.lstat(target), { code: "ENOENT" });
+
+  // Non-matching agent.create.after MUST NOT clear boundAgentId reservation -> STILL NOT graduated!
+  await h.hook("agent.create.after", AbortSignal.timeout(1000), { agent: { id: "ag-other", cwd: dir, workspaceId: "ws" } });
+  await delay(140);
+  assert.equal((await fs.lstat(dir)).isDirectory(), true, "non-matching agent.create.after must not release reservation");
+  await assert.rejects(fs.lstat(target), { code: "ENOENT" });
+
+  // Matching agent.create.after releases reservation (with created agent closed/archived) -> scheduled graduation completes!
+  await h.hook("agent.create.after", AbortSignal.timeout(1000), { agent: { id: "ag-bound", cwd: dir, workspaceId: "ws" } });
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    const stat = await fs.lstat(dir).catch(() => null);
+    if (stat?.isSymbolicLink()) break;
+    await delay(25);
+  }
+  assert.equal((await fs.lstat(dir)).isSymbolicLink(), true, "scheduled graduate must complete after matching agent.create.after");
+  assert.equal((await fs.lstat(target)).isDirectory(), true);
+  assert.equal(await fs.realpath(dir), await fs.realpath(target));
+}, undefined, { deferredPollIntervalMs: 20, deferredSettleMs: 40 }));
+
+test("unlink_alias and external symlink replacement purge graduated alias so fresh dir at original path gets zero env/prompt injection", () => plugin(async h => {
+  const dir = join(h.triesRoot, "2026-12-14-reused");
+  await fs.mkdir(dir);
+  const grad = await h.invoke(rpc.tryGraduateRpc, { sourcePath: dir, targetName: "reused-final" });
+  assert.equal(grad.symlinkPath, dir);
+
+  // Confirm alias works before unlink_alias.
+  const before = await h.beforeHook("agent.open.before", {
+    agentId: "ag-before", workspaceId: "ws", provider: "codex", cwd: dir,
+    reason: "resume", purpose: "interactive", title: null, labels: {}, tools: [],
+    env: { BASE: "1" }, mcpServers: {},
+  });
+  assert.equal((before.env as Record<string, string>).PASEO_TRY_CANONICAL_CWD, grad.newPath);
+
+  // Unlink alias via tryCleanupRpc and recreate a fresh directory at the original path.
+  const unlinked = await h.invoke(rpc.tryCleanupRpc, { targetPaths: [dir], mode: "unlink_alias" });
+  assert.equal(unlinked.processed.length, 1);
+  assert.equal(unlinked.processed[0]!.outcome, "unlinked");
+  await fs.mkdir(dir);
+
+  // Neither interactive nor history open may inject PASEO_TRY_CANONICAL_CWD / PASEO_TRY_GRADUATED_FROM or appendSystemPrompt.
+  for (const purpose of ["interactive", "history"] as const) {
+    const after = await h.beforeHook("agent.open.before", {
+      agentId: "ag-fresh-" + purpose, workspaceId: "ws", provider: "codex", cwd: dir,
+      reason: "resume", purpose, title: null, labels: {}, tools: [],
+      env: { BASE: "1" }, mcpServers: {},
+    });
+    const env = after.env as Record<string, string>;
+    assert.equal("PASEO_TRY_CANONICAL_CWD" in env, false);
+    assert.equal("PASEO_TRY_GRADUATED_FROM" in env, false);
+    assert.equal("appendSystemPrompt" in after, false);
+  }
+
+  // Also test external symlink removal + recreation (bypassing unlink_alias): live lstat/realpath check prunes stale alias.
+  const dir2 = join(h.triesRoot, "2026-12-14-reused-ext");
+  await fs.mkdir(dir2);
+  await h.invoke(rpc.tryGraduateRpc, { sourcePath: dir2, targetName: "reused-ext-final" });
+  await fs.unlink(dir2);
+  await fs.mkdir(dir2);
+  const afterExt = await h.beforeHook("agent.open.before", {
+    agentId: "ag-ext", workspaceId: "ws", provider: "codex", cwd: dir2,
+    reason: "resume", purpose: "interactive", title: null, labels: {}, tools: [],
+    env: { BASE: "1" }, mcpServers: {},
+  });
+  const envExt = afterExt.env as Record<string, string>;
+  assert.equal("PASEO_TRY_CANONICAL_CWD" in envExt, false);
+  assert.equal("PASEO_TRY_GRADUATED_FROM" in envExt, false);
+  assert.equal("appendSystemPrompt" in afterExt, false);
+}));
+
+test("graduated alias continuity injects canonical env on 0.15.2 & 0.20.2 and appendSystemPrompt ONLY on 0.20.2 interactive", () => plugin(async h => {
+  const dir = join(h.triesRoot, "2026-12-14-alias");
+  await fs.mkdir(dir);
+  const grad = await h.invoke(rpc.tryGraduateRpc, { sourcePath: dir, targetName: "alias-final" });
+  assert.equal(grad.symlinkPath, dir);
+
+  // Interactive open at old alias path: env injected on BOTH 0.15.2 and 0.20.2; appendSystemPrompt ONLY on 0.20.2.
+  const interactive = await h.beforeHook("agent.open.before", {
+    agentId: "ag-old", workspaceId: "ws", provider: "codex", cwd: dir,
+    reason: "resume", purpose: "interactive", title: null, labels: {}, tools: [],
+    env: { BASE: "1" }, mcpServers: {},
+  });
+  const env = interactive.env as Record<string, string>;
+  assert.equal(env.PASEO_TRY_CANONICAL_CWD, grad.newPath);
+  assert.equal(env.PASEO_TRY_GRADUATED_FROM, dir);
+  assert.equal(env.BASE, "1");
+  if (SUPPORTS_V20_HOOKS) {
+    const prompts = (interactive as Record<string, unknown>).appendSystemPrompt as string[] | undefined;
+    assert.ok(Array.isArray(prompts) && prompts.length === 1 && prompts[0]!.includes(grad.newPath));
+  } else {
+    assert.equal("appendSystemPrompt" in interactive, false);
+  }
+
+  // History open at old alias path: env injected, appendSystemPrompt NEVER added (even on 0.20.2).
+  const history = await h.beforeHook("agent.open.before", {
+    agentId: "ag-old", workspaceId: "ws", provider: "codex", cwd: dir,
+    reason: "resume", purpose: "history", title: null, labels: {}, tools: [],
+    env: {}, mcpServers: {},
+  });
+  assert.equal((history.env as Record<string, string>).PASEO_TRY_CANONICAL_CWD, grad.newPath);
+  assert.equal("appendSystemPrompt" in history, false);
+}));
+
+test("two-stage worktree hooks and 0.20.2 setup/teardown command hooks enforce W1-W5 and teardown bypass", () => plugin(async h => {
+  const dir = join(h.triesRoot, "2026-12-14-wt");
+  await fs.mkdir(dir);
+  registered(h, dir);
+  const wtSched = await h.invoke(rpc.tryScheduleGraduateRpc, { sourcePath: dir, targetName: "wt-final", expectedIntentId: null });
+
+  // 0.20.2 command.run.before(purpose: "teardown") NEVER pauses an active intent; purpose: "setup" pauses fail-closed.
+  if (SUPPORTS_V20_HOOKS) {
+    await h.beforeHook("command.run.before", {
+      workspaceId: "ws", cwd: dir, purpose: "teardown", command: "cleanup", env: {},
+    });
+    let cat = await h.invoke(rpc.tryCatalogQueryRpc, {});
+    assert.equal(cat.entries[0].item.deferredGraduate?.status, "armed");
+
+    await h.beforeHook("command.run.before", {
+      workspaceId: "ws", cwd: dir, purpose: "setup", command: "npm run dev", env: {},
+    });
+    cat = await h.invoke(rpc.tryCatalogQueryRpc, {});
+    assert.equal(cat.entries[0].item.deferredGraduate?.status, "paused");
+    assert.equal(cat.entries[0].item.deferredGraduate?.pauseCode, "ERR_CONCURRENT_HOST_CHANGE");
+    await h.invoke(rpc.tryScheduleGraduateRpc, { sourcePath: dir, targetName: "wt-final", expectedIntentId: wtSched.id });
+  }
+
+  // Two-stage worktree gap + Rule W3 nested registration pauses fail-closed through real plugin hooks.
+  const wtPath = join(h.root, "wt-a");
+  await h.hook("worktree.create.before", AbortSignal.timeout(1000), {
+    request: { path: wtPath, sourceCheckout: dir, repoRoot: dir },
+  });
+  await h.hook("worktree.create.after", AbortSignal.timeout(1000), {
+    worktree: { path: wtPath, sourceCheckout: dir, repoRoot: dir },
+  });
+  let cat = await h.invoke(rpc.tryCatalogQueryRpc, {});
+  assert.equal(cat.entries[0].item.deferredGraduate?.status, "armed");
+
+  // Nested registration under wtPath triggers Rule W3 exhaustive else -> pauses!
+  await h.hook("workspace.create.after", AbortSignal.timeout(1000), {
+    workspace: { id: "ws-nested", cwd: join(wtPath, "sub"), projectId: "p", projectRootPath: dir },
+  });
+  cat = await h.invoke(rpc.tryCatalogQueryRpc, {});
+  assert.equal(cat.entries[0].item.deferredGraduate?.status, "paused");
+  assert.equal(cat.entries[0].item.deferredGraduate?.pauseCode, "ERR_CONCURRENT_HOST_CHANGE");
+}));
+
+test("agent.open.before strips PASEO_TRY_CREATE_SEQ even when deferred-graduates.json is EISDIR", () => plugin(async h => {
+  const statePath = join(h.root, "plugins", "paseo-try", "deferred-graduates.json");
+  await fs.mkdir(statePath, { recursive: true });
+  const dir = join(h.triesRoot, "2026-12-14-eisdir");
+  await fs.mkdir(dir);
+  const created = await h.beforeHook("agent.create.before", {
+    config: { provider: "codex", cwd: dir },
+    env: { KEEP: "ok" },
+  });
+  const token = (created.env as Record<string, string>).PASEO_TRY_CREATE_SEQ;
+  assert.ok(token);
+  const opened = await h.beforeHook("agent.open.before", {
+    agentId: "ag-eisdir", workspaceId: "ws", provider: "codex", cwd: dir,
+    reason: "create", purpose: "interactive", title: null, labels: {}, tools: [],
+    env: { KEEP: "ok", PASEO_TRY_CREATE_SEQ: token }, mcpServers: {},
+  });
+  const env = opened.env as Record<string, string>;
+  assert.equal("PASEO_TRY_CREATE_SEQ" in env, false);
+  assert.equal(env.KEEP, "ok");
 }));

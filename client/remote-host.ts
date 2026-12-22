@@ -333,57 +333,77 @@ export async function fetchRemoteHostSnapshot(serverId: string, api: RemoteWorks
   };
 }
 
+function synthesizeRemoteCatalogAction(
+  snapshot: RemoteHostSnapshot,
+  intent: ReturnType<typeof parseOmniIntent>,
+  date: string,
+  nowMs: number,
+): { readonly synthesizedAction: Catalog["synthesizedAction"]; readonly worktreeProjectId: string | null } {
+  if (intent.kind === "search_or_create") {
+    const basename = `${date}-${intent.slug}`;
+    return {
+      worktreeProjectId: null,
+      synthesizedAction: { action: "create", basename, targetPath: basename, query: intent.query },
+    };
+  }
+  if (intent.kind === "clone_repo") {
+    const basename = `${date}-${intent.slug}`;
+    return {
+      worktreeProjectId: null,
+      synthesizedAction: { action: "clone", basename, targetPath: basename, remoteUrl: intent.remoteUrl, slug: intent.slug },
+    };
+  }
+  if (intent.kind === "checkout_pr") {
+    const basename = `${date}-${intent.slug}`;
+    return {
+      worktreeProjectId: null,
+      synthesizedAction: {
+        action: "checkout_pr",
+        basename,
+        targetPath: basename,
+        remoteUrl: intent.remoteUrl,
+        slug: intent.slug,
+        prNumber: intent.prNumber,
+      },
+    };
+  }
+  if (intent.kind !== "cut_worktree") {
+    return { synthesizedAction: null, worktreeProjectId: null };
+  }
+  const [match] = rankCatalog(snapshot.items.filter(item => item.isGitRepo), intent.repoQuery, { nowMs, limit: 1 });
+  if (!match) return { synthesizedAction: null, worktreeProjectId: null };
+  const sourceRepo = match.item.realPath;
+  const repoSlug = slugify(stripDatePrefix(match.item.basename).rest, "repo");
+  const topicSlug = slugify(intent.topic ?? "wt", "wt");
+  const basename = `${date}-${repoSlug}-${topicSlug}`;
+  const worktreeProjectId = snapshot.projectIdsByPath.get(sourceRepo) ?? match.item.projectIds[0] ?? null;
+  return {
+    worktreeProjectId,
+    synthesizedAction: {
+      action: "cut_worktree",
+      basename,
+      targetPath: basename,
+      sourceRepo,
+      sourceRepoPath: sourceRepo,
+      topic: intent.topic,
+      branchName: `try/${date}-${topicSlug}`,
+    },
+  };
+}
+
 /** Pure in-memory fuzzy filtering and action preview for a cached remote host snapshot. */
 export function buildRemoteCatalogView(
   snapshot: RemoteHostSnapshot,
   query: string,
   tierFilter: Tier,
   limit: number,
-  nowMs = Date.now(),
 ): { readonly catalog: Catalog; readonly worktreeProjectId: string | null } {
+  const nowMs = Date.now();
   const intent = parseOmniIntent(query);
   const rankQuery = intent.kind === "search_or_create" ? intent.query : intent.kind === "cut_worktree" ? intent.repoQuery : "";
   const entries = rankCatalog(snapshot.items, rankQuery, { nowMs, tierFilter, limit });
   const date = formatDatePrefix(nowMs);
-  let synthesizedAction: Catalog["synthesizedAction"] = null;
-  let worktreeProjectId: string | null = null;
-
-  if (intent.kind === "search_or_create") {
-    const basename = `${date}-${intent.slug}`;
-    synthesizedAction = { action: "create", basename, targetPath: basename, query: intent.query };
-  } else if (intent.kind === "clone_repo") {
-    const basename = `${date}-${intent.slug}`;
-    synthesizedAction = { action: "clone", basename, targetPath: basename, remoteUrl: intent.remoteUrl, slug: intent.slug };
-  } else if (intent.kind === "checkout_pr") {
-    const basename = `${date}-${intent.slug}`;
-    synthesizedAction = {
-      action: "checkout_pr",
-      basename,
-      targetPath: basename,
-      remoteUrl: intent.remoteUrl,
-      slug: intent.slug,
-      prNumber: intent.prNumber,
-    };
-  } else if (intent.kind === "cut_worktree") {
-    const [match] = rankCatalog(snapshot.items.filter(item => item.isGitRepo), intent.repoQuery, { nowMs, limit: 1 });
-    if (match) {
-      const sourceRepo = match.item.realPath;
-      const repoSlug = slugify(stripDatePrefix(match.item.basename).rest, "repo");
-      const topicSlug = slugify(intent.topic ?? "wt", "wt");
-      const basename = `${date}-${repoSlug}-${topicSlug}`;
-      worktreeProjectId = snapshot.projectIdsByPath.get(sourceRepo) ?? match.item.projectIds[0] ?? null;
-      synthesizedAction = {
-        action: "cut_worktree",
-        basename,
-        targetPath: basename,
-        sourceRepo,
-        sourceRepoPath: sourceRepo,
-        topic: intent.topic,
-        branchName: `try/${date}-${topicSlug}`,
-      };
-    }
-  }
-
+  const { synthesizedAction, worktreeProjectId } = synthesizeRemoteCatalogAction(snapshot, intent, date, nowMs);
   const tries = snapshot.items.filter(item => item.tier === "try");
   const activeTryWorkspaces = new Set(tries.flatMap(item => item.workspaces.map(w => w.workspaceId))).size;
   return {
@@ -514,26 +534,31 @@ export type RemoteExecutionResult =
       readonly nonce?: string;
     };
 
-async function executeRemoteWorktree(params: RemoteExecutionParams & { readonly intent: Extract<Intent, { action: "cut_worktree" }> }): Promise<RemoteExecutionResult> {
-  if (!params.isCurrent()) return { cancelled: true };
-  if (typeof params.api.workspaces.create !== "function") {
+function assertValidRemoteWorktreeSource(api: RemoteWorkspaceApi, sourcePath: string): void {
+  if (typeof api.workspaces.create !== "function") {
     throw new TryCoreError("ERR_REMOTE_WORKTREE_UNSUPPORTED", "Target host does not support workspace worktree creation");
   }
-  const sourcePath = params.intent.sourceRepoPath;
   if (
-    typeof sourcePath !== "string"
-    || hasControlChars(sourcePath)
-    || hasParentSegment(sourcePath)
-    || !isAbsolutePosix(sourcePath)
-    || isFilesystemRoot(normalizePosix(sourcePath))
+    typeof sourcePath !== "string" ||
+    hasControlChars(sourcePath) ||
+    hasParentSegment(sourcePath) ||
+    !isAbsolutePosix(sourcePath) ||
+    isFilesystemRoot(normalizePosix(sourcePath))
   ) {
     throw new TryCoreError("ERR_REMOTE_WORKTREE_UNSUPPORTED", "Invalid remote worktree source repository path");
   }
+}
+
+async function executeRemoteWorktree(
+  params: RemoteExecutionParams & { readonly intent: Extract<Intent, { action: "cut_worktree" }> },
+): Promise<RemoteExecutionResult> {
+  if (!params.isCurrent()) return { cancelled: true };
+  assertValidRemoteWorktreeSource(params.api, params.intent.sourceRepoPath);
   const nonce = params.nonce ?? generateRemoteNonce();
   const date = formatDatePrefix(Date.now());
   const topicSlug = slugify(params.intent.topic ?? "wt", "wt");
   const repoSlug = slugify(stripDatePrefix(basenamePosix(params.intent.sourceRepoPath)).rest, "repo");
-  const handle = await params.api.workspaces.create({
+  const handle = await params.api.workspaces.create!({
     source: {
       kind: "worktree",
       cwd: params.intent.sourceRepoPath,
@@ -544,20 +569,14 @@ async function executeRemoteWorktree(params: RemoteExecutionParams & { readonly 
     },
     idempotencyKey: `paseo-try:wt:v1:${nonce}`,
   });
-  if (!params.isCurrent()) {
-    return {
-      cancelled: true,
-      pendingConfirmation: { hostId: params.targetServerId, workspaceId: handle.id, cwd: handle.directory ?? "", nonce },
-    };
-  }
+  const mkStale = (cwd: string): RemoteExecutionResult => ({
+    cancelled: true,
+    pendingConfirmation: { hostId: params.targetServerId, workspaceId: handle.id, cwd, nonce },
+  });
+  if (!params.isCurrent()) return mkStale(handle.directory ?? "");
   const refreshed = handle.directory ? null : await handle.refresh();
   const cwd = handle.directory ?? refreshed?.workspaceDirectory ?? "";
-  if (!params.isCurrent()) {
-    return {
-      cancelled: true,
-      pendingConfirmation: { hostId: params.targetServerId, workspaceId: handle.id, cwd, nonce },
-    };
-  }
+  if (!params.isCurrent()) return mkStale(cwd);
   const projectId = handle.projectId ?? refreshed?.projectId ?? params.sourceProjectId ?? "";
   if (!handle.id || !cwd) {
     throw new TryCoreError("ERR_REMOTE_ACK_INVALID", "Remote worktree workspace response lacked id or directory");
@@ -566,16 +585,78 @@ async function executeRemoteWorktree(params: RemoteExecutionParams & { readonly 
   let warning: string | null = null;
   if (params.spawnAgent) {
     const spawned = await spawnAgentSeparately(params.api, handle, params.agentProfile ?? "auto", params.isCurrent);
-    if (spawned.cancelled || !params.isCurrent()) {
-      return {
-        cancelled: true,
-        pendingConfirmation: { hostId: params.targetServerId, workspaceId: handle.id, cwd, nonce },
-      };
-    }
+    if (spawned.cancelled || !params.isCurrent()) return mkStale(cwd);
     agentId = spawned.agentId;
     warning = spawned.warning;
   }
   return { cancelled: false, hostId: params.targetServerId, workspaceId: handle.id, projectId, agentId, cwd, warning };
+}
+
+async function executeRemoteOpenIntent(
+  params: RemoteExecutionParams,
+  intent: Extract<Intent, { action: "open" }>,
+): Promise<RemoteExecutionResult> {
+  const { api, targetServerId, spawnAgent, isCurrent } = params;
+  const handle = await api.workspaces.open({ cwd: intent.targetPath });
+  if (!isCurrent()) return { cancelled: true };
+  const refreshed = handle.projectId ? null : await handle.refresh();
+  if (!isCurrent()) return { cancelled: true };
+  const projectId = handle.projectId ?? refreshed?.projectId ?? "";
+  const cwd = handle.directory ?? refreshed?.workspaceDirectory ?? intent.targetPath;
+  let agentId: string | null = null;
+  let warning: string | null = null;
+  if (spawnAgent) {
+    const spawned = await spawnAgentSeparately(api, handle, params.agentProfile ?? "auto", isCurrent);
+    if (spawned.cancelled || !isCurrent()) return { cancelled: true };
+    agentId = spawned.agentId;
+    warning = spawned.warning;
+  }
+  return { cancelled: false, hostId: targetServerId, workspaceId: handle.id, projectId, agentId, cwd, warning };
+}
+
+async function invokeRemoteCreateOrReconcile(params: {
+  readonly api: RemoteWorkspaceApi;
+  readonly targetServerId: string;
+  readonly nonce: string;
+  readonly wire: ReturnType<typeof buildRemoteCreateRequestPayload>;
+  readonly expectedAck: {
+    readonly nonce: string;
+    readonly idempotencyKey: string;
+    readonly targetServerId: string;
+    readonly action: RemoteCreateIntent["action"];
+  };
+  readonly launcher: MultiHostLauncherMachine;
+  readonly isCurrent: () => boolean;
+  readonly onUnsupported?: (serverId: string) => void;
+}): Promise<RemoteWorkspaceHandle> {
+  try {
+    // Revision B: NEVER include `agent` in `workspaces.create`.
+    return await params.api.workspaces.create!({
+      source: { kind: "directory", path: params.wire.sentinelPath },
+      idempotencyKey: params.wire.idempotencyKey,
+      metadata: { ...params.wire.metadata },
+    });
+  } catch (error) {
+    params.launcher.evaluateCreateReply({ nonce: params.nonce, ackValid: false });
+    if (isUnsupportedRemoteCreateError(error, params.wire.sentinelPath)) {
+      if (params.isCurrent()) params.onUnsupported?.(params.targetServerId);
+      throw new TryCoreError("ERR_REMOTE_TRY_UNSUPPORTED", errorMessage(error));
+    }
+    const knownCode = extractKnownErrorCode(error);
+    if (knownCode) throw new TryCoreError(knownCode as TryCoreError["code"], errorMessage(error));
+    const reconciled = await listAllWorkspaces(params.api)
+      .then(rows =>
+        findReconciledWorkspaceByNonce(
+          params.expectedAck,
+          rows.map(row => ({ id: row.id, directory: row.workspaceDirectory, metadata: row.metadata })),
+        ),
+      )
+      .catch(() => null);
+    const detail = reconciled
+      ? `Reconciled workspace ${reconciled.workspace.id} at ${reconciled.ack.targetPath} on ${params.targetServerId} (nonce=${params.nonce}).`
+      : `Unconfirmed remote create on ${params.targetServerId} (nonce=${params.nonce}); check target tries directory — files were preserved.`;
+    throw new TryCoreError("ERR_REMOTE_TIMEOUT", detail, [errorMessage(error)]);
+  }
 }
 
 /**
@@ -587,26 +668,8 @@ async function executeRemoteWorktree(params: RemoteExecutionParams & { readonly 
 export async function executeRemoteIntent(params: RemoteExecutionParams): Promise<RemoteExecutionResult> {
   const { api, targetServerId, intent, spawnAgent, isCurrent } = params;
   if (!isCurrent()) return { cancelled: true };
-  if (intent.action === "open") {
-    const handle = await api.workspaces.open({ cwd: intent.targetPath });
-    if (!isCurrent()) return { cancelled: true };
-    const refreshed = handle.projectId ? null : await handle.refresh();
-    if (!isCurrent()) return { cancelled: true };
-    const projectId = handle.projectId ?? refreshed?.projectId ?? "";
-    const cwd = handle.directory ?? refreshed?.workspaceDirectory ?? intent.targetPath;
-    let agentId: string | null = null;
-    let warning: string | null = null;
-    if (spawnAgent) {
-      const spawned = await spawnAgentSeparately(api, handle, params.agentProfile ?? "auto", isCurrent);
-      if (spawned.cancelled || !isCurrent()) return { cancelled: true };
-      agentId = spawned.agentId;
-      warning = spawned.warning;
-    }
-    return { cancelled: false, hostId: targetServerId, workspaceId: handle.id, projectId, agentId, cwd, warning };
-  }
-  if (intent.action === "cut_worktree") {
-    return executeRemoteWorktree({ ...params, intent });
-  }
+  if (intent.action === "open") return executeRemoteOpenIntent(params, intent);
+  if (intent.action === "cut_worktree") return executeRemoteWorktree({ ...params, intent });
   if (typeof api.workspaces.create !== "function") {
     params.onUnsupported?.(targetServerId);
     throw new TryCoreError("ERR_REMOTE_TRY_UNSUPPORTED", "Target host client does not support workspaces.create");
@@ -615,47 +678,21 @@ export async function executeRemoteIntent(params: RemoteExecutionParams): Promis
   const remoteIntent = toRemoteCreateIntent(intent);
   const nonce = params.nonce ?? generateRemoteNonce();
   const wire = buildRemoteCreateRequestPayload({ nonce, targetServerId, intent: remoteIntent });
-  const expectedAck = {
-    nonce,
-    idempotencyKey: wire.idempotencyKey,
-    targetServerId,
-    action: remoteIntent.action,
-  };
+  const expectedAck = { nonce, idempotencyKey: wire.idempotencyKey, targetServerId, action: remoteIntent.action };
   const launcher = params.launcher ?? new MultiHostLauncherMachine(targetServerId);
   const slot = launcher.beginRemoteCreate(nonce, spawnAgent, targetServerId);
   const stillLive = () => isCurrent() && launcher.isCurrentSlot(slot);
 
-  let handle: RemoteWorkspaceHandle;
-  try {
-    // Revision B: NEVER include `agent` in `workspaces.create`.
-    handle = await api.workspaces.create({
-      source: { kind: "directory", path: wire.sentinelPath },
-      idempotencyKey: wire.idempotencyKey,
-      metadata: { ...wire.metadata },
-    });
-  } catch (error) {
-    launcher.evaluateCreateReply({ nonce, ackValid: false });
-    if (isUnsupportedRemoteCreateError(error, wire.sentinelPath)) {
-      if (isCurrent()) params.onUnsupported?.(targetServerId);
-      throw new TryCoreError("ERR_REMOTE_TRY_UNSUPPORTED", errorMessage(error));
-    }
-    const knownCode = extractKnownErrorCode(error);
-    if (knownCode) {
-      throw new TryCoreError(knownCode as TryCoreError["code"], errorMessage(error));
-    }
-    // Read-only nonce reconciliation: never retry, never auto-navigate, never delete files.
-    const reconciled = await listAllWorkspaces(api)
-      .then(rows => findReconciledWorkspaceByNonce(
-        expectedAck,
-        rows.map(row => ({ id: row.id, directory: row.workspaceDirectory, metadata: row.metadata })),
-      ))
-      .catch(() => null);
-    const detail = reconciled
-      ? `Reconciled workspace ${reconciled.workspace.id} at ${reconciled.ack.targetPath} on ${targetServerId} (nonce=${nonce}).`
-      : `Unconfirmed remote create on ${targetServerId} (nonce=${nonce}); check target tries directory — files were preserved.`;
-    throw new TryCoreError("ERR_REMOTE_TIMEOUT", detail, [errorMessage(error)]);
-  }
-
+  const handle = await invokeRemoteCreateOrReconcile({
+    api,
+    targetServerId,
+    nonce,
+    wire,
+    expectedAck,
+    launcher,
+    isCurrent,
+    ...(params.onUnsupported !== undefined ? { onUnsupported: params.onUnsupported } : {}),
+  });
   const verified = verifyRemoteCreateAck(expectedAck, {
     id: handle.id,
     directory: handle.directory,
@@ -672,39 +709,29 @@ export async function executeRemoteIntent(params: RemoteExecutionParams): Promis
       `Ack verification failed for nonce=${nonce} on ${targetServerId}: ${verified.reason}`,
     );
   }
-  const pendingConfirmation = {
-    hostId: targetServerId,
-    workspaceId: handle.id,
-    cwd: verified.ack.targetPath,
-    nonce,
+  const targetPath = verified.ack.targetPath;
+  const markAndCancel = (): RemoteExecutionResult => {
+    launcher.markStale(nonce, { workspaceId: handle.id, cwd: targetPath });
+    return { cancelled: true, pendingConfirmation: { hostId: targetServerId, workspaceId: handle.id, cwd: targetPath, nonce } };
   };
-  if (!decision.allowProceed || !stillLive()) {
-    launcher.markStale(nonce, { workspaceId: handle.id, cwd: verified.ack.targetPath });
-    return { cancelled: true, pendingConfirmation };
-  }
+  if (!decision.allowProceed || !stillLive()) return markAndCancel();
 
   let agentId: string | null = null;
   let warning = verified.ack.warning;
   if (decision.allowSpawnAgent) {
     const spawned = await spawnAgentSeparately(api, handle, params.agentProfile ?? "auto", stillLive);
-    if (spawned.cancelled || !stillLive()) {
-      launcher.markStale(nonce, { workspaceId: handle.id, cwd: verified.ack.targetPath });
-      return { cancelled: true, pendingConfirmation };
-    }
+    if (spawned.cancelled || !stillLive()) return markAndCancel();
     agentId = spawned.agentId;
     warning = warning ?? spawned.warning;
   }
-  if (!stillLive()) {
-    launcher.markStale(nonce, { workspaceId: handle.id, cwd: verified.ack.targetPath });
-    return { cancelled: true, pendingConfirmation };
-  }
+  if (!stillLive()) return markAndCancel();
   return {
     cancelled: false,
     hostId: targetServerId,
     workspaceId: handle.id,
     projectId: handle.projectId ?? "",
     agentId,
-    cwd: verified.ack.targetPath,
+    cwd: targetPath,
     warning,
     nonce,
   };

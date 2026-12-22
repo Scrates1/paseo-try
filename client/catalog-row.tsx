@@ -1,7 +1,9 @@
 import { Text, View } from "react-native";
-import { Button, row, type Colors } from "./controls.tsx";
-import { useText } from "./i18n.ts";
-import type { Catalog } from "./use-try-rpc.ts";
+import { useToast } from "@getpaseo/plugin/client/ui";
+import { CANCELLABLE_DEFERRED_STATUSES } from "../shared/contracts.ts";
+import { Button, row, useSubmission, type Colors } from "./controls.tsx";
+import { errorText, useText, type MessageKey } from "./i18n.ts";
+import { useTryRpc, type Catalog } from "./use-try-rpc.ts";
 
 type AgeUnit = "now" | "minute" | "hour" | "day";
 const ageText: Record<"en" | "zh", Record<AgeUnit, (n: number) => string>> = {
@@ -43,10 +45,58 @@ function highlighted(name: string, hits: number[], colors: Colors) {
   return parts;
 }
 
-export function CatalogRow({ entry, colors, marked, selected, remoteOnly, open, worktree, graduate, rename, cleanup, mark }: {
-  entry: Catalog["entries"][number]; colors: Colors; marked: boolean; selected: boolean; remoteOnly?: boolean;
-  open(agent: boolean): void; worktree(): void; graduate(): void; rename(): void; cleanup(): void; mark(): void;
+type DeferredSummary = NonNullable<Catalog["entries"][number]["item"]["deferredGraduate"]>;
+
+function DeferredStatusRow({ deferred, sourcePath, colors, canCommit, refresh }: {
+  deferred: DeferredSummary;
+  sourcePath: string;
+  colors: Colors;
+  canCommit?: () => boolean;
+  refresh?: () => void;
 }) {
+  const { t } = useText(), toast = useToast(), { cancelGraduate } = useTryRpc();
+  const { busy, submit, isSubmitting } = useSubmission();
+  const statusKey = (`deferred_${deferred.status}`) as MessageKey;
+  const detail = deferred.pauseCode ? errorText(deferred.pauseCode, t)
+    : deferred.pauseReason ?? deferred.blockingReasons[0] ?? null;
+  const canCancel = CANCELLABLE_DEFERRED_STATUSES.has(deferred.status);
+  const expectedIntentId = deferred.id;
+  function cancel() {
+    if (busy || isSubmitting() || (canCommit && !canCommit())) return;
+    return submit(async isMounted => {
+      await cancelGraduate({ sourcePath, expectedIntentId });
+      if (!isMounted()) return;
+      if (!canCommit || canCommit()) {
+        toast.show(t("deferredCanceled"));
+        refresh?.();
+      }
+    });
+  }
+  return <View style={row}>
+    <Text style={{ color: colors.accent }}>⏳ {t(statusKey)} → {deferred.targetName}</Text>
+    {detail && <Text style={{ color: colors.foregroundMuted }}>{detail}</Text>}
+    {canCancel && <Button colors={colors} disabled={busy} label={t("cancelSchedule")} onPress={cancel} />}
+  </View>;
+}
+
+export interface CatalogRowProps {
+  readonly entry: Catalog["entries"][number];
+  readonly colors: Colors;
+  readonly marked: boolean;
+  readonly selected: boolean;
+  readonly remoteOnly?: boolean;
+  open(agent: boolean): void;
+  worktree(): void;
+  graduate(): void;
+  rename(): void;
+  cleanup(): void;
+  mark(): void;
+  readonly canCommit?: () => boolean;
+  readonly refresh?: () => void;
+}
+
+export function CatalogRow(props: CatalogRowProps) {
+  const { entry, colors, marked, selected, remoteOnly, open, worktree, graduate, rename, cleanup, mark, canCommit, refresh } = props;
   const { t, locale } = useText(), { item, highlightPositions, matchedField } = entry;
   const since = formatRelativeAge(Date.now() - item.effectiveActivityMs, locale);
   const diff = item.workspaces.reduce((d, w) => ({ additions: d.additions + (w.diffStat?.additions ?? 0),
@@ -60,6 +110,9 @@ export function CatalogRow({ entry, colors, marked, selected, remoteOnly, open, 
     <View style={row}><Text style={{color: colors.accent, backgroundColor: colors.surface2}}>{t(item.aggregateState)}</Text>
       <Text style={{color: colors.foregroundMuted}}>{since} · {t("score")} {entry.score.toFixed(1)}
         {item.workspaces.some(w => w.diffStat) && " · +" + diff.additions + " −" + diff.deletions}</Text></View>
+    {!remoteOnly && item.deferredGraduate && (
+      <DeferredStatusRow deferred={item.deferredGraduate} sourcePath={item.realPath} colors={colors} canCommit={canCommit} refresh={refresh} />
+    )}
     <View style={row}>
       <Button colors={colors} label={t("open")} onPress={() => open(false)} />
       <Button colors={colors} label={t("agent")} onPress={() => open(true)} />

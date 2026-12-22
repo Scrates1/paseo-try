@@ -62,6 +62,7 @@ export interface LiveWorkspaceSummary {
   readonly activeAgentCount: number;
   readonly runningAgentCount: number;
   readonly diffStat: { readonly additions: number; readonly deletions: number } | null;
+  readonly parentWorkspaceId?: string | null;
 }
 
 export interface LiveAgentSummary {
@@ -76,6 +77,59 @@ export interface LiveAgentSummary {
   readonly isBackground: boolean;
   /** `max(lastActivityAt, updatedAt, createdAt)` in epoch ms, `null` if unknown. */
   readonly activityAtMs: number | null;
+  readonly parentAgentId?: string | null;
+  readonly hasForeignParent?: boolean;
+  readonly hasUnresolvedLocalParent?: boolean;
+  readonly backgroundWorkCount?: number;
+  readonly createdAtMs?: number | null;
+}
+
+export interface ArchivedAgentLineageRecord {
+  readonly agentId: string;
+  readonly parentAgentId: string | null;
+  readonly diskParentAgentId?: string | null;
+  readonly conflictingParentAgentIds?: readonly string[];
+  readonly hasForeignParent?: boolean;
+  readonly hasUnresolvedLocalParent: boolean;
+  readonly cwd: string;
+  readonly workspaceId: string | null;
+  readonly createdAtMs: number | null;
+  readonly isArchivedOnDisk?: boolean;
+}
+
+export interface ArchivedLineageSnapshot {
+  readonly complete: boolean;
+  readonly records: readonly ArchivedAgentLineageRecord[];
+  readonly errors: readonly string[];
+  readonly selfServerId?: string | null;
+}
+
+export interface PersistedWorkspaceRow {
+  readonly workspaceId: string;
+  readonly projectId: string;
+  readonly cwd: string;
+  readonly parentWorkspaceId: string | null;
+  readonly isActive: boolean;
+}
+
+export interface PersistedWorkspacesObservation {
+  readonly complete: boolean;
+  readonly workspaces: readonly PersistedWorkspaceRow[];
+  readonly statSignature?: string | null;
+}
+
+export interface PersistedArchivedAgentsObservation {
+  readonly complete: boolean;
+  readonly records: readonly ArchivedAgentLineageRecord[];
+  readonly errors?: readonly string[];
+  readonly selfServerId?: string | null;
+  readonly statSignature?: string | null;
+}
+
+export interface AgentQueueObservation {
+  readonly complete: boolean;
+  readonly counts: ReadonlyMap<string, number>;
+  readonly errors: readonly string[];
 }
 
 export interface HostProjectRecord {
@@ -97,6 +151,7 @@ export interface HostSnapshot {
   readonly agents: readonly LiveAgentSummary[];
   /** Human-readable reasons when the observation is incomplete. */
   readonly errors: readonly string[];
+  readonly selfServerId?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -109,6 +164,8 @@ export interface LstatInfo {
   readonly isFile: boolean;
   /** `stat.dev` of the inspected inode, `null` when unknown. */
   readonly deviceId: number | null;
+  /** `stat.ino` of the inspected inode, `null` when unknown. */
+  readonly ino?: number | null;
   readonly mtimeMs: number;
   readonly ctimeMs: number;
 }
@@ -190,6 +247,12 @@ export interface FilesystemPort {
   moveToTrash(targetPath: string, trashRoot: string): Promise<{ readonly trashedTo: string }>;
   removeRecursive(targetPath: string): Promise<void>;
   realpath(targetPath: string): Promise<string>;
+  readonly listEntriesSync?: (rootPath: string) => readonly RawDirEntry[];
+  readonly lstatEntrySync?: (targetPath: string) => LstatInfo | null;
+  readonly realpathSync?: (targetPath: string) => string;
+  readonly symlinkSync?: (targetPath: string, linkPath: string) => void;
+  readonly readlink?: (targetPath: string) => Promise<string>;
+  readonly readlinkSync?: (targetPath: string) => string;
 }
 
 export interface GitPort {
@@ -214,6 +277,10 @@ export interface GitPort {
     readonly oldWorktreeDir: string;
     readonly newWorktreeDir: string;
   }): Promise<void>;
+  /** Best-effort `git -C <dir> worktree prune` before inspecting graduation layout. */
+  readonly pruneWorktrees?: (dirPath: string) => Promise<void>;
+  /** Repairs linked-worktree admin gitdir pointer after forward or reverse partial moves. */
+  readonly repairWorktree?: (input: { readonly worktreeDir: string; readonly mainRepoRoot?: string | null }) => Promise<void>;
 }
 
 export interface SpawnAgentRequest {
@@ -237,10 +304,25 @@ export interface WorkspaceHostPort {
     readonly cwd: string;
     readonly title?: string;
     readonly spawnAgent?: SpawnAgentRequest;
+    readonly graduatedFromPath?: string;
   }): Promise<OpenWorkspaceResult>;
   archiveWorkspace(workspaceId: string): Promise<void>;
   /** Unregisters the project from the host registry only; never deletes files. */
   unregisterProjectKeepFiles(projectId: string): Promise<void>;
+  /** Optional archived agent lineage scan (disk + daemon includeArchived) for deferred graduate. */
+  readonly observeArchivedLineage?: () => Promise<ArchivedLineageSnapshot>;
+  /** Optional queued message count observation (Paseo 0.20.2+). */
+  readonly observeAgentQueues?: (agentIds: readonly string[]) => Promise<AgentQueueObservation>;
+  /** Optional lightweight self serverId query (no full host observation). */
+  readonly observeSelfServerId?: () => Promise<string | null>;
+  /** Optional direct local-disk persisted workspaces.json reader (zero daemon RPC). */
+  readonly observePersistedWorkspaces?: () => Promise<PersistedWorkspacesObservation>;
+  /** Optional non-yielding synchronous local-disk persisted workspaces.json reader. */
+  readonly observePersistedWorkspacesSync?: () => PersistedWorkspacesObservation;
+  /** Optional direct local-disk persisted agents reader (zero daemon RPC). */
+  readonly observePersistedArchivedAgents?: () => Promise<PersistedArchivedAgentsObservation>;
+  /** Optional non-yielding synchronous local-disk persisted agents reader. */
+  readonly observePersistedArchivedAgentsSync?: () => PersistedArchivedAgentsObservation;
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +334,177 @@ export interface CatalogRootConfig {
   readonly triesRoot: string;
   readonly codeRoot: string;
   readonly extraCodeRoots?: readonly string[];
+}
+
+export type DeferredGraduateStatus =
+  | "armed"
+  | "settling"
+  | "claiming"
+  | "archiving"
+  | "moving"
+  | "opening"
+  | "paused"
+  | "graduated"
+  | "canceled";
+
+export interface DeferredGraduateSummary {
+  readonly id: string;
+  readonly sourcePath: string;
+  readonly targetName: string;
+  readonly targetPath: string;
+  readonly status: DeferredGraduateStatus;
+  readonly blockingReasons: readonly string[];
+  readonly pauseReason: string | null;
+  readonly pauseCode: string | null;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly quietSinceMs: number | null;
+  readonly settleMs: number;
+}
+
+export type CachedRealpathEntry =
+  | { readonly state: "resolved"; readonly canonicalPath: string }
+  | { readonly state: "missing" };
+
+export interface HookTreeRecord {
+  readonly contributorAgentId?: string | null;
+  readonly requiredParentEdge?: { readonly childId: string; readonly parentId: string } | null;
+  readonly requiredPathWithin?: {
+    readonly rawCandidatePath: string;
+    readonly candidateWorkspaceId?: string | null;
+    readonly anchorKind: "source" | "workspace" | "project";
+    readonly anchorWorkspaceId?: string | null;
+    readonly rawAnchorPath?: string | null;
+  } | null;
+  readonly requiredWorkspaceProject?: {
+    readonly workspaceId: string;
+    readonly projectId: string;
+  } | null;
+  readonly requiredWorktreeSource?: {
+    readonly rawTargetPath: string;
+    readonly targetWorkspaceId?: string | null;
+    readonly worktreePath?: string | null;
+    readonly sourceCheckout?: string | null;
+    readonly sourceOverlapKind?: "base_paths" | "workspace" | "live_agent" | "archived_agent";
+    readonly carrierWorkspaceId?: string | null;
+    readonly rawCarrierCwd?: string | null;
+  } | null;
+  readonly requiredAgentLocation?: {
+    readonly agentId: string;
+    readonly expectedCwds?: readonly string[];
+    readonly expectedWorkspaceId?: string | null;
+  } | null;
+  readonly requiredAgentLocations?: readonly {
+    readonly agentId: string;
+    readonly expectedCwds?: readonly string[];
+    readonly expectedWorkspaceId?: string | null;
+  }[] | null;
+  readonly requiredAbsentWorkspace?: {
+    readonly workspaceId?: string | null;
+    readonly rawCheckoutCwd?: string | null;
+  } | null;
+  readonly originBaseAgentIds?: readonly string[];
+  readonly originAgentIds?: readonly string[];
+  readonly originArchivedAgentIds?: readonly string[];
+  readonly originAnyAgentIds?: readonly string[];
+  readonly originBaseWorkspaceIds?: readonly string[];
+  readonly originBasePaths?: readonly string[];
+  readonly originWorkspaceIds?: readonly string[];
+  readonly originProjectIds?: readonly string[];
+  readonly originPaths?: readonly string[];
+  readonly addBaseAgentIds?: readonly string[];
+  readonly addAgentIds?: readonly string[];
+  readonly addArchivedAgentIds?: readonly string[];
+  readonly addIdOnlyAgentIds?: readonly string[];
+  readonly addBaseWorkspaceIds?: readonly string[];
+  readonly addBasePaths?: readonly string[];
+  readonly addWorkspaceIds?: readonly string[];
+  readonly addProjectIds?: readonly string[];
+  readonly addPaths?: readonly string[];
+}
+
+export interface PersistedDeferredIntent {
+  readonly id: string;
+  readonly sourcePath: string;
+  readonly targetName: string;
+  readonly targetPath: string;
+  readonly expectedIno: number | null;
+  readonly expectedDeviceId: number | null;
+  readonly status: DeferredGraduateStatus;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly quietSinceMs: number | null;
+  readonly pauseReason: string | null;
+  readonly pauseCode: string | null;
+  readonly blockingReasons: readonly string[];
+  readonly rollbackToArmedInProgress?: boolean;
+  readonly recoverableMoveUncertain?: boolean;
+  readonly persistedSourceAliases?: readonly string[];
+  readonly knownTreeAgentIds?: readonly string[];
+  readonly knownTreeWorkspaceIds?: readonly string[];
+  readonly knownTreePaths?: readonly string[];
+  readonly knownBaseAgentIds?: readonly string[];
+  readonly knownBaseWorkspaceIds?: readonly string[];
+  readonly knownBasePaths?: readonly string[];
+  readonly knownProjectIds?: readonly string[];
+  readonly anchoredBaseAgentIds?: readonly string[];
+  readonly anchoredBaseWorkspaceIds?: readonly string[];
+  readonly anchoredBasePaths?: readonly string[];
+  readonly anchoredProjectIds?: readonly string[];
+  readonly anchoredTreeAgentIds?: readonly string[];
+  readonly anchoredTreeWorkspaceIds?: readonly string[];
+  readonly anchoredTreePaths?: readonly string[];
+  readonly closureRecords?: readonly HookTreeRecord[];
+  readonly speculativeClosureRecords?: readonly HookTreeRecord[];
+  readonly anchoredClosureRecords?: readonly HookTreeRecord[];
+  readonly hookRecords?: readonly HookTreeRecord[];
+  readonly anchoredHookRecords?: readonly HookTreeRecord[];
+  readonly legacyTerminalOutcome?: "graduated" | "canceled" | null;
+}
+
+export interface PendingRecoveryOpen {
+  readonly targetPath: string;
+  readonly graduatedFromPath: string;
+  readonly expectedIno: number | null;
+  readonly expectedDeviceId: number | null;
+  readonly recordedAtMs: number;
+  readonly mutationSeq?: number;
+  awaitingDurableCommitWitness?: boolean;
+}
+
+export interface PersistedGraduatedAlias {
+  readonly sourcePath: string;
+  readonly targetPath: string;
+  readonly graduatedAtMs: number;
+  readonly mutationSeq?: number;
+}
+
+export interface AgentCreateReservation {
+  readonly seq: number;
+  readonly token: string;
+  readonly cwd: string;
+  readonly workspaceId: string | null;
+  boundAgentId: string | null;
+  stalled: boolean;
+  readonly atMs: number;
+}
+
+export type WorktreeReservationState =
+  | "checkout"
+  | "stalled_checkout"
+  | "provisioning_workspace"
+  | "stalled_provisioning"
+  | "completed";
+
+export interface WorktreeReservation {
+  readonly seq: number;
+  state: WorktreeReservationState;
+  readonly sourceCheckout: string;
+  readonly repoRoot: string;
+  readonly expectedWorktreePath: string;
+  actualWorktreePath: string;
+  ambiguous: boolean;
+  atMs: number;
 }
 
 export interface TryCatalogItem {
@@ -286,6 +539,7 @@ export interface TryCatalogItem {
   readonly workspaces: readonly LiveWorkspaceSummary[];
   readonly agents: readonly LiveAgentSummary[];
   readonly aggregateState: LiveWorkspaceState;
+  readonly deferredGraduate?: DeferredGraduateSummary | null;
 }
 
 export interface CatalogSnapshot {
@@ -445,4 +699,154 @@ export interface StowExecutionResult {
      */
     readonly stage: "precheck" | "archive" | "confirm" | "unregister";
   }[];
+}
+
+// ---------------------------------------------------------------------------
+// Deferred auto-graduate internal state & hook contracts
+// ---------------------------------------------------------------------------
+
+export interface AgentHookContribution {
+  readonly paths: Set<string>;
+  readonly workspaceIds: Set<string>;
+}
+
+export interface KnownWorkspaceEntry {
+  readonly cwd: string;
+  readonly realCwd: string | null;
+  readonly realpathState: "resolved" | "missing" | "pending";
+  readonly realpathPending: boolean;
+  readonly writeSeq: number;
+  readonly pendingAttemptSeq: number;
+  readonly projectId: string;
+}
+
+export interface KnownAgentLocation {
+  readonly cwd: string;
+  readonly workspaceId: string | null;
+  readonly isLive: boolean;
+}
+
+export type KnownAgentPathMap = ReadonlyMap<string, KnownAgentLocation>;
+export type KnownWorkspacePathMap = ReadonlyMap<string, KnownWorkspaceEntry>;
+
+export interface IntentTreeSets {
+  readonly sourcePath: string;
+  readonly knownTreeAgentIds: Set<string>;
+  readonly knownTreeWorkspaceIds: Set<string>;
+  readonly knownTreePaths: Set<string>;
+  readonly knownBaseAgentIds: Set<string>;
+  readonly knownBaseWorkspaceIds: Set<string>;
+  readonly knownBasePaths: Set<string>;
+  readonly knownProjectIds: Set<string>;
+  readonly anchoredBaseAgentIds: Set<string>;
+  readonly anchoredBaseWorkspaceIds: Set<string>;
+  readonly anchoredBasePaths: Set<string>;
+  readonly anchoredProjectIds: Set<string>;
+  readonly anchoredTreeAgentIds: Set<string>;
+  readonly anchoredTreePaths: Set<string>;
+  readonly anchoredTreeWorkspaceIds: Set<string>;
+  readonly agentHookContribs: Map<string, AgentHookContribution>;
+  closureRecords: HookTreeRecord[];
+  speculativeClosureRecords: HookTreeRecord[];
+  anchoredClosureRecords: HookTreeRecord[];
+  hookRecords: HookTreeRecord[];
+  anchoredHookRecords: HookTreeRecord[];
+  persistedSourceAliases: string[];
+  legacyRestoredSpeculative?: {
+    readonly agentIds: readonly string[];
+    readonly workspaceIds: readonly string[];
+    readonly paths: readonly string[];
+  } | null;
+}
+
+export interface IntentMatchTarget {
+  readonly paths?: readonly (string | null | undefined)[];
+  readonly projectId?: string | null;
+  readonly workspaceId?: string | null;
+  readonly agentId?: string | null;
+  readonly parentAgentId?: string | null;
+  readonly agentIds?: readonly (string | null | undefined)[];
+}
+
+export type StartupReconcileOutcome =
+  | {
+      readonly kind: "recovered";
+      readonly alias: PersistedGraduatedAlias | null;
+      readonly recoveryOpen: PendingRecoveryOpen;
+      readonly needsRepairSymlink?: boolean;
+    }
+  | { readonly kind: "retired" }
+  | { readonly kind: "keep"; readonly intent: PersistedDeferredIntent };
+
+export interface AgentOpenBeforeRequest {
+  readonly agentId: string;
+  readonly cwd?: string;
+  readonly workspaceId?: string;
+  readonly reason?: string;
+  readonly purpose?: string;
+  readonly env?: Record<string, string>;
+  readonly appendSystemPrompt?: readonly string[];
+  readonly labels?: Record<string, string | null>;
+}
+
+export interface WorkspaceCreateAfterEvent {
+  readonly workspace: {
+    readonly id?: string;
+    readonly cwd?: string;
+    readonly workspaceDirectory?: string;
+    readonly projectRootPath?: string;
+    readonly projectId?: string;
+    readonly parentWorkspaceId?: string | null;
+  };
+}
+
+export interface AgentCreateAfterEvent {
+  readonly agent: {
+    readonly id: string;
+    readonly cwd?: string;
+    readonly workspaceId?: string | null;
+    readonly parentAgentId?: string | null;
+    readonly labels?: Record<string, string | null>;
+  };
+}
+
+export interface ActivityHintEvent {
+  readonly agentId?: string;
+  readonly parentAgentId?: string | null;
+  readonly workspaceId?: string;
+  readonly cwd?: string;
+  readonly resetSettle?: boolean;
+  readonly wake?: boolean;
+  readonly archived?: boolean;
+  readonly workspaceArchived?: boolean;
+}
+
+export interface ImmutableIntentClosureSnapshot {
+  readonly sourcePath: string;
+  readonly treeAgentIds: ReadonlySet<string>;
+  readonly treeWorkspaceIds: ReadonlySet<string>;
+  readonly treePaths: ReadonlySet<string>;
+  readonly projectIds: ReadonlySet<string>;
+  readonly sourceAliases: readonly string[];
+}
+
+export interface MutableIntent extends IntentTreeSets {
+  readonly id: string;
+  readonly targetName: string;
+  targetPath: string;
+  readonly expectedIno: number | null;
+  readonly expectedDeviceId: number | null;
+  status: DeferredGraduateStatus;
+  revision: number;
+  readonly createdAtMs: number;
+  updatedAtMs: number;
+  quietSinceMs: number | null;
+  pauseReason: string | null;
+  pauseCode: string | null;
+  blockingReasons: readonly string[];
+  rollbackToArmedInProgress?: boolean;
+  recoverableMoveUncertain?: boolean;
+  uncommittedSchedule?: boolean;
+  uncommittedCancel?: boolean;
+  uncommittedPreviousIntent?: PersistedDeferredIntent;
 }

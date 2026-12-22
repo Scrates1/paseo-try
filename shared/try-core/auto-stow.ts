@@ -24,7 +24,7 @@ import {
   normalizeRoot,
 } from "./guards.ts";
 import type { LockAcquireOptions, RootTopology, TypedRoot } from "./guards.ts";
-import { normalizePosix } from "./posix-path.ts";
+import { isFilesystemRoot, normalizePosix } from "./posix-path.ts";
 import { collectProjectMembers, resolveSnapshotPaths } from "./session-graph.ts";
 import type { ProjectMembers, ResolvedPathMap } from "./session-graph.ts";
 import type {
@@ -201,6 +201,8 @@ export type StowEvaluator = (snapshot: HostSnapshot, onlyProjectIds?: readonly s
 export interface TwoPhaseStowOptions {
   /** Manual stow: refuse every mutation unless ALL requested projects are eligible. */
   readonly requireAll?: boolean;
+  /** Invoked synchronously under continuous `STOW_FENCE_KEY` after a project is unregistered. */
+  readonly onProjectStowedUnderFence?: (projectId: string, projectRootPath: string) => void;
 }
 
 /**
@@ -292,6 +294,7 @@ export async function runTwoPhaseStow(
     try {
       await host.unregisterProjectKeepFiles(plan.projectId);
       stowedProjectIds.push(plan.projectId);
+      options.onProjectStowedUnderFence?.(plan.projectId, plan.projectRootPath);
     } catch (error) {
       skipped.push({
         projectId: plan.projectId,
@@ -307,7 +310,7 @@ export async function runTwoPhaseStow(
 /** Configured triesRoot plus its canonical realpath (best effort). */
 export async function resolveTriesRoots(fs: Pick<FilesystemPort, "realpath">, triesRoot: string): Promise<string[]> {
   const paths = await pathVariants(fs, normalizeRoot(triesRoot, "triesRoot"));
-  return [...new Set(paths.filter((path) => path !== "/"))];
+  return [...new Set(paths.filter((path) => !isFilesystemRoot(path)))];
 }
 
 export interface AutoStowConfig {
@@ -324,6 +327,10 @@ export interface AutoStowDeps {
   /** Dedicated stow fence registry (shared with manual stow, never the lifecycle write locks). */
   readonly fenceLocks?: AsyncLockRegistry;
   readonly now?: () => number;
+  /** Optional predicate to skip projects protected by an active deferred-graduate intent. */
+  readonly shouldSkipProject?: (projectId: string, projectRootPath: string) => boolean;
+  /** Optional callback fired synchronously under `STOW_FENCE_KEY` after project unregister. */
+  readonly onProjectStowedUnderFence?: (projectId: string, projectRootPath: string) => void;
 }
 
 export class AutoStowService {
@@ -333,6 +340,8 @@ export class AutoStowService {
   readonly #now: () => number;
   readonly #configuredRoots: readonly TypedRoot[];
   readonly #idleThresholdMs: number;
+  readonly #shouldSkipProject?: (projectId: string, projectRootPath: string) => boolean;
+  readonly #onProjectStowedUnderFence?: (projectId: string, projectRootPath: string) => void;
 
   constructor(deps: AutoStowDeps, config: AutoStowConfig) {
     assertThreshold(config.idleThresholdMs);
@@ -342,6 +351,8 @@ export class AutoStowService {
     this.#now = deps.now ?? (() => Date.now());
     this.#configuredRoots = configuredRoots(config);
     this.#idleThresholdMs = config.idleThresholdMs;
+    this.#shouldSkipProject = deps.shouldSkipProject;
+    this.#onProjectStowedUnderFence = deps.onProjectStowedUnderFence;
   }
 
   get fenceLocks(): AsyncLockRegistry {
@@ -372,7 +383,7 @@ export class AutoStowService {
         }
       }
     }
-    return evaluateAutoStow({
+    const report = evaluateAutoStow({
       snapshot,
       triesRoots,
       topology,
@@ -383,6 +394,11 @@ export class AutoStowService {
       mode: "auto",
       ...(onlyProjectIds !== undefined ? { onlyProjectIds } : {}),
     });
+    if (this.#shouldSkipProject === undefined) return report;
+    const shouldSkip = this.#shouldSkipProject;
+    const decisions = report.decisions.filter((d) => !shouldSkip(d.projectId, d.projectRootPath));
+    const candidates = report.candidates.filter((c) => !shouldSkip(c.projectId, c.projectRootPath));
+    return { observationComplete: report.observationComplete, decisions, candidates };
   }
 
   /** 100% read-only dry run (safe for background timers). */
@@ -398,7 +414,15 @@ export class AutoStowService {
   ): Promise<StowExecutionResult> {
     return this.#fence.runExclusive(
       [STOW_FENCE_KEY],
-      () => runTwoPhaseStow(this.#host, (snapshot, only) => this.#evaluate(snapshot, only), projectIds),
+      () =>
+        runTwoPhaseStow(
+          this.#host,
+          (snapshot, only) => this.#evaluate(snapshot, only),
+          projectIds,
+          this.#onProjectStowedUnderFence
+            ? { onProjectStowedUnderFence: this.#onProjectStowedUnderFence }
+            : {},
+        ),
       lockOptions,
     );
   }

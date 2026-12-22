@@ -11,6 +11,7 @@ import {
   hasParentSegment,
   isAbsolutePosix,
   isFilesystemRoot,
+  isObservedSameOrSubpath,
   isSameOrSubpath,
   isStrictSubpath,
   isValidEntryName,
@@ -55,6 +56,11 @@ export type TryErrorCode =
   | "ERR_LOCK_TIMEOUT"
   | "ERR_SHARED_PROJECT"
   | "ERR_CONCURRENT_HOST_CHANGE"
+  | "ERR_SOURCE_REPLACED"
+  | "ERR_RESTART_INTERRUPTED"
+  | "ERR_ATTENTION_REQUIRED"
+  | "ERR_STOWED"
+  | "ERR_MANUAL_CLEANUP_INCOMPLETE"
   | "ERR_REMOTE_PROTOCOL_INVALID"
   | "ERR_REMOTE_TARGET_MISMATCH"
   | "ERR_REMOTE_NONCE_CONFLICT"
@@ -66,8 +72,18 @@ export type TryErrorCode =
   | "ERR_REMOTE_TIMEOUT"
   | "ERR_REMOTE_AGENT_FORBIDDEN";
 
-/** Single fence key shared by explicit stow (manual + sweeper) and host `waits: true` hooks. */
+/** Explicit allowlist of deferred-graduate statuses eligible for replace or cancel. */
+export const CANCELLABLE_DEFERRED_STATUSES: ReadonlySet<string> = new Set([
+  "armed",
+  "settling",
+  "paused",
+]);
+
+/** Single fence key shared by explicit stow (manual + sweeper), graduate, and top-level host `waits: true` hooks. */
 export const STOW_FENCE_KEY = "stow:fence";
+
+/** Terminal leaf fence key guarding only local fs lstat/move/symlink + synchronous in-memory callbacks. */
+export const FS_MOVE_FENCE_KEY = "try:fs-move-fence";
 
 export class TryCoreError extends Error {
   readonly code: TryErrorCode;
@@ -246,7 +262,7 @@ export function normalizeRoot(rootPath: string, label: string): string {
 }
 
 /** Resolve even a future destination through its nearest existing parent. */
-async function projectedRealpath(fs: Pick<FilesystemPort, "realpath">, path: string): Promise<string> {
+export async function projectedRealpath(fs: Pick<FilesystemPort, "realpath">, path: string): Promise<string> {
   let parent = normalizePosix(path);
   const suffix: string[] = [];
   while (!isFilesystemRoot(parent)) {
@@ -423,7 +439,7 @@ export interface MatchedSessions {
 
 /** `true` when `candidate` equals one of `aliases` or lives below one. */
 export function pathMatchesAliases(candidate: string, aliases: readonly string[]): boolean {
-  return aliases.some((alias) => isSameOrSubpath(alias, candidate) && !isFilesystemRoot(normalizePosix(alias)));
+  return aliases.some((alias) => isObservedSameOrSubpath(alias, candidate) && !isFilesystemRoot(normalizePosix(alias)));
 }
 
 export function isAgentBusy(agent: LiveAgentSummary): boolean {
@@ -435,26 +451,40 @@ export interface ActivityBlocker {
   readonly detail: string;
 }
 
-/**
- * Lists every activity blocker independently: busy workspace buckets, pins,
- * archiving, scripts, terminals, busy agents, attention (even for idle agents)
- * and pending permissions. Background workspaces/agents count the same.
- */
-export function describeActivityBlockers(
+export interface ActivityBlockerOptions {
+  readonly includePins?: boolean;
+  readonly allowFinishedAttention?: boolean;
+  readonly includeBackgroundWork?: boolean;
+}
+
+function workspaceFinishedAttentionOnly(
+  ws: LiveWorkspaceSummary,
+  agents: readonly LiveAgentSummary[],
+): boolean {
+  if (ws.status !== "attention") return false;
+  const members = agents.filter((a) => a.workspaceId === ws.workspaceId);
+  return members.every(
+    (a) =>
+      a.status !== "error" &&
+      a.pendingPermissionCount === 0 &&
+      (!a.requiresAttention || a.attentionReason === "finished"),
+  );
+}
+
+function collectWorkspaceBlockers(
   workspaces: readonly LiveWorkspaceSummary[],
   agents: readonly LiveAgentSummary[],
-  options: { readonly includePins?: boolean } = {},
+  options: { readonly includePins: boolean; readonly allowFinishedAttention: boolean },
 ): ActivityBlocker[] {
   const blockers: ActivityBlocker[] = [];
-  const includePins = options.includePins ?? true;
   for (const ws of workspaces) {
-    if (includePins && ws.pinnedAt !== null) {
+    if (options.includePins && ws.pinnedAt !== null) {
       blockers.push({ reason: "pinned", detail: `workspace ${ws.workspaceId} is pinned` });
     }
     if (ws.archivingAt !== null) {
       blockers.push({ reason: "archiving", detail: `workspace ${ws.workspaceId} is archiving` });
     }
-    if (ws.status !== "done") {
+    if (ws.status !== "done" && !(options.allowFinishedAttention && workspaceFinishedAttentionOnly(ws, agents))) {
       blockers.push({ reason: "workspace_busy", detail: `workspace ${ws.workspaceId} status=${ws.status}` });
     }
     if (ws.hasRunningScripts) {
@@ -467,11 +497,30 @@ export function describeActivityBlockers(
       });
     }
   }
+  return blockers;
+}
+
+function collectAgentBlockers(
+  agents: readonly LiveAgentSummary[],
+  options: { readonly allowFinishedAttention: boolean; readonly includeBackgroundWork: boolean },
+): ActivityBlocker[] {
+  const blockers: ActivityBlocker[] = [];
   for (const agent of agents) {
     if (isAgentBusy(agent)) {
       blockers.push({ reason: "agent_running", detail: `agent ${agent.agentId} status=${agent.status}` });
     }
-    if (agent.requiresAttention) {
+    if (options.includeBackgroundWork && (agent.backgroundWorkCount ?? 0) > 0) {
+      blockers.push({
+        reason: "agent_running",
+        detail: `agent ${agent.agentId} has ${agent.backgroundWorkCount} background work item(s)`,
+      });
+    }
+    const ignoreFinished =
+      options.allowFinishedAttention &&
+      agent.attentionReason === "finished" &&
+      agent.status !== "error" &&
+      agent.pendingPermissionCount === 0;
+    if (agent.requiresAttention && !ignoreFinished) {
       blockers.push({
         reason: "agent_requires_attention",
         detail: `agent ${agent.agentId} requires attention (status=${agent.status})`,
@@ -485,6 +534,25 @@ export function describeActivityBlockers(
     }
   }
   return blockers;
+}
+
+/**
+ * Lists every activity blocker independently: busy workspace buckets, pins,
+ * archiving, scripts, terminals, busy agents, attention (even for idle agents)
+ * and pending permissions. Background workspaces/agents count the same.
+ */
+export function describeActivityBlockers(
+  workspaces: readonly LiveWorkspaceSummary[],
+  agents: readonly LiveAgentSummary[],
+  options: ActivityBlockerOptions = {},
+): ActivityBlocker[] {
+  const includePins = options.includePins ?? true;
+  const allowFinishedAttention = options.allowFinishedAttention ?? false;
+  const includeBackgroundWork = options.includeBackgroundWork ?? false;
+  return [
+    ...collectWorkspaceBlockers(workspaces, agents, { includePins, allowFinishedAttention }),
+    ...collectAgentBlockers(agents, { allowFinishedAttention, includeBackgroundWork }),
+  ];
 }
 
 /** Throws when the host observation is incomplete (mutations fail closed). */

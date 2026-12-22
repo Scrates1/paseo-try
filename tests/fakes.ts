@@ -2,8 +2,20 @@
  * Pure in-memory fakes for try-core ports (no real disk, git or Paseo host).
  */
 
-import { basenamePosix, dirnamePosix, isFilesystemRoot, joinPosix, normalizePosix } from "../shared/try-core/posix-path.ts";
+import {
+  basenamePosix,
+  dirnamePosix,
+  isFilesystemRoot,
+  joinDialectWalkSegment,
+  joinPosix,
+  normalizePosix,
+  parseDialectInitialWalk,
+  parseDialectSymlinkStep,
+} from "../shared/try-core/posix-path.ts";
 import type {
+  AgentQueueObservation,
+  ArchivedAgentLineageRecord,
+  ArchivedLineageSnapshot,
   FilesystemPort,
   GitLayoutInspection,
   GitPort,
@@ -13,6 +25,9 @@ import type {
   LiveWorkspaceSummary,
   LstatInfo,
   OpenWorkspaceResult,
+  PersistedArchivedAgentsObservation,
+  PersistedWorkspaceRow,
+  PersistedWorkspacesObservation,
   RawDirEntry,
   ShallowActivityProbe,
   TryCatalogItem,
@@ -20,9 +35,9 @@ import type {
 } from "../shared/try-core/types.ts";
 
 type MemNode =
-  | { type: "dir"; dev: number; mtimeMs: number; ctimeMs: number }
-  | { type: "file"; dev: number; mtimeMs: number; ctimeMs: number }
-  | { type: "symlink"; target: string; dev: number; mtimeMs: number; ctimeMs: number };
+  | { type: "dir"; dev: number; ino: number; mtimeMs: number; ctimeMs: number }
+  | { type: "file"; dev: number; ino: number; mtimeMs: number; ctimeMs: number }
+  | { type: "symlink"; target: string; dev: number; ino: number; mtimeMs: number; ctimeMs: number };
 
 function fsError(code: string, path: string): Error & { code: string } {
   const error = new Error(`${code}: ${path}`) as Error & { code: string };
@@ -41,9 +56,14 @@ export class MemoryFs implements FilesystemPort {
   readonly probeFailures = new Set<string>();
   readonly probeOverrides = new Map<string, ShallowActivityProbe>();
   readonly listFailures = new Set<string>();
+  readonly lstatFailures = new Map<string, string>();
+  readonly realpathFailures = new Map<string, string>();
+  readonly readlinkFailures = new Map<string, string>();
+  onBeforeSymlink: ((targetPath: string, linkPath: string) => void) | null = null;
+  #nextIno = 1;
 
   constructor() {
-    this.nodes.set("/", { type: "dir", dev: 1, mtimeMs: 0, ctimeMs: 0 });
+    this.nodes.set("/", { type: "dir", dev: 1, ino: this.#nextIno++, mtimeMs: 0, ctimeMs: 0 });
   }
 
   #record(entry: string): void {
@@ -52,23 +72,42 @@ export class MemoryFs implements FilesystemPort {
   }
 
   // ----- setup helpers -----
-  addDir(path: string, options: { dev?: number; mtimeMs?: number } = {}): void {
+  addDir(path: string, options: { dev?: number; mtimeMs?: number; ino?: number } = {}): void {
     const p = normalizePosix(path);
     const parent = dirnamePosix(p);
     if (!isFilesystemRoot(p) && !this.nodes.has(parent)) this.addDir(parent, { dev: options.dev ?? 1, mtimeMs: 0 });
-    this.nodes.set(p, { type: "dir", dev: options.dev ?? this.#parentDev(p), mtimeMs: options.mtimeMs ?? 0, ctimeMs: 0 });
+    this.nodes.set(p, {
+      type: "dir",
+      dev: options.dev ?? this.#parentDev(p),
+      ino: options.ino ?? this.#nextIno++,
+      mtimeMs: options.mtimeMs ?? 0,
+      ctimeMs: 0,
+    });
   }
 
-  addFile(path: string, options: { mtimeMs?: number } = {}): void {
+  addFile(path: string, options: { mtimeMs?: number; ino?: number } = {}): void {
     const p = normalizePosix(path);
     if (!this.nodes.has(dirnamePosix(p))) this.addDir(dirnamePosix(p));
-    this.nodes.set(p, { type: "file", dev: this.#parentDev(p), mtimeMs: options.mtimeMs ?? 0, ctimeMs: 0 });
+    this.nodes.set(p, {
+      type: "file",
+      dev: this.#parentDev(p),
+      ino: options.ino ?? this.#nextIno++,
+      mtimeMs: options.mtimeMs ?? 0,
+      ctimeMs: 0,
+    });
   }
 
-  addSymlink(linkPath: string, target: string, options: { mtimeMs?: number } = {}): void {
+  addSymlink(linkPath: string, target: string, options: { mtimeMs?: number; ino?: number } = {}): void {
     const p = normalizePosix(linkPath);
     if (!this.nodes.has(dirnamePosix(p))) this.addDir(dirnamePosix(p));
-    this.nodes.set(p, { type: "symlink", target, dev: this.#parentDev(p), mtimeMs: options.mtimeMs ?? 0, ctimeMs: 0 });
+    this.nodes.set(p, {
+      type: "symlink",
+      target,
+      dev: this.#parentDev(p),
+      ino: options.ino ?? this.#nextIno++,
+      mtimeMs: options.mtimeMs ?? 0,
+      ctimeMs: 0,
+    });
   }
 
   #parentDev(p: string): number {
@@ -76,20 +115,37 @@ export class MemoryFs implements FilesystemPort {
     return parent?.dev ?? 1;
   }
 
-  /** Resolves every symlink (intermediate and final). */
+  /** Resolves every symlink (intermediate and final), honoring dialect-aware symlink targets. */
   resolve(path: string, depth = 0): string {
     if (depth > 40) throw fsError("ELOOP", path);
-    const p = normalizePosix(path);
-    if (isFilesystemRoot(p)) return p;
-    const parent = this.resolve(dirnamePosix(p), depth + 1);
-    const candidate = joinPosix(parent, basenamePosix(p));
-    const node = this.nodes.get(candidate);
-    if (node === undefined) throw fsError("ENOENT", path);
-    if (node.type === "symlink") {
-      const target = node.target.startsWith("/") ? node.target : joinPosix(parent, node.target);
-      return this.resolve(target, depth + 1);
+    const initial = parseDialectInitialWalk(path);
+    if (initial === null) throw fsError("ENOENT", path);
+    let resolved = initial.nextRoot;
+    const queue = [...initial.segments];
+    let hops = depth;
+    while (queue.length > 0) {
+      const seg = queue.shift()!;
+      if (seg === "..") {
+        resolved = dirnamePosix(resolved);
+        continue;
+      }
+      const candidate = joinDialectWalkSegment(resolved, seg);
+      const node = this.nodes.get(candidate);
+      if (node === undefined) throw fsError("ENOENT", path);
+      if (node.type === "symlink") {
+        hops += 1;
+        if (hops > 40) throw fsError("ELOOP", path);
+        const step = parseDialectSymlinkStep(resolved, node.target);
+        if (step === null) throw fsError("ENOENT", path);
+        resolved = step.nextRoot;
+        queue.unshift(...step.segments);
+        continue;
+      }
+      if (queue.length > 0 && node.type !== "dir") throw fsError("ENOTDIR", path);
+      resolved = candidate;
     }
-    return candidate;
+    if (!this.nodes.has(resolved)) throw fsError("ENOENT", path);
+    return resolved;
   }
 
   /** Resolves only the parent chain; the leaf is not followed. */
@@ -105,6 +161,7 @@ export class MemoryFs implements FilesystemPort {
       isDirectory: node.type === "dir",
       isFile: node.type === "file",
       deviceId: followedDev ?? node.dev,
+      ino: node.ino,
       mtimeMs: node.mtimeMs,
       ctimeMs: node.ctimeMs,
     };
@@ -133,13 +190,67 @@ export class MemoryFs implements FilesystemPort {
     }
   }
 
-  async lstatEntry(targetPath: string): Promise<LstatInfo | null> {
+  lstatEntrySync(targetPath: string): LstatInfo | null {
+    const p = normalizePosix(targetPath);
+    const errCode = this.lstatFailures.get(p);
+    if (errCode !== undefined) throw fsError(errCode, targetPath);
     try {
       const node = this.nodes.get(this.#lpath(targetPath));
       return node === undefined ? null : this.#info(node);
-    } catch {
-      return null;
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return null;
+      throw err;
     }
+  }
+
+  async lstatEntry(targetPath: string): Promise<LstatInfo | null> {
+    return this.lstatEntrySync(targetPath);
+  }
+
+  listEntriesSync(rootPath: string): readonly RawDirEntry[] {
+    if (this.listFailures.has(normalizePosix(rootPath))) throw fsError("EACCES", rootPath);
+    const root = this.resolve(rootPath);
+    const out: RawDirEntry[] = [];
+    for (const child of this.#children(root)) {
+      const node = this.nodes.get(child) as MemNode;
+      const entryPath = joinPosix(normalizePosix(rootPath), basenamePosix(child));
+      try {
+        const real = this.resolve(child);
+        const target = this.nodes.get(real) as MemNode;
+        const gitNode = this.nodes.get(joinPosix(real, ".git"));
+        out.push({
+          name: basenamePosix(child),
+          entryPath,
+          realPath: real,
+          isDirectory: target.type === "dir",
+          isSymlink: node.type === "symlink",
+          brokenSymlink: false,
+          deviceId: target.dev,
+          mtimeMs: target.mtimeMs,
+          ctimeMs: target.ctimeMs,
+          gitKind: gitNode === undefined ? "none" : gitNode.type === "dir" ? "dir" : "file",
+          shallowActivityMs: target.mtimeMs,
+          diskProbeComplete: true,
+        });
+      } catch {
+        out.push({
+          name: basenamePosix(child),
+          entryPath,
+          realPath: null,
+          isDirectory: false,
+          isSymlink: node.type === "symlink",
+          brokenSymlink: true,
+          deviceId: null,
+          mtimeMs: node.mtimeMs,
+          ctimeMs: node.ctimeMs,
+          gitKind: null,
+          shallowActivityMs: null,
+          diskProbeComplete: false,
+        });
+      }
+    }
+    return out;
   }
 
   async listEntries(rootPath: string): Promise<readonly RawDirEntry[]> {
@@ -249,12 +360,31 @@ export class MemoryFs implements FilesystemPort {
     for (const [key, node] of moved) this.nodes.set(to + key.slice(from.length), node);
   }
 
-  async symlink(targetPath: string, linkPath: string): Promise<void> {
+  symlinkSync(targetPath: string, linkPath: string): void {
     this.#record(`symlink ${linkPath} -> ${targetPath}`);
+    this.onBeforeSymlink?.(targetPath, linkPath);
     if (this.failSymlink) throw fsError("EPERM", linkPath);
     const link = this.#lpath(linkPath);
     if (this.nodes.has(link)) throw fsError("EEXIST", linkPath);
     this.addSymlink(link, targetPath);
+  }
+
+  async symlink(targetPath: string, linkPath: string): Promise<void> {
+    this.symlinkSync(targetPath, linkPath);
+  }
+
+  readlinkSync(targetPath: string): string {
+    const p = normalizePosix(targetPath);
+    const errCode = this.readlinkFailures.get(p);
+    if (errCode !== undefined) throw fsError(errCode, targetPath);
+    const node = this.nodes.get(this.#lpath(targetPath));
+    if (node === undefined) throw fsError("ENOENT", targetPath);
+    if (node.type !== "symlink") throw fsError("EINVAL", targetPath);
+    return node.target;
+  }
+
+  async readlink(targetPath: string): Promise<string> {
+    return this.readlinkSync(targetPath);
   }
 
   async unlink(targetPath: string): Promise<void> {
@@ -283,8 +413,15 @@ export class MemoryFs implements FilesystemPort {
     }
   }
 
-  async realpath(targetPath: string): Promise<string> {
+  realpathSync(targetPath: string): string {
+    const p = normalizePosix(targetPath);
+    const errCode = this.realpathFailures.get(p);
+    if (errCode !== undefined) throw fsError(errCode, targetPath);
     return this.resolve(targetPath);
+  }
+
+  async realpath(targetPath: string): Promise<string> {
+    return this.realpathSync(targetPath);
   }
 }
 
@@ -352,6 +489,14 @@ export class FakeGit implements GitPort {
   async moveWorktree(input: { mainRepoRoot: string; oldWorktreeDir: string; newWorktreeDir: string }): Promise<void> {
     this.#record(`worktree-move ${input.mainRepoRoot} ${input.oldWorktreeDir} ${input.newWorktreeDir}`);
     this.fs.moveRaw(input.oldWorktreeDir, input.newWorktreeDir);
+  }
+
+  async pruneWorktrees(repoDir: string): Promise<void> {
+    this.#record(`worktree-prune ${repoDir}`);
+  }
+
+  async repairWorktree(input: { readonly worktreeDir: string; readonly mainRepoRoot?: string | null }): Promise<void> {
+    this.#record(`worktree-repair ${input.mainRepoRoot ?? "-"} ${input.worktreeDir}`);
   }
 }
 
@@ -428,12 +573,30 @@ export class FakeHost implements WorkspaceHostPort {
   projects: HostProjectRecord[] = [];
   workspaces: LiveWorkspaceSummary[] = [];
   agents: LiveAgentSummary[] = [];
+  archivedLineageRecords: ArchivedAgentLineageRecord[] = [];
+  archivedLineageComplete = true;
+  archivedLineageErrors: string[] = [];
+  persistedWorkspaces: PersistedWorkspaceRow[] | null = null;
+  persistedWorkspacesComplete: boolean | null = null;
+  persistedWorkspacesStatSignature: string | null = "fake-ws-sig";
+  persistedArchivedAgentsStatSignature: string | null = "fake-agents-sig";
+  onObservePersistedWorkspacesSync: (() => void) | null = null;
+  onObservePersistedArchivedAgentsSync: (() => void) | null = null;
+  agentQueueCounts = new Map<string, number>();
+  agentQueueComplete = true;
+  agentQueueErrors: string[] = [];
+  selfServerId: string | null | undefined = undefined;
   observationComplete = true;
   failObserve = false;
   failOpen = false;
+  /** Optional hook invoked right before openDirectoryWorkspace returns. */
+  onOpenHook: ((input: { cwd: string; title?: string; graduatedFromPath?: string }) => Promise<void> | void) | null = null;
+  /** Optional hook invoked during archiveWorkspace (e.g. to simulate Phase B race). */
+  onArchiveHook: ((workspaceId: string) => Promise<void> | void) | null = null;
   /** Workspaces that silently survive archive (simulates a racing host). */
   readonly stickyWorkspaceIds = new Set<string>();
   readonly calls: string[] = [];
+  readonly graduatedFromMetadata = new Map<string, string>();
   events: string[] | null = null;
   #nextId = 1;
 
@@ -452,18 +615,112 @@ export class FakeHost implements WorkspaceHostPort {
       workspaces: [...this.workspaces],
       agents: [...this.agents],
       errors: this.observationComplete ? [] : ["page 2 failed"],
+      ...(this.selfServerId !== undefined ? { selfServerId: this.selfServerId } : {}),
     };
   }
 
-  async openDirectoryWorkspace(input: { cwd: string; title?: string; spawnAgent?: { providerModel: string } }): Promise<OpenWorkspaceResult> {
+  async observeSelfServerId(): Promise<string | null> {
+    return this.selfServerId ?? null;
+  }
+
+  #cloneArchivedRecords(): ArchivedAgentLineageRecord[] {
+    return this.archivedLineageRecords.map((rec) => ({
+      ...rec,
+      diskParentAgentId: rec.diskParentAgentId !== undefined ? rec.diskParentAgentId : rec.parentAgentId,
+      isArchivedOnDisk: rec.isArchivedOnDisk === true,
+      ...(rec.conflictingParentAgentIds !== undefined
+        ? { conflictingParentAgentIds: [...rec.conflictingParentAgentIds] }
+        : {}),
+    }));
+  }
+
+  #buildPersistedWorkspaces(): PersistedWorkspacesObservation {
+    const complete = this.persistedWorkspacesComplete ?? this.observationComplete;
+    if (!complete) return { complete: false, workspaces: [], statSignature: null };
+    const source = this.persistedWorkspaces ?? this.workspaces;
+    const workspaces: PersistedWorkspaceRow[] = source.map((w) => ({
+      workspaceId: w.workspaceId,
+      projectId: w.projectId,
+      cwd: w.cwd,
+      parentWorkspaceId: w.parentWorkspaceId ?? null,
+      isActive: "isActive" in w && typeof w.isActive === "boolean" ? w.isActive : true,
+    }));
+    return { complete: true, workspaces, statSignature: this.persistedWorkspacesStatSignature };
+  }
+
+  async observePersistedWorkspaces(): Promise<PersistedWorkspacesObservation> {
+    this.#record("observePersistedWorkspaces");
+    return this.#buildPersistedWorkspaces();
+  }
+
+  observePersistedWorkspacesSync(): PersistedWorkspacesObservation {
+    this.#record("observePersistedWorkspacesSync");
+    this.onObservePersistedWorkspacesSync?.();
+    return this.#buildPersistedWorkspaces();
+  }
+
+  async observePersistedArchivedAgents(): Promise<PersistedArchivedAgentsObservation> {
+    this.#record("observePersistedArchivedAgents");
+    return {
+      complete: this.archivedLineageComplete,
+      records: this.#cloneArchivedRecords(),
+      errors: [...this.archivedLineageErrors],
+      statSignature: this.archivedLineageComplete ? this.persistedArchivedAgentsStatSignature : null,
+      ...(this.selfServerId !== undefined ? { selfServerId: this.selfServerId } : {}),
+    };
+  }
+
+  observePersistedArchivedAgentsSync(): PersistedArchivedAgentsObservation {
+    this.#record("observePersistedArchivedAgentsSync");
+    this.onObservePersistedArchivedAgentsSync?.();
+    return {
+      complete: this.archivedLineageComplete,
+      records: this.#cloneArchivedRecords(),
+      errors: [...this.archivedLineageErrors],
+      statSignature: this.archivedLineageComplete ? this.persistedArchivedAgentsStatSignature : null,
+      ...(this.selfServerId !== undefined ? { selfServerId: this.selfServerId } : {}),
+    };
+  }
+
+  async observeArchivedLineage(): Promise<ArchivedLineageSnapshot> {
+    this.#record("observeArchivedLineage");
+    return {
+      complete: this.archivedLineageComplete,
+      records: this.#cloneArchivedRecords(),
+      errors: [...this.archivedLineageErrors],
+      ...(this.selfServerId !== undefined ? { selfServerId: this.selfServerId } : {}),
+    };
+  }
+
+  async observeAgentQueues(agentIds: readonly string[]): Promise<AgentQueueObservation> {
+    this.#record(`observeAgentQueues ${agentIds.join(",")}`);
+    const counts = new Map<string, number>();
+    for (const id of agentIds) counts.set(id, this.agentQueueCounts.get(id) ?? 0);
+    return {
+      complete: this.agentQueueComplete,
+      counts,
+      errors: [...this.agentQueueErrors],
+    };
+  }
+
+  async openDirectoryWorkspace(input: {
+    cwd: string;
+    title?: string;
+    spawnAgent?: { providerModel: string };
+    graduatedFromPath?: string;
+  }): Promise<OpenWorkspaceResult> {
     this.#record(`open ${input.cwd}${input.spawnAgent ? " +agent" : ""}`);
+    if (this.onOpenHook) await this.onOpenHook(input);
     if (this.failOpen) throw new Error("open failed");
     const id = this.#nextId++;
-    return { workspaceId: `ws-new-${id}`, projectId: `proj-new-${id}`, agentId: input.spawnAgent ? `agent-new-${id}` : null };
+    const workspaceId = `ws-new-${id}`;
+    if (input.graduatedFromPath) this.graduatedFromMetadata.set(workspaceId, input.graduatedFromPath);
+    return { workspaceId, projectId: `proj-new-${id}`, agentId: input.spawnAgent ? `agent-new-${id}` : null };
   }
 
   async archiveWorkspace(workspaceId: string): Promise<void> {
     this.#record(`archive ${workspaceId}`);
+    if (this.onArchiveHook) await this.onArchiveHook(workspaceId);
     if (this.stickyWorkspaceIds.has(workspaceId)) return;
     this.workspaces = this.workspaces.filter((w) => w.workspaceId !== workspaceId);
   }

@@ -38,21 +38,48 @@ declare module "node:fs" {
     isFile(): boolean;
     isSymbolicLink(): boolean;
   }
+  interface Stats {
+    isDirectory(): boolean;
+    isSymbolicLink(): boolean;
+    isFile(): boolean;
+    dev: number;
+    ino: number;
+    size: number;
+    mtimeMs: number;
+    ctimeMs: number;
+  }
   export function readFileSync(path: string, encoding: "utf8"): string;
-  export function writeFileSync(path: string, data: string, encoding: "utf8"): void;
+  export function writeFileSync(path: string, data: string, encoding?: "utf8"): void;
+  export function renameSync(oldPath: string, newPath: string): void;
+  export function readdirSync(path: string): string[];
   export function readdirSync(path: string, options: { withFileTypes: true }): Dirent[];
   export function existsSync(path: string): boolean;
+  export function lstatSync(path: string): Stats;
+  export function statSync(path: string): Stats;
+  export function realpathSync(path: string): string;
+  export function symlinkSync(target: string, link: string): void;
+  export function readlinkSync(path: string): string;
+  export function chmodSync(path: string, mode: number): void;
+  export function utimesSync(path: string, atime: number, mtime: number): void;
+}
+
+declare module "node:crypto" {
+  export function randomUUID(): string;
+  export function createHash(algorithm: string): {
+    update(data: string | Uint8Array, inputEncoding?: string): { digest(encoding: "hex"): string };
+  };
 }
 
 declare module "node:fs/promises" {
   export function mkdtemp(prefix: string): Promise<string>;
-  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>;
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean; maxRetries?: number; retryDelay?: number }): Promise<void>;
   export function writeFile(path: string, data: string, encoding?: "utf8"): Promise<void>;
   export function mkdir(path: string, options?: { recursive?: boolean }): Promise<string | undefined>;
 }
 
 declare module "node:path" {
   export function join(...parts: string[]): string;
+  export function resolve(...parts: string[]): string;
   export function relative(from: string, to: string): string;
   export function dirname(path: string): string;
   export const sep: string;
@@ -77,21 +104,38 @@ declare module "node:child_process" {
   export function execFileSync(
     file: string,
     args: readonly string[],
-    options: { cwd?: string; encoding: "utf8"; stdio?: readonly ("ignore" | "pipe")[] },
+    options: { cwd?: string; encoding: "utf8"; env?: Record<string, string | undefined>; stdio?: readonly ("ignore" | "pipe")[] },
   ): string;
 }
 
-declare const process: { env: Record<string, string | undefined>; cwd(): string };
+declare const process: {
+  env: Record<string, string | undefined>;
+  argv: string[];
+  cwd(): string;
+  exit(code?: number): never;
+  stdout: { write(chunk: string): boolean };
+  on(event: string, listener: (...args: unknown[]) => void): void;
+  off(event: string, listener: (...args: unknown[]) => void): void;
+};
 declare function setInterval(callback: () => void, ms: number): { unref(): void };
 declare function clearInterval(timer: ReturnType<typeof setInterval>): void;
 
 declare module "node:fs/promises" {
-  interface Stats { isDirectory(): boolean; isSymbolicLink(): boolean; isFile(): boolean; dev: number; mtimeMs: number; ctimeMs: number }
+  interface Dirent {
+    name: string;
+    isDirectory(): boolean;
+    isFile(): boolean;
+    isSymbolicLink(): boolean;
+  }
+  interface Stats { isDirectory(): boolean; isSymbolicLink(): boolean; isFile(): boolean; dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }
   export function lstat(path: string): Promise<Stats>;
   export const stat: typeof lstat;
   export function readdir(path: string): Promise<string[]>;
+  export function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;
   export function readFile(path: string, encoding: "utf8"): Promise<string>;
   export function realpath(path: string): Promise<string>;
+  export function readlink(path: string): Promise<string>;
+  export function chmod(path: string, mode: number): Promise<void>;
   export function rename(from: string, to: string): Promise<void>;
   export function utimes(path: string, atime: number, mtime: number): Promise<void>;
   export const lutimes: typeof utimes;
@@ -149,14 +193,18 @@ declare module "@getpaseo/plugin/server" {
   interface Workspace {
     id: string; projectId: string; projectRootPath: string; workspaceDirectory: string; name: string; title?: string | null;
     workspaceKind: Core["kind"]; status: Core["status"]; background?: boolean; worktreeSlug?: string;
+    parentWorkspaceId?: string | null;
     gitRuntime?: { currentBranch?: string | null; isPaseoOwnedWorktree?: boolean } | null;
     pinnedAt?: string | null; archivingAt: string | null; activityAt: string | null;
     createdAt?: string; lastUserMessageAt?: string | null; statusEnteredAt: string | null;
     diffStat?: Core["diffStat"]; scripts: { lifecycle: "running" | "stopped" }[];
     metadata?: Record<string, unknown> | null;
   }
-  interface ListOpts { includeBackground?: boolean; page?: { limit: number; cursor?: string } }
-  interface Page<T> { entries: T[]; pageInfo: { hasMore: boolean; nextCursor: string | null } }
+  export type WorkspaceUpdate =
+    | { kind: "upsert"; workspace: Workspace; subscriptionId?: string }
+    | { kind: "remove"; id: string; subscriptionId?: string };
+  interface ListOpts { includeBackground?: boolean; subscribe?: Record<string, never>; filter?: { includeArchived?: boolean }; page?: { limit: number; cursor?: string } }
+  interface Page<T> { entries: T[]; pageInfo: { hasMore: boolean; nextCursor: string | null }; subscription?: { release(): Promise<void> }; subscriptionId?: string | null }
   interface AgentConfig { provider: string; modeId?: string; thinkingOptionId?: string }
   interface WorkspaceCreateSource {
     kind: "directory";
@@ -179,6 +227,7 @@ declare module "@getpaseo/plugin/server" {
     metadata?: Record<string, unknown> | null;
     refresh(): Promise<Workspace | null>;
     setTitle(title: string): Promise<unknown>;
+    setMetadata?(patch: Record<string, unknown>): Promise<unknown>;
     agents: { create(input: { config: AgentConfig; prompt?: string }): Promise<{ id: string }> };
   }
   export interface PaseoClientApi {
@@ -186,6 +235,7 @@ declare module "@getpaseo/plugin/server" {
       projectKind: "git" | "non_git" | "directory" }[] }> };
     workspaces: {
       list(options: ListOpts): Promise<Page<Workspace>>;
+      subscribe?(handler: (update: WorkspaceUpdate) => void): () => void;
       open(input: { cwd: string }): Promise<WorkspaceHandle>;
       create?(input: {
         source: WorkspaceCreateSource | WorktreeCreateSource;
@@ -195,9 +245,13 @@ declare module "@getpaseo/plugin/server" {
       }): Promise<WorkspaceHandle>;
       archive(id: string): Promise<{ archivedAt: string | null; error: string | null }>;
     };
-    agents: { list(options: ListOpts): Promise<Page<{ agent: { id: string; cwd: string; workspaceId?: string;
-      status: Agent["status"]; attentionReason?: Agent["attentionReason"]; requiresAttention?: boolean;
-      pendingPermissions: unknown[]; updatedAt: string; createdAt: string } }>> };
+    agents: {
+      list(options: ListOpts): Promise<Page<{ agent: { id: string; cwd: string; workspaceId?: string;
+        status: Agent["status"]; attentionReason?: Agent["attentionReason"]; requiresAttention?: boolean;
+        pendingPermissions: unknown[]; updatedAt: string; createdAt: string; archivedAt?: string | null;
+        labels?: Record<string, string | null>; backgroundWork?: { count?: number; runningCount?: number } } }>>;
+      ref?(id: string): { queue?: { list(): Promise<{ held?: boolean; items: unknown[] }> } };
+    };
     terminals: { list(input: { workspaceId: string }): Promise<{ entries: unknown[] }> };
     config: { get(): Promise<{ config: { agentProfiles?: (AgentConfig & { id: string; model?: string })[] } }> };
     providers: { snapshot(): Promise<{ entries: { status: string; enabled: boolean; provider: string;
@@ -208,11 +262,28 @@ declare module "@getpaseo/plugin/server" {
     paseo: PaseoClientApi;
   }
   export interface PluginHookContext extends PluginHandlerContext { signal: AbortSignal }
+  export type PluginHookName =
+    | "workspace.create.before"
+    | "workspace.create.after"
+    | "workspace.archive.after"
+    | "worktree.create.before"
+    | "worktree.create.after"
+    | "agent.create.before"
+    | "agent.create.after"
+    | "agent.open.before"
+    | "agent.close.after"
+    | "agent.archive.after"
+    | "agent.turn.before"
+    | "agent.turn.after"
+    | "agent.permission.before"
+    | "agent.permission.after"
+    | "terminal.create.before"
+    | "command.run.before";
   export interface PluginServerContext {
     registerSettings<S>(def: Definition<S>): { read(): Promise<{ status: "ready"; values: S } | { status: "invalid"; error: string }> };
     handle<I, O>(contract: Contract<I, O>, handler: (input: I, ctx: PluginHandlerContext) => Promise<O>): void;
-    addHook(name: "workspace.create.before" | "workspace.create.after" | "agent.create.before" | "agent.open.before",
-      handler: (payload: unknown, ctx: PluginHandlerContext & { signal: AbortSignal }) => Promise<unknown>): () => void;
+    addHook(name: PluginHookName,
+      handler: (payload: unknown, ctx: PluginHookContext) => unknown): () => void;
   }
 }
 

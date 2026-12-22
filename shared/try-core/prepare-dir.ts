@@ -2,9 +2,10 @@
  * Pure directory-preparation routines shared by local lifecycle operations
  * and the remote `workspace.create.before` hook.
  *
- * Both paths acquire the same `AsyncLockRegistry` key (`create:<triesRoot>`)
- * and never invoke `host.openDirectoryWorkspace`, preventing re-entry into
- * workspace creation/open hooks.
+ * All paths acquire `create:<triesRoot>` and reserve candidate paths under
+ * `path:<canonicalTarget>` exclusively around availability + `mkdirExclusive`,
+ * releasing `path:<canonicalTarget>` BEFORE slow `git clone` I/O and never
+ * invoking `host.openDirectoryWorkspace`.
  */
 
 import {
@@ -15,8 +16,8 @@ import {
   errorMessage,
 } from "./guards.ts";
 import { parseRemote } from "./intent-parser.ts";
-import { formatDatePrefix, resolveUniqueNameAsync, slugify } from "./naming.ts";
-import { joinPosix } from "./posix-path.ts";
+import { formatDatePrefix, resolveUniqueNameAsync, slugify, stripDatePrefix } from "./naming.ts";
+import { basenamePosix, joinPosix, normalizePosix } from "./posix-path.ts";
 import type { FilesystemPort, GitPort } from "./types.ts";
 
 export interface PreparedDirectoryResult {
@@ -38,15 +39,18 @@ export interface PrepareContext {
 const MAX_EXCLUSIVE_ATTEMPTS = 64;
 
 /**
- * Reserves and creates a unique directory under `triesRoot` using atomic
- * exclusive mkdir when supported by the filesystem port, retrying on EEXIST.
+ * Reserves and creates a unique directory under `triesRoot` while holding
+ * `path:<canonicalTarget>` on `ctx.locks` across check + `mkdirExclusive`,
+ * blocking concurrent deferred-graduate forward/reverse moves on that path.
  */
-async function createUniqueDirectoryExclusive(
+export async function createUniqueDirectoryExclusive(
   ctx: PrepareContext,
   desired: string,
   label: string,
-): Promise<{ readonly name: string; readonly target: string }> {
+  signal?: AbortSignal,
+): Promise<{ readonly name: string; readonly target: string; readonly canonicalTarget: string }> {
   await ctx.fs.mkdir(ctx.triesRoot);
+  const realTriesRoot = normalizePosix(await ctx.fs.realpath(ctx.triesRoot).catch(() => ctx.triesRoot));
   const tried = new Set<string>();
   for (let attempt = 0; attempt < MAX_EXCLUSIVE_ATTEMPTS; attempt += 1) {
     const name = await resolveUniqueNameAsync(desired, async (candidate) => {
@@ -56,14 +60,21 @@ async function createUniqueDirectoryExclusive(
     assertValidEntryName(name);
     const target = assertInsideRoots(joinPosix(ctx.triesRoot, name), [ctx.triesRoot], label);
     await ctx.assertUnprotected(label, target);
-    if (ctx.fs.mkdirExclusive) {
-      const created = await ctx.fs.mkdirExclusive(target);
-      if (created) return { name, target };
-      tried.add(name);
-      continue;
-    }
-    await ctx.fs.mkdir(target);
-    return { name, target };
+    const canonicalTarget = joinPosix(realTriesRoot, name);
+    const pathLocks = canonicalTarget === target ? [`path:${target}`] : [`path:${target}`, `path:${canonicalTarget}`];
+    const reserved = await ctx.locks.runExclusive(
+      pathLocks,
+      async () => {
+        if (await ctx.fs.lexists(target)) return false;
+        if (canonicalTarget !== target && (await ctx.fs.lexists(canonicalTarget))) return false;
+        if (ctx.fs.mkdirExclusive) return ctx.fs.mkdirExclusive(target);
+        await ctx.fs.mkdir(target);
+        return true;
+      },
+      signal ? { signal } : {},
+    );
+    if (reserved) return { name, target, canonicalTarget };
+    tried.add(name);
   }
   throw new TryCoreError("ERR_NAME_EXHAUSTED", `Could not atomically reserve unique name for ${desired}`);
 }
@@ -78,7 +89,7 @@ export async function prepareNewTryDirectory(
   return ctx.locks.runExclusive(
     [`create:${ctx.triesRoot}`],
     async () => {
-      const { name, target } = await createUniqueDirectoryExclusive(ctx, desired, "new try");
+      const { name, target } = await createUniqueDirectoryExclusive(ctx, desired, "new try", input.signal);
       let warning: string | null = null;
       if (ctx.autoGitInit) {
         try {
@@ -93,7 +104,7 @@ export async function prepareNewTryDirectory(
   );
 }
 
-/** Validates remote input and clones into a fresh dated tries directory without opening a workspace. */
+/** Validates remote input, reserves target under path lock, and clones outside path/move fences. */
 export async function prepareCloneDirectory(
   ctx: PrepareContext,
   input: {
@@ -117,21 +128,54 @@ export async function prepareCloneDirectory(
   return ctx.locks.runExclusive(
     [`create:${ctx.triesRoot}`],
     async () => {
-      await ctx.fs.mkdir(ctx.triesRoot);
-      const name = await resolveUniqueNameAsync(desired, (n) => ctx.fs.lexists(joinPosix(ctx.triesRoot, n)));
-      assertValidEntryName(name);
-      const target = assertInsideRoots(joinPosix(ctx.triesRoot, name), [ctx.triesRoot], "clone target");
-      await ctx.assertUnprotected("clone target", target);
-      await ctx.git.cloneRepository({
-        remoteUrl: parsed.remoteUrl,
-        targetDir: target,
-        ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        ...(input.signal !== undefined ? { signal: input.signal } : {}),
-      });
+      const { name, target } = await createUniqueDirectoryExclusive(ctx, desired, "clone target", input.signal);
+      try {
+        await ctx.git.cloneRepository({
+          remoteUrl: parsed.remoteUrl,
+          targetDir: target,
+          ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
+          ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+          ...(input.signal !== undefined ? { signal: input.signal } : {}),
+        });
+      } catch (error) {
+        await ctx.fs.removeRecursive(target).catch(() => {});
+        throw error;
+      }
       await ctx.fs.touch(target, ctx.now());
       return { cwd: target, basename: name, warning: null };
     },
     input.signal ? { signal: input.signal } : {},
   );
+}
+
+/** Reserves a worktree destination under `triesRoot` and adds the git worktree under sorted path locks. */
+export async function prepareCutWorktreeDirectory(
+  ctx: PrepareContext,
+  input: { readonly sourceRealPath: string; readonly topic?: string | null; readonly nowMs?: number },
+): Promise<{ readonly target: string; readonly branchName: string }> {
+  const layout = await ctx.git.inspectLayout(input.sourceRealPath);
+  if (layout.kind === "non_git") throw new TryCoreError("ERR_NOT_A_GIT_REPO", `Not a git repository: ${input.sourceRealPath}`);
+  if (layout.kind === "submodule_or_unsupported") {
+    throw new TryCoreError("ERR_UNSUPPORTED_GIT_LAYOUT", "Cannot cut a worktree from a submodule");
+  }
+  const date = formatDatePrefix(input.nowMs ?? ctx.now());
+  const repoSlug = slugify(stripDatePrefix(basenamePosix(input.sourceRealPath)).rest, "repo");
+  const topicSlug = input.topic ? slugify(input.topic, "wt") : "wt";
+  const desired = `${date}-${repoSlug}-${topicSlug}`;
+  const { name, target, canonicalTarget } = await ctx.locks.runExclusive([`create:${ctx.triesRoot}`], () =>
+    createUniqueDirectoryExclusive(ctx, desired, "worktree target"),
+  );
+  const rest = name.slice(date.length + 1);
+  const topicPart = rest.startsWith(`${repoSlug}-`) ? rest.slice(repoSlug.length + 1) : rest;
+  const branchName = `try/${date}-${topicPart}`;
+  const pathKeys = [`path:${input.sourceRealPath}`, `path:${target}`, `path:${canonicalTarget}`];
+  await ctx.locks.runExclusive(pathKeys, async () => {
+    try {
+      await ctx.git.addWorktree({ repoDir: input.sourceRealPath, targetDir: target, branchName });
+    } catch (error) {
+      await ctx.fs.removeRecursive(target).catch(() => {});
+      throw error;
+    }
+  });
+  return { target, branchName };
 }

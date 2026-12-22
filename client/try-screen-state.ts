@@ -263,30 +263,45 @@ export interface TryKeyDispatch {
   readonly onEnter: (spawnAgent: boolean) => void;
 }
 
+function dispatchAltTryKey(d: TryKeyDispatch, key: string): void {
+  if (key === "n") {
+    d.prevent();
+    d.onCreate(d.query);
+    return;
+  }
+  if (key === "g") {
+    d.prevent();
+    if (d.isLocalTarget && d.current?.tier === "try" && !d.current.isSymlink) d.onGraduate(d.current.entryPath);
+    else d.onCancelPending();
+    return;
+  }
+  if (key === "r") {
+    d.prevent();
+    if (d.isLocalTarget && d.current && !d.current.isSymlink) d.onRename(d.current);
+    else d.onCancelPending();
+    return;
+  }
+  if (key !== "d") return;
+  d.prevent();
+  const targets = d.selection.length > 0 ? [...d.selection] : d.current ? [d.current] : [];
+  if (d.isLocalTarget && targets.length > 0) d.onCleanup(targets);
+  else d.onCancelPending();
+}
+
 /** Dispatches TryScreen keyboard shortcuts while disabling local-only management keys on remote hosts. */
 export function dispatchTryKey(d: TryKeyDispatch): void {
   const e = d.event;
   if (e.isComposing || e.repeat || e.ctrlKey || e.metaKey) return;
   if (e.altKey) {
     const key = (e.code?.match(/^Key([A-Z])$/)?.[1] ?? e.key).toLowerCase();
-    if (key === "n") { d.prevent(); d.onCreate(d.query); }
-    else if (key === "g") {
-      d.prevent();
-      if (d.isLocalTarget && d.current?.tier === "try" && !d.current.isSymlink) d.onGraduate(d.current.entryPath);
-      else d.onCancelPending();
-    } else if (key === "r") {
-      d.prevent();
-      if (d.isLocalTarget && d.current && !d.current.isSymlink) d.onRename(d.current);
-      else d.onCancelPending();
-    } else if (key === "d") {
-      d.prevent();
-      if (d.isLocalTarget && (d.selection.length || d.current)) d.onCleanup(d.selection.length ? [...d.selection] : [d.current!]);
-      else d.onCancelPending();
-    }
+    dispatchAltTryKey(d, key);
     return;
   }
-  if (e.key === "ArrowDown") { d.prevent(); d.onMove(d.index + 1); }
-  else if (e.key === "ArrowUp") { d.prevent(); d.onMove(d.index - 1); }
-  else if (e.key === "Escape") { d.prevent(); d.onEscape(); }
-  else if (e.key === "Enter" && d.platform === "web") { d.prevent(); d.onEnter(Boolean(e.shiftKey) || d.agentMode); }
+  if (e.key === "ArrowDown") { d.prevent(); d.onMove(d.index + 1); return; }
+  if (e.key === "ArrowUp") { d.prevent(); d.onMove(d.index - 1); return; }
+  if (e.key === "Escape") { d.prevent(); d.onEscape(); return; }
+  if (e.key === "Enter" && d.platform === "web") {
+    d.prevent();
+    d.onEnter(Boolean(e.shiftKey) || d.agentMode);
+  }
 }

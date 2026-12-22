@@ -7,6 +7,8 @@ export function useTryRpc() {
     queryCatalog: useRpc(contracts.tryCatalogQueryRpc),
     executeIntent: useRpc(contracts.tryExecuteIntentRpc),
     graduate: useRpc(contracts.tryGraduateRpc),
+    scheduleGraduate: useRpc(contracts.tryScheduleGraduateRpc),
+    cancelGraduate: useRpc(contracts.tryCancelGraduateRpc),
     rename: useRpc(contracts.tryRenameRpc),
     cleanup: useRpc(contracts.tryCleanupRpc),
     sweepNow: useRpc(contracts.trySweepNowRpc),
@@ -25,11 +27,37 @@ export type CatalogReply =
   | { readonly status: "error"; readonly requestId: number; readonly error: unknown };
 type Settled = Exclude<CatalogReply, { status: "loading" }>;
 
+const ACTIVE_DEFERRED_POLL_MS = 1_500;
+const ACTIVE_DEFERRED_STATUSES = new Set([
+  "armed",
+  "settling",
+  "claiming",
+  "archiving",
+  "moving",
+  "opening",
+]);
+
+function hasActiveDeferredEntry(data: Catalog): boolean {
+  return data.entries.some(entry => {
+    const status = entry.item.deferredGraduate?.status;
+    return status !== undefined && ACTIVE_DEFERRED_STATUSES.has(status);
+  });
+}
+
+export interface UseCatalogInput {
+  readonly query: string;
+  readonly tierFilter: Tier;
+  readonly limit: number;
+  readonly revision?: number;
+  readonly enabled?: boolean;
+}
+
 /**
  * Every committed change of RPC binding or request key gets a fresh request id, so a reply is only
  * current for the exact request instance that produced it (A -> B -> A never revives A's old reply).
  */
-export function useCatalog(query: string, tierFilter: Tier, limit: number, revision = 0, enabled = true): CatalogReply {
+export function useCatalog(input: UseCatalogInput): CatalogReply {
+  const { query, tierFilter, limit, revision = 0, enabled = true } = input;
   const queryCatalog = useRpc(contracts.tryCatalogQueryRpc);
   const key = JSON.stringify([query, tierFilter, limit, revision, enabled]);
   const [req, setReq] = useState({ rpc: queryCatalog, key, id: 1 });
@@ -51,5 +79,37 @@ export function useCatalog(query: string, tierFilter: Tier, limit: number, revis
     });
     return () => { live = false; };
   }, [queryCatalog, activeId, query, tierFilter, limit, enabled]);
-  return settled?.requestId === activeId ? settled : { status: "loading", requestId: activeId };
+
+  const pollEnabled = enabled
+    && settled?.requestId === activeId
+    && settled.status === "ready"
+    && hasActiveDeferredEntry(settled.data);
+  useEffect(() => {
+    if (!pollEnabled) return;
+    const id = activeId, rpc = queryCatalog;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNext = () => {
+      if (!live) return;
+      timer = setTimeout(() => {
+        timer = null;
+        if (!live) return;
+        rpc({ query, limit, ...(tierFilter === "all" ? {} : { tierFilter }) }).then(data => {
+          if (!live) return;
+          setSettled({ status: "ready", requestId: id, data });
+          if (hasActiveDeferredEntry(data)) scheduleNext();
+        }, error => {
+          void error;
+          if (live) scheduleNext();
+        });
+      }, ACTIVE_DEFERRED_POLL_MS);
+    };
+    scheduleNext();
+    return () => {
+      live = false;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [pollEnabled, queryCatalog, activeId, query, tierFilter, limit]);
+
+  return enabled && settled?.requestId === activeId ? settled : { status: "loading", requestId: activeId };
 }

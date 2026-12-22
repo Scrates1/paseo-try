@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -8,6 +9,12 @@ import { join, relative } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runtimeApp } from "./setup.ts";
+import {
+  auditSourceAstComplexity,
+  auditTraceProducerAst,
+  discoverAuditedTypeScriptFiles,
+  findPycacheOrPycFiles,
+} from "./repo-hygiene-audit.ts";
 
 const REPO_ROOT = join(fileURLToPath(import.meta.url), "..", "..");
 
@@ -32,7 +39,7 @@ const EXPECTED_REQUIRED_CHECKS = [
 
 const SHA_PIN_RE = /^[^@\s]+@[0-9a-f]{40}$/;
 
-function runPythonJson(args: readonly string[]): { status: number; stdout: string } {
+function runPythonJson(args: readonly string[]): { status: number; stdout: string; stderr: string } {
   for (const bin of ["python3", "python"]) {
     try {
       const stdout = execFileSync(bin, ["-B", ...args], {
@@ -40,11 +47,11 @@ function runPythonJson(args: readonly string[]): { status: number; stdout: strin
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       });
-      return { status: 0, stdout };
+      return { status: 0, stdout, stderr: "" };
     } catch (error: unknown) {
-      const err = error as { code?: string; status?: number; stdout?: string };
+      const err = error as { code?: string; status?: number; stdout?: string; stderr?: string };
       if (err.code === "ENOENT") continue;
-      return { status: err.status ?? 1, stdout: err.stdout ?? "" };
+      return { status: err.status ?? 1, stdout: err.stdout ?? "", stderr: err.stderr ?? "" };
     }
   }
   throw new Error("Neither python3 nor python is available in PATH");
@@ -155,6 +162,18 @@ function auditTopPermissions(lines: readonly YamlLine[], label: string): string[
   return violations;
 }
 
+function parseInlineEventSubkeys(inline: string, subkeys: Set<string>): boolean {
+  if (!inline.startsWith("{")) return false;
+  let branchesMain = false;
+  for (const pair of inline.slice(1, -1).split(",")) {
+    const kv = /^\s*([A-Za-z0-9_-]+)\s*:\s*(.+)$/.exec(pair);
+    if (!kv) continue;
+    subkeys.add(kv[1]!);
+    if (kv[1] === "branches" && /\bmain\b/.test(kv[2]!)) branchesMain = true;
+  }
+  return branchesMain;
+}
+
 function parseEventSubkeys(body: readonly YamlLine[], eventName: string): { present: boolean; inline: string; subkeys: Set<string>; branchesMain: boolean } {
   const subkeys = new Set<string>();
   let eventIndent = -1;
@@ -172,14 +191,7 @@ function parseEventSubkeys(body: readonly YamlLine[], eventName: string): { pres
       present = true;
       eventIndent = line.indent;
       inline = (m[1] ?? "").trim();
-      if (inline.startsWith("{")) {
-        for (const pair of inline.slice(1, -1).split(",")) {
-          const kv = /^\s*([A-Za-z0-9_-]+)\s*:\s*(.+)$/.exec(pair);
-          if (!kv) continue;
-          subkeys.add(kv[1]!);
-          if (kv[1] === "branches" && /\bmain\b/.test(kv[2]!)) branchesMain = true;
-        }
-      }
+      branchesMain = parseInlineEventSubkeys(inline, subkeys);
       continue;
     }
     if (inBranches && line.indent <= branchesIndent) inBranches = false;
@@ -323,8 +335,34 @@ function auditWorkflowSource(source: string, label: string, requireCiMainTrigger
 }
 
 interface TsNode {
+  readonly kind: number;
+  readonly parent?: TsNode;
   getStart(sourceFile?: TsSourceFile): number;
   getEnd(): number;
+  getText(sourceFile?: TsSourceFile): string;
+}
+
+interface TsFunctionLikeNode extends TsNode {
+  readonly name?: TsNode;
+  readonly parameters?: readonly TsNode[];
+  readonly body?: TsNode;
+}
+
+interface TsConstructorNode extends TsFunctionLikeNode {
+  readonly _ctorBrand?: never;
+}
+
+interface TsNamedBindingNode extends TsNode {
+  readonly name?: TsNode;
+}
+
+interface TsCallNode extends TsNode {
+  readonly expression: TsNode;
+  readonly arguments: readonly TsNode[];
+}
+
+interface TsBinaryNode extends TsNode {
+  readonly operatorToken: { readonly kind: number };
 }
 
 interface TsIdentifier extends TsNode {
@@ -354,6 +392,7 @@ interface TsImportDeclaration extends TsNode {
 
 interface TsSourceFile extends TsNode {
   readonly statements: readonly TsNode[];
+  getLineAndCharacterOfPosition(position: number): { readonly line: number; readonly character: number };
 }
 
 interface TsDiagnostic {
@@ -394,6 +433,11 @@ interface TsApi {
   readonly ModuleKind: { readonly ESNext: number };
   readonly JsxEmit: { readonly ReactJSX: number };
   readonly ScriptKind: { readonly TS: number; readonly TSX: number };
+  readonly SyntaxKind: {
+    readonly AmpersandAmpersandToken: number;
+    readonly BarBarToken: number;
+    readonly QuestionQuestionToken: number;
+  };
   createSourceFile(
     fileName: string,
     sourceText: string,
@@ -402,9 +446,32 @@ interface TsApi {
     scriptKind?: number,
   ): TsSourceFile;
   createProgram(rootNames: readonly string[], options: TsCompilerOptions, host: TsCompilerHost): TsProgram;
+  forEachChild(node: TsNode, cbNode: (node: TsNode) => void): void;
   isImportDeclaration(node: TsNode): node is TsImportDeclaration;
   isNamespaceImport(node: TsNode): node is TsNamespaceImport;
   isNamedImports(node: TsNode): node is TsNamedImports;
+  isFunctionDeclaration(node: TsNode): node is TsFunctionLikeNode;
+  isFunctionExpression(node: TsNode): node is TsFunctionLikeNode;
+  isArrowFunction(node: TsNode): node is TsFunctionLikeNode;
+  isMethodDeclaration(node: TsNode): node is TsFunctionLikeNode;
+  isConstructorDeclaration(node: TsNode): node is TsConstructorNode;
+  isGetAccessorDeclaration(node: TsNode): node is TsFunctionLikeNode;
+  isSetAccessorDeclaration(node: TsNode): node is TsFunctionLikeNode;
+  isVariableDeclaration(node: TsNode): node is TsNamedBindingNode;
+  isPropertyAssignment(node: TsNode): node is TsNamedBindingNode;
+  isCallExpression(node: TsNode): node is TsCallNode;
+  isIfStatement(node: TsNode): boolean;
+  isConditionalExpression(node: TsNode): boolean;
+  isForStatement(node: TsNode): boolean;
+  isForInStatement(node: TsNode): boolean;
+  isForOfStatement(node: TsNode): boolean;
+  isWhileStatement(node: TsNode): boolean;
+  isDoStatement(node: TsNode): boolean;
+  isSwitchStatement(node: TsNode): boolean;
+  isTryStatement(node: TsNode): boolean;
+  isCaseClause(node: TsNode): boolean;
+  isCatchClause(node: TsNode): boolean;
+  isBinaryExpression(node: TsNode): node is TsBinaryNode;
 }
 
 const runtimeRequire = createRequire(join(runtimeApp, "package.json"));
@@ -485,7 +552,86 @@ function findUnusedImports(source: string, fileLabel: string): string[] {
     .map((binding) => `${fileLabel}: unused import '${binding.name}'`);
 }
 
-describe("repository hygiene & supply-chain invariants", () => {
+function buildValidTraceFixture(): string {
+  return [
+    'import { DeferredGraduateScheduler } from "../server/deferred-graduate-scheduler.ts";',
+    'import { LifecycleService } from "../shared/try-core/index.ts";',
+    "const SOURCE_PATH = '/a';",
+    "void DeferredGraduateScheduler; void LifecycleService;",
+    "function buildSnapshot(h: any) {",
+    "  return Object.freeze({",
+    "    parentState: 'idle', childState: 'none', childDetached: false, childWorktreeOpen: false,",
+    "    pendingNotif: false,",
+    "    admSlot1: h.slot1Token !== null && h.scheduler.hasPendingAgentAdmission(h.slot1Token),",
+    "    admSlot2: h.slot2Token !== null && h.scheduler.hasPendingAgentAdmission(h.slot2Token),",
+    "    claimDirty: h.scheduler.isActiveClaimDirty(SOURCE_PATH),",
+    "    schedState: h.scheduler.getObservedStatus(SOURCE_PATH),",
+    "    stowFenceHeld: h.stowFenceOwner, fsMoveFenceHeld: h.graduateHoldsFsMoveFence,",
+    "    symlinkFailed: false, symlinkPreserved: h.fs.lstatEntrySync(SOURCE_PATH)?.isSymlink === true,",
+    "    aliasPublished: h.scheduler.hasPersistedAliasEntry(SOURCE_PATH),",
+    "    committedWhileBusy: false, committedOnError: false, activityBudget: 2,",
+    "  });",
+    "}",
+  ].join("\n");
+}
+
+async function makeTempSpecGuardRepo(options: {
+  readonly omitStateKey?: "stowFenceHeld" | "fsMoveFenceHeld";
+  readonly mutateManifest?: (manifest: Record<string, unknown>) => void;
+}): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-try-sg-repo-"));
+  await mkdir(join(dir, "specs"), { recursive: true });
+  await mkdir(join(dir, "tests"), { recursive: true });
+  for (const specFile of [
+    "DeferredGraduate.tla",
+    "DeferredGraduate.cfg",
+    "DeferredGraduateBrokenSkipFence.cfg",
+    "RemoteTryProtocol.tla",
+    "RemoteTryProtocolTrace.cfg",
+  ]) {
+    await writeFile(join(dir, "specs", specFile), readFileSync(join(REPO_ROOT, "specs", specFile), "utf8"), "utf8");
+  }
+  await writeFile(join(dir, "tests", "remote-spec-trace.test.ts"), "// placeholder\n", "utf8");
+  const fullManifest = JSON.parse(readFileSync(join(REPO_ROOT, "specs", "spec-guard.json"), "utf8")) as {
+    specs: Array<Record<string, unknown>>;
+    brokenMutations: Array<Record<string, unknown>>;
+    traces: Array<Record<string, unknown>>;
+  };
+  const compactManifest: Record<string, unknown> = {
+    specs: [
+      {
+        label: "deferred-graduate-fast",
+        spec: "specs/DeferredGraduate.tla",
+        config: "specs/DeferredGraduate.cfg",
+        mode: "safety",
+        minDistinctStates: 1,
+      },
+    ],
+    brokenMutations: fullManifest.brokenMutations.filter((m) => m.label === "skip-two-phase-fence"),
+    traces: fullManifest.traces.filter((t) => t.spec === "specs/DeferredGraduate.tla"),
+  };
+  options.mutateManifest?.(compactManifest);
+  await writeFile(join(dir, "specs", "spec-guard.json"), JSON.stringify(compactManifest, null, 2), "utf8");
+
+  const omitLine = options.omitStateKey ? `delete row.${options.omitStateKey};` : "";
+  const producerCode = [
+    'import { writeFileSync } from "node:fs";',
+    "const row: Record<string, unknown> = {",
+    '  parentState: "running", childState: "none", childDetached: false, childWorktreeOpen: false,',
+    '  pendingNotif: false, admSlot1: false, admSlot2: false, claimDirty: false, schedState: "none",',
+    '  stowFenceHeld: "none", fsMoveFenceHeld: false, symlinkFailed: false, symlinkPreserved: false,',
+    "  aliasPublished: false, committedWhileBusy: false, committedOnError: false, activityBudget: 2,",
+    "};",
+    omitLine,
+    "const line0 = JSON.stringify({ state: row });",
+    'const line1 = JSON.stringify({ action: "ScheduleIntent", state: { ...row, schedState: "armed" } });',
+    'writeFileSync(process.env.SPEC_GUARD_TRACE_PATH!, `${line0}\\n${line1}\\n`, "utf8");',
+  ].join("\n");
+  await writeFile(join(dir, "tests", "deferred-graduate-trace.ts"), producerCode, "utf8");
+  return dir;
+}
+
+describe("repository hygiene & CI workflow supply-chain invariants", () => {
   it("contains all required governance and packaging files (non-empty)", () => {
     for (const rel of REQUIRED_GOVERNANCE_FILES) {
       const full = join(REPO_ROOT, rel);
@@ -494,7 +640,7 @@ describe("repository hygiene & supply-chain invariants", () => {
     }
   });
 
-  it("enforces SHA-pinned actions, step-scoped with.persist-credentials: false, least-privilege permissions, job-level timeouts, and deadlock-free PR triggers", () => {
+  it("audits live workflow files and sync_branch_rules required checks", () => {
     const wfDir = join(REPO_ROOT, ".github", "workflows");
     const files = readdirSync(wfDir, { withFileTypes: true })
       .filter((e) => e.isFile() && (e.name.endsWith(".yml") || e.name.endsWith(".yaml")))
@@ -521,91 +667,32 @@ describe("repository hygiene & supply-chain invariants", () => {
       report.candidateRequiredChecks.map((c) => c.name),
       [...EXPECTED_REQUIRED_CHECKS],
     );
-
-    const validSha = "11bd71901bbe5b1630ceea73d27597364c9af683";
-    const badPathFilter = [
-      "name: CI",
-      "on:",
-      "  push:",
-      "    branches: [main]",
-      "  pull_request:",
-      "    branches: [main]",
-      "    paths: [\"docs/**\"]",
-      "permissions:",
-      "  contents: read",
-      "jobs:",
-      "  j:",
-      "    runs-on: ubuntu-latest",
-      "    timeout-minutes: 10",
-      "    steps:",
-      `      - uses: actions/checkout@${validSha}`,
-      "        with:",
-      "          persist-credentials: false",
-    ].join("\n");
-    assert.ok(auditWorkflowSource(badPathFilter, "ci.yml", true).some((m) => m.includes("paths")));
-
-    const badEnvPersist = [
-      "name: CI",
-      "on:",
-      "  push:",
-      "    branches: [main]",
-      "  pull_request:",
-      "    branches: [main]",
-      "permissions:",
-      "  contents: read",
-      "jobs:",
-      "  j:",
-      "    runs-on: ubuntu-latest",
-      "    timeout-minutes: 10",
-      "    steps:",
-      `      - uses: actions/checkout@${validSha}`,
-      "        env:",
-      "          persist-credentials: false",
-    ].join("\n");
-    assert.ok(auditWorkflowSource(badEnvPersist, "ci.yml", true).some((m) => m.includes("with.persist-credentials")));
-
-    const badWritePerm = [
-      "name: CI",
-      "on:",
-      "  push:",
-      "    branches: [main]",
-      "  pull_request:",
-      "    branches: [main]",
-      "permissions:",
-      "  contents: read",
-      "  issues: write",
-      "jobs:",
-      "  j:",
-      "    runs-on: ubuntu-latest",
-      "    timeout-minutes: 10",
-      "    steps:",
-      `      - uses: actions/checkout@${validSha}`,
-      "        with:",
-      "          persist-credentials: false",
-    ].join("\n");
-    assert.ok(auditWorkflowSource(badWritePerm, "ci.yml", true).some((m) => m.includes("issues: write")));
-
-    const badStepTimeout = [
-      "name: CI",
-      "on:",
-      "  push:",
-      "    branches: [main]",
-      "  pull_request:",
-      "    branches: [main]",
-      "permissions:",
-      "  contents: read",
-      "jobs:",
-      "  j:",
-      "    runs-on: ubuntu-latest",
-      "    steps:",
-      `      - uses: actions/checkout@${validSha}`,
-      "        timeout-minutes: 10",
-      "        with:",
-      "          persist-credentials: false",
-    ].join("\n");
-    assert.ok(auditWorkflowSource(badStepTimeout, "ci.yml", true).some((m) => m.includes("job-level 'timeout-minutes'")));
   });
 
+  it("rejects workflow path filters, env-level persist-credentials, write permissions, and step-only timeouts", () => {
+    const validSha = "11bd71901bbe5b1630ceea73d27597364c9af683";
+    const mk = (extraPr: string[], perms: string[], jobExtra: string[], stepExtra: string[]) =>
+      [
+        "name: CI", "on:", "  push:", "    branches: [main]", "  pull_request:", "    branches: [main]",
+        ...extraPr, "permissions:", ...perms, "jobs:", "  j:", "    runs-on: ubuntu-latest",
+        ...jobExtra, "    steps:", `      - uses: actions/checkout@${validSha}`, ...stepExtra,
+      ].join("\n");
+
+    const badPath = mk(['    paths: ["docs/**"]'], ["  contents: read"], ["    timeout-minutes: 10"], ["        with:", "          persist-credentials: false"]);
+    assert.ok(auditWorkflowSource(badPath, "ci.yml", true).some((m) => m.includes("paths")));
+
+    const badEnv = mk([], ["  contents: read"], ["    timeout-minutes: 10"], ["        env:", "          persist-credentials: false"]);
+    assert.ok(auditWorkflowSource(badEnv, "ci.yml", true).some((m) => m.includes("with.persist-credentials")));
+
+    const badWrite = mk([], ["  contents: read", "  issues: write"], ["    timeout-minutes: 10"], ["        with:", "          persist-credentials: false"]);
+    assert.ok(auditWorkflowSource(badWrite, "ci.yml", true).some((m) => m.includes("issues: write")));
+
+    const badTimeout = mk([], ["  contents: read"], [], ["        timeout-minutes: 10", "        with:", "          persist-credentials: false"]);
+    assert.ok(auditWorkflowSource(badTimeout, "ci.yml", true).some((m) => m.includes("job-level 'timeout-minutes'")));
+  });
+});
+
+describe("architectural layer rules, unused imports & AST complexity budgets", () => {
   it("enforces architectural layer rules and forbidden patterns against relative root-entrypoint and parent-traversal probes", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "paseo-try-layer-probe-"));
     try {
@@ -665,28 +752,308 @@ describe("repository hygiene & supply-chain invariants", () => {
       findUnusedImports('import { unusedFn } from "./mod.ts";\nexport const s = "unusedFn";\n', "fixture.ts"),
       ["fixture.ts: unused import 'unusedFn'"],
     );
-    assert.deepEqual(
-      findUnusedImports('import { $used } from "./mod.ts";\nexport const v = $used + 1;\n', "fixture.ts"),
-      [],
-    );
-    assert.deepEqual(
-      findUnusedImports('import { sample } from "./mod.ts";\nexport const s = `${/* } */ sample}`;\n', "fixture.ts"),
-      [],
-    );
+    assert.deepEqual(findUnusedImports('import { $used } from "./mod.ts";\nexport const v = $used + 1;\n', "fixture.ts"), []);
+    assert.deepEqual(findUnusedImports('import { sample } from "./mod.ts";\nexport const s = `${/* } */ sample}`;\n', "fixture.ts"), []);
     assert.deepEqual(
       findUnusedImports('import { sample } from "./mod.ts";\nexport const s = `${1 /* sample */}`;\n', "fixture.ts"),
       ["fixture.ts: unused import 'sample'"],
     );
+    assert.deepEqual(findUnusedImports('export const s = `\nimport { fake } from "./mod.ts";\n`;\n', "fixture.ts"), []);
     assert.deepEqual(
-      findUnusedImports('export const s = `\nimport { fake } from "./mod.ts";\n`;\n', "fixture.ts"),
+      findUnusedImports('import { View, type Foo } from "./mod.ts";\nexport function C(x: Foo) { return <View />; }\n', "fixture.tsx"),
       [],
     );
-    assert.deepEqual(
-      findUnusedImports(
-        'import { View, type Foo } from "./mod.ts";\nexport function C(x: Foo) { return <View />; }\n',
-        "fixture.tsx",
+  });
+
+  it("enforces dynamic whole-repo TypeScript AST complexity budgets, zero __pycache__, and trace-producer AST purity", () => {
+    assert.deepEqual(findPycacheOrPycFiles(REPO_ROOT), []);
+    const audited = discoverAuditedTypeScriptFiles(REPO_ROOT);
+    assert.ok(audited.includes("shared/try-core/deferred-tree.ts"));
+    assert.ok(audited.includes("server/deferred-graduate-recovery.ts"));
+    assert.ok(audited.includes("tests/deferred-graduate-trace.ts"));
+    assert.ok(audited.includes("tests/core-purity.test.ts"));
+    assert.ok(audited.includes("tests/repo-hygiene-audit.ts"));
+    for (const rel of audited) {
+      if (rel.startsWith("tests/")) continue;
+      const lineCount = readFileSync(join(REPO_ROOT, rel), "utf8").split("\n").length;
+      assert.ok(lineCount <= 885, `${rel} exceeded 885 lines (${lineCount})`);
+    }
+    const violations = audited.flatMap((rel) =>
+      auditSourceAstComplexity(readFileSync(join(REPO_ROOT, rel), "utf8"), rel),
+    );
+    assert.deepEqual(violations, []);
+    const traceSrc = readFileSync(join(REPO_ROOT, "tests", "deferred-graduate-trace.ts"), "utf8");
+    assert.deepEqual(auditTraceProducerAst(traceSrc, "tests/deferred-graduate-trace.ts"), []);
+  });
+});
+
+function computeStepChainSha256(nonce: string, scenario: string, rawLines: readonly string[]): string {
+  let acc = "init";
+  for (let i = 0; i < rawLines.length; i += 1) {
+    acc = createHash("sha256").update(`${acc}:${nonce}:${scenario}:${i}:${rawLines[i]!}`, "utf8").digest("hex");
+  }
+  return acc;
+}
+
+describe("AST complexity, spec-guard & trace-producer negative controls", () => {
+  it("negative controls (1-4 & B-06): FunctionDeclaration-only legacy exemption scoping, container scopes, duplicate rejection, and nested ternaries", () => {
+    const autoStowPath = "shared/try-core/auto-stow.ts";
+    const branches23 = Array.from({ length: 23 }, (_, i) => `if (k === ${i}) return ${i};`).join("\n");
+
+    const topValid = `export function evaluateProjectStow(k: number) {\n${branches23}\nreturn 0;\n}`;
+    assert.deepEqual(auditSourceAstComplexity(topValid, autoStowPath), []);
+
+    const tryScreenNoLongerExempt = `export function TryScreen(k: number) {\n${branches23}\nreturn 0;\n}`;
+    assert.ok(auditSourceAstComplexity(tryScreenNoLongerExempt, "client/try-screen.tsx").some((m) => m.includes("branches=23/22")));
+
+    const fnExpr = `const unrelated = function evaluateProjectStow(k: number) {\n${branches23}\nreturn 0;\n}; void unrelated;`;
+    assert.ok(auditSourceAstComplexity(fnExpr, autoStowPath).some((m) => m.includes("evaluateProjectStow") && m.includes("branches=23/22")));
+
+    const arrowBind = `export const evaluateProjectStow = (k: number) => {\n${branches23}\nreturn 0;\n};`;
+    assert.ok(auditSourceAstComplexity(arrowBind, autoStowPath).some((m) => m.includes("evaluateProjectStow") && m.includes("branches=23/22")));
+
+    const nestedFn = `function Wrapper() { function evaluateProjectStow(k: number) {\n${branches23}\nreturn 0;\n} return evaluateProjectStow; }`;
+    assert.ok(auditSourceAstComplexity(nestedFn, autoStowPath).some((m) => m.includes("Wrapper > evaluateProjectStow") && m.includes("branches=23/22")));
+
+    const classMethod = `class Wrapper { evaluateProjectStow(k: number) {\n${branches23}\nreturn 0;\n} }`;
+    assert.ok(auditSourceAstComplexity(classMethod, autoStowPath).some((m) => m.includes("class:Wrapper > evaluateProjectStow") && m.includes("branches=23/22")));
+
+    const objMethod = `const box = { evaluateProjectStow(k: number) {\n${branches23}\nreturn 0;\n} }; void box;`;
+    assert.ok(auditSourceAstComplexity(objMethod, autoStowPath).some((m) => m.includes("object:box > evaluateProjectStow") && m.includes("branches=23/22")));
+
+    const blockFn = `if (true) { function evaluateProjectStow(k: number) {\n${branches23}\nreturn 0;\n} }`;
+    assert.ok(auditSourceAstComplexity(blockFn, autoStowPath).some((m) => m.includes("<if> > <block> > evaluateProjectStow") && m.includes("branches=23/22")));
+
+    const forInitFn = `for (let evaluateProjectStow = (k: number) => {\n${branches23}\nreturn 0;\n}; false; ) { void evaluateProjectStow; }`;
+    assert.ok(auditSourceAstComplexity(forInitFn, autoStowPath).some((m) => m.includes("<for> > evaluateProjectStow") && m.includes("branches=23/22")));
+
+    const switchDiscFn = `switch ((function evaluateProjectStow(k: number) {\n${branches23}\nreturn 0;\n})(1)) { default: break; }`;
+    assert.ok(auditSourceAstComplexity(switchDiscFn, autoStowPath).some((m) => m.includes("<switch> > evaluateProjectStow") && m.includes("branches=23/22")));
+
+    const nsFn = `namespace Wrapper { export function evaluateProjectStow(k: number) {\n${branches23}\nreturn 0;\n} }`;
+    assert.ok(auditSourceAstComplexity(nsFn, autoStowPath).some((m) => m.includes("namespace:Wrapper > evaluateProjectStow") && m.includes("branches=23/22")));
+
+    const dupTop = [
+      `export function evaluateProjectStow(k: number) {\n${branches23}\nreturn 0;\n}`,
+      "function evaluateProjectStow() { return 0; }",
+    ].join("\n");
+    const vDup = auditSourceAstComplexity(dupTop, autoStowPath);
+    assert.equal(vDup.length, 1);
+    assert.ok(vDup[0]!.includes("duplicate legacy complexity exemption"));
+
+    const extracted5 = "export function helper(a: number, b: number, c: number, d: number, e: number) { return a + b + c + d + e; }";
+    assert.ok(auditSourceAstComplexity(extracted5, "shared/try-core/deferred-tree.ts").some((m) => m.includes("params=5/4")));
+    assert.ok(auditSourceAstComplexity(extracted5, "server/deferred-graduate-recovery.ts").some((m) => m.includes("params=5/4")));
+
+    const bodyTernary = "export function f(x: number) { return x > 0 ? (x > 1 ? (x > 2 ? (x > 3 ? (x > 4 ? 5 : 4) : 3) : 2) : 1) : 0; }";
+    assert.ok(auditSourceAstComplexity(bodyTernary, "shared/try-core/deferred-tree.ts").some((m) => m.includes("depth=5/4")));
+
+    const paramInitTernary = "export function f(x: number, y = x > 0 ? (x > 1 ? (x > 2 ? (x > 3 ? (x > 4 ? 5 : 4) : 3) : 2) : 1) : 0) { return y; }";
+    assert.ok(auditSourceAstComplexity(paramInitTernary, "shared/try-core/deferred-tree.ts").some((m) => m.includes("depth=5/4")));
+
+    const objDestructTernary = "export function f({ a: { b = 1 ? (2 ? (3 ? (4 ? (5 ? 6 : 5) : 4) : 3) : 2) : 1 } }: any) { return b; }";
+    assert.ok(auditSourceAstComplexity(objDestructTernary, "shared/try-core/deferred-tree.ts").some((m) => m.includes("depth=5/4")));
+
+    const arrDestructTernary = "export function f([[b = 1 ? (2 ? (3 ? (4 ? (5 ? 6 : 5) : 4) : 3) : 2) : 1]]: any) { return b; }";
+    assert.ok(auditSourceAstComplexity(arrDestructTernary, "shared/try-core/deferred-tree.ts").some((m) => m.includes("depth=5/4")));
+  });
+});
+
+describe("spec-guard manifest & attestation negative controls", () => {
+  it("negative controls (5-7c): spec_guard.py rejects missing state keys, missing traces, static traces, valid-digest bad attestation sub-cases, and row-0 action", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "paseo-try-sg-row-"));
+    try {
+      const badTrace = join(tmp, "missing-fence.jsonl");
+      const baseState = {
+        parentState: "running", childState: "none", childDetached: false, childWorktreeOpen: false,
+        pendingNotif: false, admSlot1: false, admSlot2: false, claimDirty: false, schedState: "none",
+        symlinkFailed: false, symlinkPreserved: false, aliasPublished: false, committedWhileBusy: false,
+        committedOnError: false, activityBudget: 2,
+      };
+      await writeFile(badTrace, `${JSON.stringify({ state: baseState })}\n${JSON.stringify({ action: "ScheduleIntent", state: baseState })}\n`);
+      const r5 = runPythonJson([
+        "-c",
+        `import sys; from pathlib import Path; sys.path.insert(0, "scripts"); import spec_guard as sg; sg.parse_trace_file(Path(${JSON.stringify(badTrace)}), set(sg.parse_spec_variables(Path("specs/DeferredGraduate.tla"))))`,
+      ]);
+      assert.notEqual(r5.status, 0);
+
+      const fullState = { ...baseState, stowFenceHeld: "none", fsMoveFenceHeld: false };
+      const row0ActionNull = join(tmp, "row0-null.jsonl");
+      await writeFile(row0ActionNull, `${JSON.stringify({ action: null, state: fullState })}\n${JSON.stringify({ action: "ScheduleIntent", state: fullState })}\n`);
+      const r7c = runPythonJson([
+        "-c",
+        `import sys; from pathlib import Path; sys.path.insert(0, "scripts"); import spec_guard as sg; sg.parse_trace_file(Path(${JSON.stringify(row0ActionNull)}), set(sg.parse_spec_variables(Path("specs/DeferredGraduate.tla"))))`,
+      ]);
+      assert.notEqual(r7c.status, 0);
+
+      // (7)(b) Valid-digest attestation negative controls across all 4 sub-cases with specific error assertions
+      const goodTrace = join(tmp, "good.jsonl");
+      const line0 = JSON.stringify({ state: fullState });
+      const line1 = JSON.stringify({ action: "ScheduleIntent", state: { ...fullState, schedState: "armed" } });
+      const traceText = `${line0}\n${line1}\n`;
+      await writeFile(goodTrace, traceText, "utf8");
+      const traceSha = createHash("sha256").update(traceText, "utf8").digest("hex");
+      const validChain = computeStepChainSha256("n1", "cancel-intent", [line0, line1]);
+      const baseWitness = {
+        lifecycleEmissionCount: 1, onAgentCreateBeforeCalls: 0, onAgentCreateCompleteCalls: 0,
+        onActivityHintCalls: 0, tickCalls: 0, scheduleCalls: 1, cancelCalls: 0,
+      };
+      const attestCases: readonly { readonly name: string; readonly body: Record<string, unknown>; readonly errSub: string }[] = [
+        { name: "float-tc", body: { nonce: "n1", scenario: "cancel-intent", traceSha256: traceSha, stepChainSha256: validChain, transitionCount: 2.9, witnessCounts: baseWitness }, errSub: "attestation transitionCount invalid" },
+        { name: "bool-tc", body: { nonce: "n1", scenario: "cancel-intent", traceSha256: traceSha, stepChainSha256: validChain, transitionCount: true, witnessCounts: baseWitness }, errSub: "attestation transitionCount invalid" },
+        { name: "wrong-int-tc", body: { nonce: "n1", scenario: "cancel-intent", traceSha256: traceSha, stepChainSha256: validChain, transitionCount: 99, witnessCounts: baseWitness }, errSub: "attestation transitionCount invalid" },
+        { name: "wrong-nonce", body: { nonce: "n-wrong", scenario: "cancel-intent", traceSha256: traceSha, stepChainSha256: validChain, transitionCount: 1, witnessCounts: baseWitness }, errSub: "attestation nonce mismatch" },
+      ];
+      for (const tc of attestCases) {
+        const p = join(tmp, `${tc.name}.json`);
+        await writeFile(p, JSON.stringify(tc.body), "utf8");
+        const res = runPythonJson([
+          "-c",
+          `import sys; from pathlib import Path; sys.path.insert(0, "scripts"); import spec_guard as sg; sg.verify_attestation(Path(${JSON.stringify(p)}), Path(${JSON.stringify(goodTrace)}), [${JSON.stringify(line0)}, ${JSON.stringify(line1)}], nonce="n1", scenario="cancel-intent")`,
+        ]);
+        assert.notEqual(res.status, 0, `${tc.name}: expected nonzero exit`);
+        assert.ok(res.stderr.includes(tc.errSub), `${tc.name}: expected '${tc.errSub}' in stderr, got: ${res.stderr}`);
+      }
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("negative controls (B-07 & B-R6): end-to-end spec_guard.py verify --repo <tempRepo> CLI rejects missing fence keys, static trace, and cross-swapped producers", async () => {
+    const rStow = await makeTempSpecGuardRepo({ omitStateKey: "stowFenceHeld" });
+    const rMove = await makeTempSpecGuardRepo({ omitStateKey: "fsMoveFenceHeld" });
+    const rStatic = await makeTempSpecGuardRepo({
+      mutateManifest: (m) => {
+        (m.traces as Array<Record<string, unknown>>)[0]!.trace = "specs/fake.jsonl";
+      },
+    });
+    const rBothKeys = await makeTempSpecGuardRepo({
+      mutateManifest: (m) => {
+        (m.traces as Array<Record<string, unknown>>)[0]!.producerCmd =
+          "node --experimental-strip-types --test tests/remote-spec-trace.test.ts";
+      },
+    });
+    const rSwapped = await makeTempSpecGuardRepo({
+      mutateManifest: (m) => {
+        const tr0 = (m.traces as Array<Record<string, unknown>>)[0]!;
+        delete tr0.producer;
+        tr0.producerCmd = "node --experimental-strip-types --test tests/remote-spec-trace.test.ts";
+      },
+    });
+    try {
+      const outStow = runPythonJson(["scripts/spec_guard.py", "verify", "--repo", rStow]);
+      assert.notEqual(outStow.status, 0);
+      assert.match(outStow.stderr, /state schema mismatch/);
+      assert.match(outStow.stderr, /stowFenceHeld/);
+
+      const outMove = runPythonJson(["scripts/spec_guard.py", "verify", "--repo", rMove]);
+      assert.notEqual(outMove.status, 0);
+      assert.match(outMove.stderr, /state schema mismatch/);
+      assert.match(outMove.stderr, /fsMoveFenceHeld/);
+
+      const outStatic = runPythonJson(["scripts/spec_guard.py", "verify", "--repo", rStatic]);
+      assert.notEqual(outStatic.status, 0);
+      assert.match(outStatic.stderr, /static 'trace' key is forbidden/);
+
+      const outBoth = runPythonJson(["scripts/spec_guard.py", "verify", "--repo", rBothKeys]);
+      assert.notEqual(outBoth.status, 0);
+      assert.match(outBoth.stderr, /both 'producer' and 'producerCmd'/);
+
+      const outSwapped = runPythonJson(["scripts/spec_guard.py", "verify", "--repo", rSwapped]);
+      assert.notEqual(outSwapped.status, 0);
+      assert.match(outSwapped.stderr, /must use 'producer', not 'producerCmd'/);
+    } finally {
+      await Promise.all([rStow, rMove, rStatic, rBothKeys, rSwapped].map((d) => rm(d, { recursive: true, force: true })));
+    }
+  });
+});
+
+describe("trace-producer AST negative controls", () => {
+  it("negative controls (7d-7g): trace-producer AST audit rejects inline trace rows, spread/mutation/compound/destructuring of TLA keys, accessors, toJSON, fromEntries, and 2-arg stringify", () => {
+    const valid = buildValidTraceFixture();
+    assert.deepEqual(auditTraceProducerAst(valid, "fixture.ts"), []);
+
+    const cases: readonly string[] = [
+      `${valid}\nconst blob = '{"state":{"schedState":"armed"}}';`,
+      `${valid}\nfunction fake(s: any) { return { ...s, claimDirty: true }; }`,
+      `${valid}\nfunction mut1(r: any) { r.claimDirty = true; }`,
+      `${valid}\nfunction mut2(r: any) { r.activityBudget--; }`,
+      `${valid}\nfunction mut2b(r: any) { r.activityBudget **= 2; }`,
+      `${valid}\nfunction mut2c(r: any) { r.activityBudget <<= 1; }`,
+      `${valid}\nfunction mut2d(r: any) { r.committedOnError |= 1; }`,
+      `${valid}\nfunction mut2e(r: any) { ({ activityBudget: r.x } = { activityBudget: 1 }); }`,
+      `${valid}\nfunction mut2f(r: any) { [r.activityBudget] = [1]; }`,
+      `${valid}\nfunction mut2g(r: any) { [r.claimDirty!] = [true]; }`,
+      `${valid}\nfunction mut2h(r: any) { [r[('claimDirty')]] = [true]; }`,
+      `${valid}\nfunction mut2i(r: any) { (r as any).claimDirty! = true; }`,
+      `${valid}\nfunction mut2j(r: any, dynamicKey: string) { [r[dynamicKey]] = [true]; }`,
+      `${valid}\nfunction mut3(r: any) { delete r.claimDirty; }`,
+      `${valid}\nfunction mut4(r: any) { Object.assign(r, { x: 1 }); }`,
+      `${valid}\nfunction mut4b(row: any, update: any) { Object[("assign" as const)](row, update); }`,
+      `${valid}\nfunction mut4c(row: any, update: any) { (Object as any).assign(row, update); }`,
+      `${valid}\nfunction mut4d(row: any, update: any, m: string) { (Object as any)[m](row, update); }`,
+      `${valid}\nfunction mut4e(row: any, update: any) { const fn = Object[("assign" as const)]; fn(row, update); }`,
+      `${valid}\nfunction mut4f(row: any, key: unknown) { for (row[(key as string)]! of [true]) {} }`,
+      `${valid}\nfunction mut4g(row: any, key: unknown) { for (row[(key as string)]! in { a: 1 }) {} }`,
+      `${valid}\nfunction mut4h(x: any) { for ({ schedState: x } of [{ schedState: 'armed' }] as any) {} }`,
+      `${valid}\nfunction mut4i(row: any) { Reflect[("set" as const)](row, "x", 1); }`,
+      `${valid}\nconst obj = { get claimDirty() { return false; } };`,
+      `${valid}\nconst p = new Proxy({}, {});`,
+      `${valid}\nObject.defineProperty({}, "x", { value: 1 });`,
+      `${valid}\nconst o = { toJSON() { return {}; } };`,
+      `${valid}\nconst o = Object.fromEntries([]);`,
+      `${valid}\nJSON.stringify({}, null);`,
+      `${valid}\nJSON[("stringify" as const)]({}, null);`,
+      `${valid}\n(JSON as any).stringify({}, null);`,
+      `${valid}\nglobalThis.Object[("defineProperty" as const)]({}, "x", { value: 1 });`,
+      `${valid}\nconst O = globalThis.Object; void O;`,
+      `${valid}\nconst O2 = Object; void O2;`,
+      `${valid}\nconst { assign } = Object; void assign;`,
+      `${valid}\nconst fnStr = JSON.stringify; void fnStr;`,
+      `${valid}\nfunction spreadStr(args: [unknown]) { return JSON.stringify(...args); }`,
+      `${valid}\nconst compObj = { ["committedOnError"]: false }; void compObj;`,
+      `${valid}\nfunction compDyn(k: string) { return { [k]: 1 }; }`,
+      `${valid}\nclass CompCls { ["x"]() { return 1; } } void CompCls;`,
+      `${valid}\nfunction compDestruct(o: any, k: string) { const { [k]: v } = o; return v; }`,
+      `import * as fsNs from "node:fs";\n${valid}\nvoid fsNs;`,
+      `import fsDef from "node:fs";\n${valid}\nvoid fsDef;`,
+      `import { default as fsAlias } from "node:fs";\n${valid}\nvoid fsAlias;`,
+      `import { promises as fsProm } from "node:fs";\n${valid}\nvoid fsProm;`,
+      `import { createRequire } from "node:module";\n${valid}\nvoid createRequire;`,
+      `${valid}\nconst fsMod = (process as any).getBuiltinModule("fs"); void fsMod;`,
+      `${valid}\nconst fsMod2 = process.getBuiltinModule("fs"); void fsMod2;`,
+      `${valid}\nconst w = process.stdout.write; void w;`,
+      `${valid}\nconst ex = process.exit; void ex;`,
+      `${valid}\nconst { env } = process; void env;`,
+    ];
+    for (const src of cases) {
+      assert.ok(auditTraceProducerAst(src, "neg.ts").length > 0, `expected AST rejection for: ${src.slice(0, 120)}`);
+    }
+  });
+
+  it("negative controls (B-05 / B-R3): rejects comment-spoofed live getters, wrong slot/path args, duplicate keys, and dead buildSnapshot returns", () => {
+    const valid = buildValidTraceFixture();
+    const mutations: readonly string[] = [
+      valid.replace(
+        "h.slot2Token !== null && h.scheduler.hasPendingAgentAdmission(h.slot2Token)",
+        "(/* .hasPendingAgentAdmission( */ h.slot2Token !== null)",
       ),
-      [],
-    );
+      valid.replace(
+        "h.slot2Token !== null && h.scheduler.hasPendingAgentAdmission(h.slot2Token)",
+        "h.slot1Token !== null && h.scheduler.hasPendingAgentAdmission(h.slot1Token)",
+      ),
+      valid.replace(
+        "h.slot1Token !== null && h.scheduler.hasPendingAgentAdmission(h.slot1Token)",
+        "false && h.scheduler.hasPendingAgentAdmission(h.slot1Token)",
+      ),
+      valid.replace("h.scheduler.getObservedStatus(SOURCE_PATH)", "h.scheduler.getObservedStatus('/other')"),
+      valid.replace("h.scheduler.getObservedStatus(SOURCE_PATH)", "(h.scheduler.getObservedStatus(SOURCE_PATH), 'none')"),
+      valid.replace("h.scheduler.isActiveClaimDirty(SOURCE_PATH)", "fake.isActiveClaimDirty(SOURCE_PATH)"),
+      valid.replace("return Object.freeze({", "if (false) return Object.freeze({"),
+      valid.replace("activityBudget: 2,", "activityBudget: 2, activityBudget: 3,"),
+    ];
+    for (const mutated of mutations) {
+      assert.ok(auditTraceProducerAst(mutated, "neg-snap.ts").length > 0, "expected buildSnapshot AST rejection");
+    }
   });
 });
