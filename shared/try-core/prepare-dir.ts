@@ -59,15 +59,45 @@ async function isOwnedEmptyDirectory(
   return children !== null && children.length === 0;
 }
 
+interface OwnedStagingBox {
+  readonly stagingBox: string;
+  readonly sentinelDir: string;
+  readonly stagingRepoDir: string;
+  readonly ownedBoxIdentity: NodeIdentity;
+  readonly ownedSentinelIdentity: NodeIdentity;
+  readonly releaseStagingResv: LockRelease;
+}
+
+async function isOwnedStagingBoxVerified(fs: FilesystemPort, box: OwnedStagingBox): Promise<boolean> {
+  const boxCur = await fs.lstatEntry(box.stagingBox).catch(() => null);
+  if (boxCur === null || boxCur.isSymlink || !boxCur.isDirectory) return false;
+  if (!matchesStrictIdentity(box.ownedBoxIdentity, normalizeNodeIdentity(boxCur))) return false;
+  const sentCur = await fs.lstatEntry(box.sentinelDir).catch(() => null);
+  if (sentCur === null || sentCur.isSymlink || !sentCur.isDirectory) return false;
+  return matchesStrictIdentity(box.ownedSentinelIdentity, normalizeNodeIdentity(sentCur));
+}
+
+async function initStagingBoxChildren(fs: FilesystemPort, stagingBox: string): Promise<{
+  readonly sentinelDir: string;
+  readonly stagingRepoDir: string;
+  readonly ownedSentinelIdentity: NodeIdentity;
+} | null> {
+  const sentinelDir = joinPosix(stagingBox, `.owner-${nextPrepareHex()}${nextPrepareHex()}`);
+  const stagingRepoDir = joinPosix(stagingBox, "repo");
+  await createEmptyStagingDirectory(fs, sentinelDir);
+  await createEmptyStagingDirectory(fs, stagingRepoDir);
+  const sentInfo = await fs.lstatEntry(sentinelDir);
+  const repoInfo = await fs.lstatEntry(stagingRepoDir);
+  if (!sentInfo || sentInfo.isSymlink || !sentInfo.isDirectory) return null;
+  if (!repoInfo || repoInfo.isSymlink || !repoInfo.isDirectory) return null;
+  return { sentinelDir, stagingRepoDir, ownedSentinelIdentity: normalizeNodeIdentity(sentInfo) };
+}
+
 async function createOwnedStagingDirectory(params: {
   readonly ctx: PrepareContext;
   readonly parentDir: string;
   readonly stagingToken: string;
-}): Promise<{
-  readonly stagingDir: string;
-  readonly stagingIdentity: NodeIdentity;
-  readonly releaseStagingResv: LockRelease;
-}> {
+}): Promise<OwnedStagingBox> {
   const { ctx, parentDir, stagingToken } = params;
   for (let i = 0; i < 16; i += 1) {
     const cand = joinPosix(parentDir, `.paseo-try-clone-${nextPrepareHex()}`);
@@ -78,6 +108,7 @@ async function createOwnedStagingDirectory(params: {
       if (await ctx.fs.lexists(cand)) return null;
       const releaseStagingResv = ctx.locks.reservations.tryReserve([cand], stagingToken);
       if (releaseStagingResv === null) return null;
+      let boxIdentity: NodeIdentity | null = null;
       try {
         await createEmptyStagingDirectory(ctx.fs, cand);
         const info = await ctx.fs.lstatEntry(cand);
@@ -85,8 +116,28 @@ async function createOwnedStagingDirectory(params: {
           releaseStagingResv();
           return null;
         }
-        return { stagingDir: cand, stagingIdentity: normalizeNodeIdentity(info), releaseStagingResv };
+        boxIdentity = normalizeNodeIdentity(info);
+        const children = await initStagingBoxChildren(ctx.fs, cand);
+        if (children === null) {
+          await ctx.fs.removeRecursive(cand).catch(() => {});
+          releaseStagingResv();
+          return null;
+        }
+        return {
+          stagingBox: cand,
+          sentinelDir: children.sentinelDir,
+          stagingRepoDir: children.stagingRepoDir,
+          ownedBoxIdentity: boxIdentity,
+          ownedSentinelIdentity: children.ownedSentinelIdentity,
+          releaseStagingResv,
+        };
       } catch (err) {
+        if (boxIdentity !== null) {
+          const cur = await ctx.fs.lstatEntry(cand).catch(() => null);
+          if (cur && !cur.isSymlink && cur.isDirectory && matchesStrictIdentity(boxIdentity, normalizeNodeIdentity(cur))) {
+            await ctx.fs.removeRecursive(cand).catch(() => {});
+          }
+        }
         releaseStagingResv();
         throw err;
       }
@@ -98,17 +149,15 @@ async function createOwnedStagingDirectory(params: {
 
 async function cleanupOwnedStagingDirectory(params: {
   readonly ctx: PrepareContext;
-  readonly stagingDir: string;
-  readonly ownedIdentity: NodeIdentity;
+  readonly box: OwnedStagingBox;
   readonly stagingToken: string;
 }): Promise<void> {
-  const { ctx, stagingDir, ownedIdentity, stagingToken } = params;
+  const { ctx, box, stagingToken } = params;
   await ctx.locks
-    .runExclusive([`path:${stagingDir}`], async () => {
-      if (ctx.locks.reservations.hasConflictingReservation(stagingDir, stagingToken)) return;
-      const cur = await ctx.fs.lstatEntry(stagingDir);
-      if (cur !== null && !cur.isSymlink && cur.isDirectory && matchesStrictIdentity(ownedIdentity, normalizeNodeIdentity(cur))) {
-        await ctx.fs.removeRecursive(stagingDir).catch(() => {});
+    .runExclusive([`path:${box.stagingBox}`], async () => {
+      if (ctx.locks.reservations.hasConflictingReservation(box.stagingBox, stagingToken)) return;
+      if (await isOwnedStagingBoxVerified(ctx.fs, box)) {
+        await ctx.fs.removeRecursive(box.stagingBox).catch(() => {});
       }
     })
     .catch(() => {});
@@ -300,50 +349,51 @@ export async function prepareCloneDirectory(
           holdReservation: true,
         });
       const stagingToken = reservationToken ?? `prepare-stage:${target}:${nextPrepareHex()}`;
-      let stagingDir = "";
-      let ownedStagingIdentity: NodeIdentity | null = null;
+      let ownedBox: OwnedStagingBox | null = null;
       let releaseStagingResv: LockRelease | undefined;
       try {
         const allocated = await createOwnedStagingDirectory({ ctx, parentDir: dirnamePosix(target), stagingToken });
-        stagingDir = allocated.stagingDir;
-        ownedStagingIdentity = allocated.stagingIdentity;
+        ownedBox = allocated;
         releaseStagingResv = allocated.releaseStagingResv;
         await ctx.git.cloneRepository({
           remoteUrl: parsed.remoteUrl,
-          targetDir: stagingDir,
+          targetDir: allocated.stagingRepoDir,
           ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
           ...(input.signal !== undefined ? { signal: input.signal } : {}),
         });
-        const finalizeLocks = [...new Set([...pathLocks, `path:${stagingDir}`])].sort();
+        const finalizeLocks = [...new Set([...pathLocks, `path:${allocated.stagingBox}`])].sort();
         await ctx.locks.runExclusive(finalizeLocks, async () => {
           if (
             ctx.locks.reservations.hasConflictingReservation(target, reservationToken) ||
-            ctx.locks.reservations.hasConflictingReservation(stagingDir, stagingToken)
+            ctx.locks.reservations.hasConflictingReservation(allocated.stagingBox, stagingToken)
           ) {
             throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", `clone target became reserved: ${target}`);
           }
           if (!(await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity))) {
             throw new TryCoreError("ERR_SOURCE_REPLACED", `clone destination modified during clone: ${target}`);
           }
-          const stageCur = await ctx.fs.lstatEntry(stagingDir);
+          const repoCur = await ctx.fs.lstatEntry(allocated.stagingRepoDir).catch(() => null);
           if (
-            ownedStagingIdentity === null ||
-            stageCur === null ||
-            stageCur.isSymlink ||
-            !stageCur.isDirectory ||
-            !matchesStrictIdentity(ownedStagingIdentity, normalizeNodeIdentity(stageCur))
+            ownedBox === null ||
+            !(await isOwnedStagingBoxVerified(ctx.fs, ownedBox)) ||
+            repoCur === null ||
+            repoCur.isSymlink ||
+            !repoCur.isDirectory
           ) {
-            throw new TryCoreError("ERR_SOURCE_REPLACED", `clone staging directory modified during clone: ${stagingDir}`);
+            throw new TryCoreError("ERR_SOURCE_REPLACED", `clone staging directory modified during clone: ${allocated.stagingBox}`);
           }
           await removeEmptyPlaceholderOnly(ctx.fs, target);
-          await ctx.fs.rename(stagingDir, target);
-          ownedStagingIdentity = null;
+          await ctx.fs.rename(allocated.stagingRepoDir, target);
+          if (await isOwnedStagingBoxVerified(ctx.fs, ownedBox)) {
+            await ctx.fs.removeRecursive(ownedBox.stagingBox).catch(() => {});
+          }
+          ownedBox = null;
           await ctx.fs.touch(target, ctx.now());
         });
       } catch (error) {
-        if (ownedStagingIdentity !== null && stagingDir.length > 0) {
-          await cleanupOwnedStagingDirectory({ ctx, stagingDir, ownedIdentity: ownedStagingIdentity, stagingToken });
+        if (ownedBox !== null) {
+          await cleanupOwnedStagingDirectory({ ctx, box: ownedBox, stagingToken });
         }
         await cleanupFailedReservedDirectory({
           ctx,

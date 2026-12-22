@@ -40,6 +40,34 @@ export async function ensureSuppressionJournalLoaded(st: SchedulerStateCore): Pr
   st.suppressionJournalLoaded = true;
 }
 
+function computeReadonlyMaxStoredSeq(st: SchedulerStateCore, stored: PersistedStateFile): number {
+  const activeIds = new Set(st.durableManualSuppressions.map((r) => r.id));
+  const frozenLifted = Object.entries(stored.liftedSuppressionSeqById ?? {})
+    .filter(([id, seq]) => activeIds.has(id) && typeof seq === "number" && Number.isInteger(seq) && seq > 0)
+    .map(([, seq]) => seq);
+  return Math.max(
+    st.mutationSeq,
+    stored.mutationSeq ?? 0,
+    ...stored.graduatedAliases.map((a) => a.mutationSeq ?? 0),
+    ...stored.pendingRecoveryOpens.map((r) => r.mutationSeq ?? 0),
+    ...st.liftedSuppressionSeqById.values(),
+    ...frozenLifted,
+    ...st.durableManualSuppressions.filter((r) => r.pendingStateSeqLift !== true).map((r) => r.mutationSeq),
+  );
+}
+
+function resolveReadonlyEffectiveSuppressionSeq(
+  rec: ManualSuppressionJournalRecord,
+  stored: PersistedStateFile,
+  st: SchedulerStateCore,
+  nextTempLift: () => number,
+): number {
+  const frozenSeq = stored.liftedSuppressionSeqById?.[rec.id] ?? st.liftedSuppressionSeqById.get(rec.id);
+  if (typeof frozenSeq === "number" && Number.isInteger(frozenSeq) && frozenSeq > 0) return frozenSeq;
+  if (rec.pendingStateSeqLift === true) return nextTempLift();
+  return rec.mutationSeq;
+}
+
 export async function preloadAliasesLockFree(
   st: SchedulerStateCore,
   suppressionLockKey: string,
@@ -56,7 +84,9 @@ export async function preloadAliasesLockFree(
       }
     }
     const fs = st.fs ?? fallbackFs ?? (await st.getRuntime().catch(() => null))?.fs ?? null;
+    let tempLiftSeq = computeReadonlyMaxStoredSeq(st, stored);
     for (const rec of st.durableManualSuppressions) {
+      const effectiveSeq = resolveReadonlyEffectiveSuppressionSeq(rec, stored, st, () => ++tempLiftSeq);
       const committed = fs !== null ? await isDurableSuppressionCommittedOnDisk(fs, rec) : rec.committedOnDisk;
       if (!committed) continue;
       if (rec.event.kind === "hard_delete" || rec.event.kind === "trash") {
@@ -67,7 +97,7 @@ export async function preloadAliasesLockFree(
         event: rec.event,
         intents: new Map(),
         graduatedAliases: st.graduatedAliases,
-        maxMutationSeq: rec.mutationSeq,
+        maxMutationSeq: effectiveSeq,
         onStowIntent: () => {},
       });
     }

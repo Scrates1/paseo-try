@@ -10,6 +10,7 @@ import { test } from "node:test";
 import "./setup.ts";
 
 import { DeferredGraduateScheduler } from "../server/deferred-graduate-scheduler.ts";
+import { SchedulerStateCore } from "../server/deferred-graduate-state.ts";
 import {
   readStateFile,
   readSuppressionJournal,
@@ -21,6 +22,7 @@ import {
   AsyncLockRegistry,
   LifecycleService,
   TryCoreError,
+  dirnamePosix,
   normalizeNodeIdentity,
 } from "../shared/try-core/index.ts";
 import type { FilesystemPort } from "../shared/try-core/index.ts";
@@ -235,10 +237,11 @@ test("F-03: prepareCloneDir tracks ownedStagingIdentity so pre-existing or repla
   const gitRep = new FakeGit(fsRep);
   let stagePath = "";
   gitRep.cloneRepository = async ({ targetDir }) => {
-    stagePath = targetDir;
-    fsRep.moveRaw(targetDir, `${TRIES}/moved-stage`);
-    fsRep.addDir(targetDir); // Different inode!
-    fsRep.addFile(`${targetDir}/note.txt`);
+    const boxDir = dirnamePosix(targetDir);
+    stagePath = boxDir;
+    fsRep.moveRaw(boxDir, `${TRIES}/moved-stage`);
+    fsRep.addDir(boxDir); // Different inode!
+    fsRep.addFile(`${boxDir}/note.txt`);
     throw new Error("clone timed out");
   };
   const lcRep = new LifecycleService(
@@ -247,6 +250,36 @@ test("F-03: prepareCloneDir tracks ownedStagingIdentity so pre-existing or repla
   );
   await assert.rejects(() => lcRep.prepareCloneDir({ remoteUrl: "https://github.com/example/repo.git", slug: "exp1" }), /clone timed out/);
   assert.equal(fsRep.lstatEntrySync(`${stagePath}/note.txt`)?.isFile, true, "F-03(b): replaced stagingDir note.txt preserved");
+
+  // (c) Two-layer stagingBox sentinel: deleting stagingBox and recreating it with the EXACT SAME inode + note.txt during clone timeout preserves note.txt!
+  const fsIno = new MemoryFs();
+  fsIno.addDir(TRIES);
+  fsIno.addDir(CODE);
+  const gitIno = new FakeGit(fsIno);
+  let stagingBoxObserved = "";
+  gitIno.cloneRepository = async ({ targetDir }) => {
+    const boxPath = dirnamePosix(targetDir);
+    stagingBoxObserved = boxPath;
+    const origBoxInfo = fsIno.lstatEntrySync(boxPath)!;
+    await fsIno.removeRecursive(boxPath);
+    fsIno.addDir(boxPath, { dev: origBoxInfo.deviceId ?? 1, ino: origBoxInfo.ino! });
+    fsIno.addFile(`${boxPath}/note.txt`);
+    assert.equal(fsIno.lstatEntrySync(boxPath)?.ino, origBoxInfo.ino, "simulated exact OS inode reuse on stagingBox");
+    throw new Error("clone timed out after stagingBox inode reuse");
+  };
+  const lcIno = new LifecycleService(
+    { fs: fsIno, git: gitIno, host: new FakeHost() },
+    { triesRoot: TRIES, codeRoot: CODE, extraCodeRoots: [], trashRoot: TRASH, autoGitInit: false },
+  );
+  await assert.rejects(
+    () => lcIno.prepareCloneDir({ remoteUrl: "https://github.com/example/repo.git", slug: "exp1" }),
+    /clone timed out after stagingBox inode reuse/,
+  );
+  assert.equal(
+    fsIno.lstatEntrySync(`${stagingBoxObserved}/note.txt`)?.isFile,
+    true,
+    "F-03(c): missing secret sentinelDir must prevent removeRecursive even under exact stagingBox inode reuse",
+  );
 });
 
 test("F-04: per-alias old-target occupancy check aborts mid-loop unlink AND suppression journal persists only post-move actualVerifiedAliases across restart", () =>
@@ -418,6 +451,81 @@ test("F-05: cold-start first agent.open.before injects graduated env vars on 0.2
       await bgReconcile;
       sched2.close();
     }
+  }));
+
+test("F-05(b): preloadAliasesLockFree lifts pendingStateSeqLift suppressions read-only so cold-start first agent.open.before never injects unlinked stale aliases", () =>
+  withTempDir(async (dir) => {
+    const fx = await createRealDiskFixture(dir);
+    const otherSrc = join(fx.triesRoot, "2026-12-15-locked-b");
+    const dst1 = join(fx.codeRoot, "exp1");
+    await mkdir(otherSrc, { recursive: true });
+    await rename(fx.srcDir, dst1);
+    await symlink(dst1, fx.srcDir);
+    const otherInfo = await fx.adapter.lstatEntry(otherSrc);
+    const statePath = join(dir, "f05b-state.json");
+    await writeStateFileAtomic(statePath, {
+      version: 1,
+      mutationSeq: 2,
+      intents: [{
+        id: "locked-b",
+        sourcePath: otherSrc,
+        targetName: "locked-b",
+        targetPath: join(fx.codeRoot, "locked-b"),
+        expectedIno: otherInfo!.ino!,
+        expectedDeviceId: otherInfo!.deviceId!,
+        status: "armed",
+        createdAtMs: 1_000,
+        updatedAtMs: 1_000,
+        quietSinceMs: null,
+        pauseReason: null,
+        pauseCode: null,
+        blockingReasons: [],
+      }],
+      pendingRecoveryOpens: [],
+      graduatedAliases: [{ sourcePath: fx.srcDir, targetPath: dst1, graduatedAtMs: 1_000, mutationSeq: 2 }],
+    });
+
+    // Boot 1: state.json read fails with EIO while unlink_alias runs -> writes pendingStateSeqLift=true (mutationSeq=1 < 2)!
+    const core1 = new SchedulerStateCore({
+      fs: fx.adapter, locks: new AsyncLockRegistry(), stowFenceLocks: new AsyncLockRegistry(), statePath,
+      readState: async () => { throw Object.assign(new Error("EIO"), { code: "EIO" }); },
+    });
+    await assert.rejects(() => core1.runStartupReconciliation(fx.adapter), /EIO/);
+    const lc1 = new LifecycleService(
+      {
+        fs: fx.adapter, git: fx.adapter, host: new FakeHost(),
+        beforeManualMutationCommit: (p) => core1.beforeManualMutationCommit(p),
+        confirmManualMutationCommit: (id, ev) => core1.confirmManualMutationCommit(id, ev),
+        rollbackManualMutationCommit: (id) => core1.rollbackManualMutationCommit(id),
+      },
+      { triesRoot: fx.triesRoot, codeRoot: fx.codeRoot, extraCodeRoots: [], trashRoot: fx.trashRoot, autoGitInit: false },
+    );
+    const unlinkRes = await lc1.cleanupEntries({ targetPaths: [fx.srcDir], mode: "unlink_alias" });
+    assert.equal(unlinkRes.processed[0]?.outcome, "unlinked");
+    // Even if user manually recreates a symlink fx.srcDir -> dst1 on disk, the old graduatedAlias (seq=2) WAS unlinked!
+    await symlink(dst1, fx.srcDir);
+
+    // Boot 2: Phase 2 startup reconciliation is held on path:otherSrc while cold-start first agent.open.before fires!
+    const locks2 = new AsyncLockRegistry(), stow2 = new AsyncLockRegistry(), move2 = new AsyncLockRegistry();
+    const sched2 = new DeferredGraduateScheduler({
+      fs: fx.adapter, host: new FakeHost(), locks: locks2, stowFenceLocks: stow2, fsMoveFenceLocks: move2, statePath, pollIntervalMs: 0,
+    });
+    const releaseOther = await locks2.acquire([`path:${otherSrc}`]);
+    const bgReconcile = sched2.reconcileOnStartup();
+    await new Promise((r) => setTimeout(r, 15));
+
+    await sched2.ensureAliasesLoaded();
+    const patchedCold = await sched2.onAgentOpenBefore(
+      { agentId: "ag-unlinked", cwd: fx.srcDir, purpose: "interactive", env: { KEEP: "1" } },
+      { supportsV20: true },
+    );
+    assert.equal(patchedCold, undefined, "F-05(b): cold-start first open must NOT inject stale unlinked alias before Phase 2 finishes");
+
+    // And when Phase 2 completes, reconcileLoadedMutationSeqAndScope still lifts and persists cleanly!
+    releaseOther();
+    await bgReconcile;
+    assert.equal(await sched2.resolveGraduatedTarget(fx.srcDir), null);
+    sched2.close();
   }));
 
 test("F-06 & F-07: ERR_MANUAL_CLEANUP_INCOMPLETE survives multiple restarts after journal prune with DST present, and schedule() rejects cleanup inside writeState", () =>

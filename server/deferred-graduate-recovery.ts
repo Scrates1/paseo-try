@@ -150,8 +150,6 @@ export function restorePersistedMapsStep2(stored: PersistedStateFile, st: Startu
   }
   restoreWorktreeAndWorkspaceMaps(stored, st);
   restoreAgentLocations(stored, st);
-  st.graduatedAliases.clear();
-  for (const alias of stored.graduatedAliases) st.graduatedAliases.set(alias.sourcePath, alias);
   for (const rec of stored.pendingRecoveryOpens) st.pendingRecoveryOpens.set(rec.targetPath, rec);
 }
 
@@ -670,6 +668,8 @@ async function reconcileOneStoredIntentStep4(
 
 /** Step 4: Restore persisted intents inside FS_MOVE_FENCE_KEY with R1/R2 & durable suppressions. */
 export async function reconcileStoredIntentsStep4(stored: PersistedStateFile, st: StartupRecoveryState): Promise<void> {
+  st.graduatedAliases.clear();
+  for (const alias of stored.graduatedAliases) st.graduatedAliases.set(alias.sourcePath, alias);
   const committedSuppressions: ManualSuppressionJournalRecord[] = [];
   const incompleteCleanupIds = new Set<string>();
   for (const rec of st.durableManualSuppressions) {
