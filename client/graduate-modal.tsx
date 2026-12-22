@@ -67,6 +67,8 @@ export function GraduateModal(props: GraduateModalProps) {
   const [latchedActiveSessionError, setLatchedActiveSessionError] = useState(false);
   const { busy, submit, isSubmitting, isMounted } = useSubmission(), colors = screen.theme.colors;
   const closedRef = useRef(false);
+  const latestDeferredIdRef = useRef<string | null>(deferred?.id ?? null);
+  latestDeferredIdRef.current = deferred?.id ?? null;
   const isLive = () => isMounted() && !closedRef.current && (!isLiveModal || isLiveModal());
   const dismiss = () => { if (!isLive()) return; closedRef.current = true; close(); };
   const refreshSchedule = () => { if (refreshPreservingSelection) refreshPreservingSelection(); else refresh(entryPath); };
@@ -90,8 +92,10 @@ export function GraduateModal(props: GraduateModalProps) {
     if (!isLive() || busy || isSubmitting() || !name.trim()) return;
     const expectedIntentId = deferred ? deferred.id : null;
     return submit(async () => {
-      await scheduleGraduate({ sourcePath, targetName: name.trim(), expectedIntentId });
+      const res = await scheduleGraduate({ sourcePath, targetName: name.trim(), expectedIntentId });
       if (!isLive()) return;
+      const curId = latestDeferredIdRef.current;
+      if (curId !== expectedIntentId && curId !== res.id) return;
       toast.show(t("deferredScheduled"));
       refreshSchedule(); dismiss();
     });
@@ -102,6 +106,8 @@ export function GraduateModal(props: GraduateModalProps) {
     return submit(async () => {
       await cancelGraduate({ sourcePath, expectedIntentId });
       if (!isLive()) return;
+      const curId = latestDeferredIdRef.current;
+      if (curId !== expectedIntentId && curId !== null) return;
       toast.show(t("deferredCanceled"));
       refreshSchedule();
     });

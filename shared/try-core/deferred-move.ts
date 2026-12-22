@@ -14,7 +14,6 @@ import {
 import {
   assertFinalMovePreconditionsSync,
   buildManualCommitHooks,
-  captureDestinationParentWitness,
   captureMatchingTriesAliases,
   executeManualRename,
   executeManualTrashOrDelete,
@@ -449,6 +448,8 @@ export async function executeGraduateFsMove(params: {
   readonly sourcePath: string;
   readonly targetPath: string;
   readonly shouldRecover: boolean;
+  readonly srcParentWitness: DestinationParentWitness;
+  readonly dstParentWitness: DestinationParentWitness;
   readonly input: GraduateInput;
   readonly onGraduatedAlias?: (alias: GraduatedAliasEvent) => void;
   readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
@@ -468,10 +469,6 @@ export async function executeGraduateFsMove(params: {
       throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${params.targetPath}`);
     }
     if (params.scheduled) {
-      const [srcParentWitness, dstParentWitness] = await Promise.all([
-        captureDestinationParentWitness(params.fs, params.sourcePath),
-        captureDestinationParentWitness(params.fs, params.targetPath),
-      ]);
       return runScheduledMoveInFence({
         fs: params.fs,
         git: params.git,
@@ -482,8 +479,8 @@ export async function executeGraduateFsMove(params: {
         shouldRecover: params.shouldRecover,
         latestInfo,
         expectedIdentity,
-        srcParentWitness,
-        dstParentWitness,
+        srcParentWitness: params.srcParentWitness,
+        dstParentWitness: params.dstParentWitness,
         input: params.input,
         ...(params.onGraduatedAlias !== undefined ? { onGraduatedAlias: params.onGraduatedAlias } : {}),
       });
@@ -497,6 +494,7 @@ export async function executeGraduateFsMove(params: {
       targetPath: params.targetPath,
       shouldRecover: params.shouldRecover,
       latestInfo,
+      dstParentWitness: params.dstParentWitness,
       ...(params.onGraduatedAlias !== undefined ? { onGraduatedAlias: params.onGraduatedAlias } : {}),
       ...(params.onManualMutationCommitted !== undefined
         ? { onManualMutationCommitted: params.onManualMutationCommitted }
@@ -515,16 +513,24 @@ async function runManualMoveInFence(params: {
   readonly targetPath: string;
   readonly shouldRecover: boolean;
   readonly latestInfo: LstatInfo;
+  readonly dstParentWitness: DestinationParentWitness;
   readonly onGraduatedAlias?: (alias: GraduatedAliasEvent) => void;
   readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
   readonly manualCommitHooks?: ManualMutationCommitHooks;
 }): Promise<GraduateFsMoveOutcome> {
+  const preSourceIdentity = normalizeNodeIdentity(params.latestInfo);
+  assertFinalMovePreconditionsSync({
+    fs: params.fs,
+    fromPath: params.sourcePath,
+    toPath: params.targetPath,
+    expectedFromIdentity: preSourceIdentity,
+    dstParentWitness: params.dstParentWitness,
+  });
   const manualEvent: ManualMutationEvent = {
     kind: "graduate",
     sourcePath: params.sourcePath,
     targetPath: params.targetPath,
   };
-  const preSourceIdentity = normalizeNodeIdentity(params.latestInfo);
   const suppressionId = params.manualCommitHooks?.beforeManualMutationCommit
     ? await params.manualCommitHooks.beforeManualMutationCommit({
         event: manualEvent,

@@ -178,18 +178,73 @@ def strip_tla_comments(text: str) -> str:
     return re.sub(r"\\\*[^\n]*", "", no_block)
 
 
-def find_stuttering_operators(clean_text: str) -> Set[str]:
+def strip_tla_string_literals(text: str) -> str:
+    return re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
+
+
+def parse_tla_operator_bodies(clean_text: str) -> Dict[str, str]:
     header_re = re.compile(r"(?m)^([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?\s*==\s*")
     headers = list(header_re.finditer(clean_text))
-    stuttering: Set[str] = set()
+    bodies: Dict[str, str] = {}
     for idx, match in enumerate(headers):
         name = match.group(1)
         start = match.end()
         end = headers[idx + 1].start() if idx + 1 < len(headers) else len(clean_text)
-        body = re.split(r"(?m)^====+", clean_text[start:end], maxsplit=1)[0]
-        has_unchanged_vars = re.search(r"\bUNCHANGED\s+vars\b", body) is not None
-        has_primed_assign = re.search(r"\b[A-Za-z_][A-Za-z0-9_]*'", body) is not None
-        if has_unchanged_vars and not has_primed_assign:
+        raw_body = re.split(r"(?m)^====+", clean_text[start:end], maxsplit=1)[0]
+        bodies[name] = strip_tla_string_literals(raw_body)
+    return bodies
+
+
+def expand_tla_operator_body(
+    name: str,
+    bodies: Dict[str, str],
+    stack: Optional[Set[str]] = None,
+) -> Optional[str]:
+    if name not in bodies:
+        return None
+    active = set(stack or set())
+    if name in active:
+        return None
+    active.add(name)
+    body = bodies[name]
+    ref_names = {
+        tok
+        for tok in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", body)
+        if tok in bodies and tok != "vars" and tok != name
+    }
+    for ref in sorted(ref_names, key=len, reverse=True):
+        expanded_ref = expand_tla_operator_body(ref, bodies, active)
+        if expanded_ref is None:
+            return None
+        rep = f"({expanded_ref})"
+        body = re.sub(rf"\b{re.escape(ref)}\b(?:\s*\([^)]*\))?", lambda _m, r=rep: r, body)
+    return body
+
+
+def is_unconditional_unchanged_vars_body(expanded: str) -> bool:
+    if re.search(r"\b[A-Za-z_][A-Za-z0-9_]*'", expanded) is not None:
+        return False
+    if re.search(r"\bUNCHANGED\s*<<", expanded) is not None:
+        return False
+    if re.search(r"\b(?:IF|THEN|ELSE|CASE|OTHER)\b", expanded) is not None:
+        return False
+    if re.search(r"\bUNCHANGED\s+vars\b", expanded) is None:
+        return False
+    for part in re.split(r"(?:^|\s)/\\\s*", expanded.strip()):
+        stripped = part.strip().strip("()")
+        if re.fullmatch(r"UNCHANGED\s+vars", stripped):
+            return True
+    return False
+
+
+def find_stuttering_operators(clean_text: str) -> Set[str]:
+    bodies = parse_tla_operator_bodies(clean_text)
+    stuttering: Set[str] = set()
+    for name in bodies:
+        if name in ("Init", "Next", "Spec", "LiveSpec", "vars"):
+            continue
+        expanded = expand_tla_operator_body(name, bodies)
+        if expanded is not None and is_unconditional_unchanged_vars_body(expanded):
             stuttering.add(name)
     return stuttering
 
@@ -444,10 +499,10 @@ def resolve_trace_producer_argv(tr: Dict[str, Any], repo_root: Path) -> Tuple[Li
         raise SpecGuardError(f"trace [{name}] must declare non-empty 'spec' and 'config'")
     spec_path = resolve_contained_file(repo_root, spec_rel, "TLA+ spec")
     resolve_contained_file(repo_root, cfg_rel, "TLA+ config")
-    has_producer = "producer" in tr and tr.get("producer") is not None
-    has_producer_cmd = "producerCmd" in tr and tr.get("producerCmd") is not None
-    if has_producer and has_producer_cmd:
+    if "producer" in tr and "producerCmd" in tr:
         raise SpecGuardError(f"trace [{name}] must not declare both 'producer' and 'producerCmd'")
+    has_producer = "producer" in tr and isinstance(tr.get("producer"), str) and bool(tr["producer"].strip())
+    has_producer_cmd = "producerCmd" in tr and isinstance(tr.get("producerCmd"), str) and bool(tr["producerCmd"].strip())
     if not has_producer and not has_producer_cmd:
         raise SpecGuardError(f"trace [{name}] must declare canonical 'producer' or 'producerCmd'")
     if spec_path.name == "DeferredGraduate.tla":
@@ -645,6 +700,17 @@ def load_manifest(manifest_path: Path, repo_root: Path) -> Dict[str, Any]:
         if name in seen_names:
             raise SpecGuardError(f"duplicate trace scenario name in manifest: {name}")
         seen_names.add(name)
+        if "producer" in tr and "producerCmd" in tr:
+            raise SpecGuardError(f"trace [{name}] must not declare both 'producer' and 'producerCmd'")
+        req_actions = tr.get("requiredActions")
+        if (
+            not isinstance(req_actions, list)
+            or len(req_actions) == 0
+            or any(not isinstance(a, str) or not a.strip() for a in req_actions)
+        ):
+            raise SpecGuardError(
+                f"trace [{name}] must declare a non-empty 'requiredActions' list of non-empty strings"
+            )
         _, requires_attest = resolve_trace_producer_argv(tr, repo_root)
         if requires_attest:
             deferred_names.add(name)

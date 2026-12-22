@@ -245,6 +245,7 @@ export function useMultiHostCatalog(input: MultiHostCatalogInput): MultiHostCata
     limit,
     revision: revision + localRevisionOffset,
     enabled: targetHost !== null && ((targetReady && targetHost.isLocal) || otherOnlineHosts.some(host => host.isLocal)),
+    pollDeferred: Boolean(targetReady && targetHost?.isLocal),
   });
   const { cache, targetReconnectGen, cacheKeyFor } = useRemoteSnapshotCache({
     hosts, targetHost, targetReady, otherOnlineHosts, revision,

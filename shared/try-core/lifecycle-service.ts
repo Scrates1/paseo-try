@@ -15,6 +15,7 @@ import { observeHostSafely } from "./catalog-service.ts";
 import {
   assertMovableLayout,
   buildManualCommitHooks,
+  captureDestinationParentWitness,
   detachScheduledGraduate,
   executeGraduateFsMove,
   executeManualRename,
@@ -545,71 +546,59 @@ export class LifecycleService {
     const located = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
     const targetName = assertValidEntryName(input.targetName);
     const rawTarget = assertInsideRoots(joinPosix(this.#codeRoot, targetName), [this.#codeRoot], "graduate target");
-    const targetGuess = await projectedRealpath(this.#fs, rawTarget);
-    const lockKeys = [
-      `path:${located.location}`,
-      `path:${targetGuess}`,
-      ...(rawTarget !== targetGuess ? [`path:${rawTarget}`] : []),
-    ];
+    const targetGuess = (await this.#fs.lexists(this.#codeRoot))
+      ? joinPosix(normalizePosix(await this.#fs.realpath(this.#codeRoot)), targetName)
+      : await projectedRealpath(this.#fs, rawTarget);
+    const lockKeys = [`path:${located.location}`, `path:${targetGuess}`, ...(rawTarget !== targetGuess ? [`path:${rawTarget}`] : [])];
 
-    return this.#locks.runExclusive(lockKeys, async () => {
-      const fenced = await this.#stowFence.runExclusive([STOW_FENCE_KEY], async () => {
+    const fenced = await this.#locks.runExclusive(lockKeys, async () =>
+      this.#stowFence.runExclusive([STOW_FENCE_KEY], async () => {
+        const resv = this.#locks.reservations;
+        resv.assertNotReservedByOther(located.location, "ERR_CONCURRENT_HOST_CHANGE", "graduate source", input.reservationToken);
+        resv.assertNotReservedByOther(targetGuess, "ERR_TARGET_EXISTS", "graduate target", input.reservationToken);
         const src = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
         const sourcePath = src.location;
         if (scheduled && input.expectedIdentity !== undefined && !matchesStrictIdentity(input.expectedIdentity, normalizeNodeIdentity(src.info))) {
           throw new TryCoreError("ERR_SOURCE_REPLACED", `graduate refused: source identity changed (${sourcePath})`);
         }
-        await this.#assertUnprotected("graduate target", joinPosix(this.#codeRoot, targetName));
-        if (await this.#fs.lexists(targetGuess)) {
-          throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${targetGuess}`);
-        }
+        await this.#assertUnprotected("graduate target", rawTarget);
+        if (await this.#fs.lexists(targetGuess)) throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${targetGuess}`);
         if (scheduled && this.#git.pruneWorktrees !== undefined) await this.#git.pruneWorktrees(sourcePath);
+        const aliases = await this.#aliasPathsFor([src.entryPath, sourcePath], sourcePath);
         const prepared = scheduled
-          ? await prepareScheduledGraduate({
-              fs: this.#fs,
-              host: this.#host,
-              observeHost: () => this.#observeComplete("graduate"),
-              aliases: await this.#aliasPathsFor([src.entryPath, sourcePath], sourcePath),
-              sourceInfo: src.info,
-              input,
-            })
+          ? await prepareScheduledGraduate({ fs: this.#fs, host: this.#host, observeHost: () => this.#observeComplete("graduate"), aliases, sourceInfo: src.info, input })
           : await this.#prepareMutation("graduate", [src.entryPath, sourcePath], sourcePath, false);
         const layout = await this.#git.inspectLayout(sourcePath);
         assertMovableLayout(layout, "graduate");
         const targetPath = await prepareGraduateTargetPath({
-          fs: this.#fs,
-          codeRoot: this.#codeRoot,
-          targetName,
-          sourcePath,
-          sourceInfo: src.info,
+          fs: this.#fs, codeRoot: this.#codeRoot, targetName, sourcePath, sourceInfo: src.info,
           assertUnprotected: (label, path) => this.#assertUnprotected(label, path),
         });
-
+        if (!lockKeys.includes(`path:${targetPath}`)) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent realpath shifted before archive: ${targetPath}`);
+        }
+        resv.assertNotReservedByOther(targetPath, "ERR_TARGET_EXISTS", "graduate target", input.reservationToken);
+        const [srcParentWitness, dstParentWitness] = await Promise.all([
+          captureDestinationParentWitness(this.#fs, sourcePath),
+          captureDestinationParentWitness(this.#fs, targetPath),
+        ]);
         if (scheduled) {
-          await detachScheduledGraduate({
-            fs: this.#fs,
-            host: this.#host,
-            observeConfirm: () => this.#observeComplete("graduate (confirm)"),
-            prepared,
-            input,
-          });
+          await detachScheduledGraduate({ fs: this.#fs, host: this.#host, observeConfirm: () => this.#observeComplete("graduate (confirm)"), prepared, input });
         } else {
           await this.#detachHost("graduate", prepared);
         }
-
         return executeGraduateFsMove({
           fs: this.#fs, git: this.#git, fsMoveFence: this.#fsMoveFence, scheduled, leaveSymlink: this.#leaveSymlink,
-          layout, sourcePath, targetPath, shouldRecover: prepared.closure.workspaces.length > 0, input,
+          layout, sourcePath, targetPath, shouldRecover: prepared.closure.workspaces.length > 0,
+          srcParentWitness, dstParentWitness, input,
           ...(this.#onGraduatedAlias !== undefined ? { onGraduatedAlias: this.#onGraduatedAlias } : {}),
           ...(this.#onManualMutationCommitted !== undefined ? { onManualMutationCommitted: this.#onManualMutationCommitted } : {}),
           ...(this.#manualCommitHooks !== undefined ? { manualCommitHooks: this.#manualCommitHooks } : {}),
         });
-      });
+      }),
+    );
 
-      return finalizeGraduateAfterFence({
-        fs: this.#fs, host: this.#host, now: this.#now, scheduled, fenced, input,
-      });
-    });
+    return finalizeGraduateAfterFence({ fs: this.#fs, host: this.#host, now: this.#now, scheduled, fenced, input });
   }
 
   // -------------------------------------------------------------------------
@@ -622,48 +611,38 @@ export class LifecycleService {
     const newPath = joinPosix(located.realParent, newBasename);
     if (newPath === located.location) throw new TryCoreError("ERR_TARGET_EXISTS", "New name equals current name");
 
-    return this.#locks.runExclusive([`path:${located.location}`, `path:${newPath}`], async () => {
-      const src = await this.#locateDirectChild(input.targetPath, "rename source", this.#roots, "dir");
-      const targetPath = src.location;
-      await this.#assertUnprotected("rename target", newPath);
-      if (await this.#fs.lexists(newPath)) {
-        throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
-      }
-      const prepared = await this.#prepareMutation("rename", [src.entryPath, targetPath], targetPath, false);
-      const layout = await this.#git.inspectLayout(targetPath);
-      assertMovableLayout(layout, "rename");
-      await assertLeafNotSymlink(this.#fs, targetPath, "rename");
-      if (await this.#fs.lexists(newPath)) {
-        throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
-      }
-
-      await executeManualRename({
-        fs: this.#fs,
-        git: this.#git,
-        host: this.#host,
-        fsMoveFence: this.#fsMoveFence,
-        triesRoot: this.#triesRoot,
-        layout,
-        targetPath,
-        newPath,
-        preSourceInfo: src.info,
-        shouldRecover: prepared.closure.workspaces.length > 0,
-        detachHost: () => this.#detachHost("rename", prepared),
-        ...(this.#manualCommitHooks !== undefined ? { hooks: this.#manualCommitHooks } : {}),
-        ...(this.#onManualMutationCommitted !== undefined
-          ? { onManualMutationCommitted: this.#onManualMutationCommitted }
-          : {}),
+    let shouldRecoverSource = false;
+    let shouldReopenNew = false;
+    try {
+      await this.#locks.runExclusive([`path:${located.location}`, `path:${newPath}`], async () => {
+        this.#locks.reservations.assertNotReservedByOther(located.location, "ERR_CONCURRENT_HOST_CHANGE", "rename source");
+        this.#locks.reservations.assertNotReservedByOther(newPath, "ERR_TARGET_EXISTS", "rename target");
+        const src = await this.#locateDirectChild(input.targetPath, "rename source", this.#roots, "dir");
+        const targetPath = src.location;
+        await this.#assertUnprotected("rename target", newPath);
+        if (await this.#fs.lexists(newPath)) throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
+        const prepared = await this.#prepareMutation("rename", [src.entryPath, targetPath], targetPath, false);
+        const layout = await this.#git.inspectLayout(targetPath);
+        assertMovableLayout(layout, "rename");
+        await assertLeafNotSymlink(this.#fs, targetPath, "rename");
+        if (await this.#fs.lexists(newPath)) throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
+        shouldRecoverSource = prepared.closure.workspaces.length > 0;
+        await executeManualRename({
+          fs: this.#fs, git: this.#git, fsMoveFence: this.#fsMoveFence, triesRoot: this.#triesRoot,
+          layout, targetPath, newPath, preSourceInfo: src.info, detachHost: () => this.#detachHost("rename", prepared),
+          ...(this.#manualCommitHooks !== undefined ? { hooks: this.#manualCommitHooks } : {}),
+          ...(this.#onManualMutationCommitted !== undefined ? { onManualMutationCommitted: this.#onManualMutationCommitted } : {}),
+        });
+        shouldRecoverSource = false;
+        shouldReopenNew = prepared.closure.workspaces.length > 0;
       });
-      let workspaceId: string | null = null;
-      if (prepared.closure.workspaces.length > 0) {
-        try {
-          workspaceId = (await this.#openCanonical(newPath, {})).workspaceId;
-        } catch {
-          workspaceId = null;
-        }
-      }
-      return { newPath, workspaceId };
-    });
+    } catch (error) {
+      if (shouldRecoverSource) await this.#host.openDirectoryWorkspace({ cwd: located.location }).catch(() => {});
+      throw error;
+    }
+    if (!shouldReopenNew) return { newPath, workspaceId: null };
+    const workspaceId = await this.#openCanonical(newPath, {}).then((r) => r.workspaceId, () => null);
+    return { newPath, workspaceId };
   }
 
   // -------------------------------------------------------------------------
@@ -686,6 +665,7 @@ export class LifecycleService {
         const targetPath = assertInsideRoots(rawPath, roots, "cleanup path");
         const lockKey = await this.#lockKeyFor(targetPath);
         const outcome = await this.#locks.runExclusive([lockKey], () => {
+          this.#locks.reservations.assertNotReservedByOther(targetPath, "ERR_CONCURRENT_HOST_CHANGE", "cleanup target");
           const run = () => this.#cleanupOne(targetPath, input.mode, input.forceDirty === true);
           return input.mode === "stow" || input.mode === "unlink_alias"
             ? this.#stowFence.runExclusive([STOW_FENCE_KEY], run)

@@ -8,7 +8,6 @@ import {
   FS_MOVE_FENCE_KEY,
   TryCoreError,
   errorMessage,
-  projectedRealpath,
 } from "./guards.ts";
 import { matchesStrictIdentity, normalizeNodeIdentity } from "./deferred-graduate.ts";
 import type {
@@ -17,7 +16,14 @@ import type {
   NodeIdentity,
   VerifiedAliasTarget,
 } from "./deferred-graduate.ts";
-import { dirnamePosix, normalizePosix, resolveDialectSymlinkTarget } from "./posix-path.ts";
+import {
+  basenamePosix,
+  dirnamePosix,
+  joinDialectWalkSegment,
+  joinPosix,
+  normalizePosix,
+  parseDialectSymlinkStep,
+} from "./posix-path.ts";
 import {
   moveDirectoryPort,
   notifyManualMutationSafe,
@@ -29,7 +35,6 @@ import type {
   GitPort,
   LstatInfo,
   RawDirEntry,
-  WorkspaceHostPort,
 } from "./types.ts";
 
 export interface DestinationParentWitness {
@@ -143,53 +148,76 @@ export function assertFinalMovePreconditionsSync(params: {
   }
 }
 
-/** Resolves a symlink's target using dialect-aware `readlink` + `projectedRealpath`. */
-export async function resolveAliasSymlinkTarget(fs: FilesystemPort, aliasPath: string): Promise<string | null> {
+const MAX_ALIAS_WALK_HOPS = 40;
+
+async function resolveExpectedTargetCanonical(fs: FilesystemPort, expectedTargetPath: string): Promise<string | null> {
+  const normExpected = normalizePosix(expectedTargetPath);
+  const direct = await fs.realpath(normExpected).then(normalizePosix, () => null);
+  if (direct !== null) return direct;
+  const parentReal = await fs.realpath(dirnamePosix(normExpected)).then(normalizePosix, () => null);
+  return parentReal !== null ? joinPosix(parentReal, basenamePosix(normExpected)) : null;
+}
+
+async function resolveSymlinkTargetWalkingFs(fs: FilesystemPort, aliasPath: string): Promise<string | null> {
   const st = await fs.lstatEntry(aliasPath).catch(() => null);
   if (st?.isSymlink !== true) return null;
-  if (typeof fs.readlink === "function") {
-    const rawLink = await fs.readlink(aliasPath).catch(() => null);
-    if (rawLink === null || rawLink.length === 0) return null;
-    const rawParent = dirnamePosix(normalizePosix(aliasPath));
-    const realParent = normalizePosix(await fs.realpath(rawParent).catch(() => rawParent));
-    const resolved = resolveDialectSymlinkTarget(realParent, rawLink);
-    return resolved === null ? null : projectedRealpath(fs, resolved);
+  if (typeof fs.readlink !== "function") {
+    return fs.realpath(aliasPath).then(normalizePosix, () => null);
   }
-  return fs.realpath(aliasPath).then(normalizePosix, () => null);
+  const rawLink = await fs.readlink(aliasPath).catch(() => null);
+  if (!rawLink) return null;
+  const realParent = await fs.realpath(dirnamePosix(normalizePosix(aliasPath))).then(normalizePosix, () => null);
+  if (realParent === null) return null;
+  const step0 = parseDialectSymlinkStep(realParent, rawLink);
+  if (step0 === null) return null;
+  let resolved = step0.nextRoot;
+  const queue = [...step0.segments];
+  let hops = 1;
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === "..") {
+      resolved = dirnamePosix(resolved);
+      continue;
+    }
+    const candidate = joinDialectWalkSegment(resolved, seg);
+    const node = await fs.lstatEntry(candidate).catch(() => undefined);
+    if (node === undefined) return null;
+    if (node === null) return queue.length === 0 ? candidate : null;
+    if (node.isSymlink) {
+      hops += 1;
+      if (hops > MAX_ALIAS_WALK_HOPS) return null;
+      const nextLink = await fs.readlink(candidate).catch(() => null);
+      const nextStep = nextLink ? parseDialectSymlinkStep(resolved, nextLink) : null;
+      if (nextStep === null) return null;
+      resolved = nextStep.nextRoot;
+      queue.unshift(...nextStep.segments);
+      continue;
+    }
+    if (queue.length > 0 && !node.isDirectory) return null;
+    resolved = candidate;
+  }
+  return resolved;
+}
+
+/** Resolves a symlink's target by walking filesystem segments without pre-folding `..` (`LA-05`). */
+export async function resolveAliasSymlinkTarget(fs: FilesystemPort, aliasPath: string): Promise<string | null> {
+  return resolveSymlinkTargetWalkingFs(fs, aliasPath);
 }
 
 /**
  * Verifies under move lock that `aliasPath` is currently a symlink whose
- * dialect-resolved target matches `expectedTargetPath` (`A-05` / `A-R4`).
+ * filesystem-walked target matches `expectedTargetPath` (`A-05` / `A-R4` / `LA-05`).
  */
 export async function verifyAliasSymlinkPointsToTarget(
   fs: FilesystemPort,
   aliasPath: string,
   expectedTargetPath: string,
 ): Promise<boolean> {
-  const st = await fs.lstatEntry(aliasPath).catch(() => null);
-  if (st?.isSymlink !== true) return false;
-  const expectedNorm = normalizePosix(expectedTargetPath);
-  const expectedCanon = await projectedRealpath(fs, expectedNorm);
-  if (typeof fs.readlink !== "function") {
-    const real = await fs.realpath(aliasPath).catch(() => null);
-    return real !== null && (normalizePosix(real) === expectedNorm || normalizePosix(real) === expectedCanon);
-  }
-  const rawLink = await fs.readlink(aliasPath).catch(() => null);
-  if (rawLink === null || rawLink.length === 0) return false;
-  const rawParent = dirnamePosix(normalizePosix(aliasPath));
-  const realParent = normalizePosix(await fs.realpath(rawParent).catch(() => rawParent));
-  const candidates = new Set<string>();
-  for (const baseDir of [realParent, rawParent]) {
-    const cand = resolveDialectSymlinkTarget(baseDir, rawLink);
-    if (cand !== null) candidates.add(cand);
-  }
-  for (const cand of candidates) {
-    if (cand === expectedNorm || cand === expectedCanon) return true;
-    const projected = await projectedRealpath(fs, cand);
-    if (projected === expectedNorm || projected === expectedCanon) return true;
-  }
-  return false;
+  const [resolvedTarget, expectedCanon] = await Promise.all([
+    resolveSymlinkTargetWalkingFs(fs, aliasPath),
+    resolveExpectedTargetCanonical(fs, expectedTargetPath),
+  ]);
+  return resolvedTarget !== null && expectedCanon !== null && resolvedTarget === expectedCanon;
 }
 
 export async function captureMatchingTriesAliases(
@@ -305,14 +333,12 @@ export async function executeUnlinkAliasInFence(params: {
 export async function executeManualRename(params: {
   readonly fs: FilesystemPort;
   readonly git: GitPort;
-  readonly host: WorkspaceHostPort;
   readonly fsMoveFence: AsyncLockRegistry;
   readonly triesRoot: string;
   readonly layout: GitLayoutInspection;
   readonly targetPath: string;
   readonly newPath: string;
   readonly preSourceInfo: LstatInfo;
-  readonly shouldRecover: boolean;
   readonly detachHost: () => Promise<void>;
   readonly hooks?: ManualMutationCommitHooks;
   readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
@@ -352,13 +378,6 @@ export async function executeManualRename(params: {
         }),
     });
   } catch (error) {
-    if (params.shouldRecover) {
-      try {
-        await params.host.openDirectoryWorkspace({ cwd: params.targetPath });
-      } catch (restoreError) {
-        void restoreError;
-      }
-    }
     throw new TryCoreError("ERR_MOVE_FAILED", `rename failed: ${errorMessage(error)}`);
   }
   await unlinkAliasesAndNotifyUnderFence({
@@ -398,32 +417,6 @@ export async function executeManualTrashOrDelete(params: {
         }
       : {}),
   };
-  if (params.mode === "trash") {
-    const { trashedTo } = await runAtomicManualMutation({
-      fs: params.fs,
-      sourcePath: params.location,
-      preSourceInfo: params.preSourceInfo,
-      event: baseEvent,
-      committedOnDisk: true,
-      ...(params.hooks !== undefined ? { hooks: params.hooks } : {}),
-      ...(params.onManualMutationCommitted !== undefined
-        ? { onManualMutationCommitted: params.onManualMutationCommitted }
-        : {}),
-      skipNotifyOnSuccess: true,
-      mutate: () => params.fs.moveToTrash(params.location, params.trashRoot),
-    });
-    await unlinkAliasesAndNotifyUnderFence({
-      fs: params.fs,
-      fsMoveFence: params.fsMoveFence,
-      aliasPaths: triesAliases,
-      expectedOldTargetPath: params.location,
-      event: { ...baseEvent, targetPath: trashedTo },
-      ...(params.onManualMutationCommitted !== undefined
-        ? { onManualMutationCommitted: params.onManualMutationCommitted }
-        : {}),
-    });
-    return { outcome: "trashed", trashedTo };
-  }
   if (params.hooks?.beforeManualMutationCommit) {
     await params.hooks.beforeManualMutationCommit({
       event: baseEvent,
@@ -432,19 +425,40 @@ export async function executeManualTrashOrDelete(params: {
       committedOnDisk: true,
     });
   }
+  let trashedTo: string | undefined;
   try {
-    await params.fs.removeRecursive(params.location);
-  } finally {
-    await unlinkAliasesAndNotifyUnderFence({
-      fs: params.fs,
-      fsMoveFence: params.fsMoveFence,
-      aliasPaths: triesAliases,
-      expectedOldTargetPath: params.location,
-      event: baseEvent,
-      ...(params.onManualMutationCommitted !== undefined
-        ? { onManualMutationCommitted: params.onManualMutationCommitted }
-        : {}),
-    });
+    if (params.mode === "trash") {
+      trashedTo = (await params.fs.moveToTrash(params.location, params.trashRoot)).trashedTo;
+    } else {
+      await params.fs.removeRecursive(params.location);
+    }
+  } catch (error) {
+    const afterInfo = await params.fs.lstatEntry(params.location).catch(() => undefined);
+    if (afterInfo === null) {
+      await unlinkAliasesAndNotifyUnderFence({
+        fs: params.fs,
+        fsMoveFence: params.fsMoveFence,
+        aliasPaths: triesAliases,
+        expectedOldTargetPath: params.location,
+        event: baseEvent,
+        ...(params.onManualMutationCommitted !== undefined
+          ? { onManualMutationCommitted: params.onManualMutationCommitted }
+          : {}),
+      });
+    } else {
+      notifyManualMutationSafe(params.onManualMutationCommitted, { ...baseEvent, incompleteCleanup: true });
+    }
+    throw error;
   }
-  return { outcome: "deleted" };
+  await unlinkAliasesAndNotifyUnderFence({
+    fs: params.fs,
+    fsMoveFence: params.fsMoveFence,
+    aliasPaths: triesAliases,
+    expectedOldTargetPath: params.location,
+    event: trashedTo !== undefined ? { ...baseEvent, targetPath: trashedTo } : baseEvent,
+    ...(params.onManualMutationCommitted !== undefined
+      ? { onManualMutationCommitted: params.onManualMutationCommitted }
+      : {}),
+  });
+  return params.mode === "trash" ? { outcome: "trashed", ...(trashedTo !== undefined ? { trashedTo } : {}) } : { outcome: "deleted" };
 }

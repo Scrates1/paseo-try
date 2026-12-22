@@ -678,6 +678,7 @@ export function applyManualMutationToMaps(params: {
   readonly pendingRecoveryOpens?: Map<string, PendingRecoveryOpen>;
   readonly maxMutationSeq?: number;
   readonly onStowIntent: (intent: MutableIntent) => void;
+  readonly onIncompleteCleanupIntent?: (intent: MutableIntent) => void;
 }): boolean {
   const candidates = collectManualMutationPaths(params.event);
   if (candidates.length === 0) return false;
@@ -686,13 +687,16 @@ export function applyManualMutationToMaps(params: {
     const hitsSource = candidates.some((src) => pathsOverlap(key, src));
     const hitsTarget = candidates.some((src) => pathsOverlap(intent.targetPath, src));
     if (!hitsSource && !hitsTarget) continue;
-    if (params.event.kind === "stow") {
+    if (params.event.incompleteCleanup === true) {
+      params.onIncompleteCleanupIntent?.(intent);
+    } else if (params.event.kind === "stow") {
       if (hitsSource) params.onStowIntent(intent);
     } else {
       params.intents.delete(key);
       changed = true;
     }
   }
+  if (params.event.incompleteCleanup === true) return changed;
   if (params.event.kind !== "graduate" && params.event.kind !== "stow") {
     for (const [key, alias] of [...params.graduatedAliases.entries()]) {
       if (params.maxMutationSeq !== undefined && (alias.mutationSeq ?? 0) > params.maxMutationSeq) continue;

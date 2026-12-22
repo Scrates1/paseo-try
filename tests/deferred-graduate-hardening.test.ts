@@ -28,12 +28,16 @@ import {
   REMOTE_CREATE_METADATA_KEY,
   RemoteCreateLedger,
   STOW_FENCE_KEY,
+  buildPostMoveAnchor,
+  buildPostMoveAnchorSync,
   buildRemoteCreateRequestPayload,
   normalizeNodeIdentity,
   normalizeObservedPath,
   observedPathsOverlap,
   resolveAliasSymlinkTarget,
   resolveDialectSymlinkTarget,
+  resolvePostMovePath,
+  resolvePostMovePathSync,
   unlinkAliasesAndNotifyUnderFence,
   verifyAliasSymlinkPointsToTarget,
   verifyRemoteCreateAck,
@@ -858,57 +862,49 @@ test("A-06 & A-R5: final synchronous verification aborts on replaced source / ap
       await h3.close();
     }));
 
-test("Row 5 & Row 6: contributeServer chains remote prepare + stow fence + deferred hooks idempotently and preserves POSIX backslash/space paths", () =>
+async function setupContributeHarness(root: string) {
+  const triesRoot = join(root, "tries"), codeRoot = join(root, "code"), trashRoot = join(root, "trash"), paseoHome = join(root, "paseo");
+  await Promise.all([triesRoot, codeRoot, trashRoot, paseoHome].map((p) => fs.mkdir(p, { recursive: true })));
+  await fs.writeFile(join(paseoHome, "server-id"), "srv-dual\n", "utf8");
+  const values = trySettings.schema.parse({ triesRoot, codeRoot, trashRoot, extraCodeRoots: [], autoGitInit: false });
+  const ledger = new RemoteCreateLedger();
+  let beforeHook!: (payload: unknown, ctx: unknown) => Promise<unknown>;
+  let afterHook!: (payload: unknown, ctx: unknown) => Promise<unknown>;
+  const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
+  const api = {
+    projects: { list: async () => ({ projects: [] }) },
+    workspaces: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }), archive: async () => ({ archivedAt: new Date().toISOString(), error: null }), open: async () => ({ id: "w", projectId: "p", refresh: async () => null, setTitle: async () => {}, agents: { create: async () => ({ id: "a" }) } }) },
+    agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }) },
+    terminals: { list: async () => ({ entries: [] }) },
+    hosts: { list: async () => ({ self: { serverId: "srv-dual" } }) },
+    config: { get: async () => ({ config: {} }) },
+    providers: { snapshot: async () => ({ entries: [] }) },
+  };
+  const close = contributeServer(
+    {
+      registerSettings: (def) => ({ read: async () => ({ status: "ready", values: def.schema.parse(values) }) }),
+      addHook: (name, fn) => {
+        if (name === "workspace.create.before") beforeHook = fn as typeof beforeHook;
+        if (name === "workspace.create.after") afterHook = fn as typeof afterHook;
+        return () => {};
+      },
+      handle: (contract, fn) => {
+        handlers.set(contract.name, (val, ctx) => fn(contract.input.parse(val), ctx as never));
+      },
+    },
+    { home: root, paseoHome, pendingJournalDir: paseoHome, remoteLedger: ledger },
+  );
+  return { triesRoot, paseoHome, ledger, beforeHook, afterHook, handlers, ctx: { paseo: api, signal: AbortSignal.timeout(5_000) }, close };
+}
+
+test("Row 5, Row 6 & LB-11: contributeServer chains remote prepare + stow fence + deferred hooks idempotently and preserves POSIX backslash/space paths", () =>
     withTempDir(async (root) => {
-      const triesRoot = join(root, "tries");
-      const codeRoot = join(root, "code");
-      const trashRoot = join(root, "trash");
-      const paseoHome = join(root, "paseo");
-      await Promise.all([triesRoot, codeRoot, trashRoot, paseoHome].map((p) => fs.mkdir(p, { recursive: true })));
-      await fs.writeFile(join(paseoHome, "server-id"), "srv-dual\n", "utf8");
-
-      const values = trySettings.schema.parse({ triesRoot, codeRoot, trashRoot, extraCodeRoots: [], autoGitInit: false });
-      const ledger = new RemoteCreateLedger();
-      let beforeHook!: (payload: unknown, ctx: unknown) => Promise<unknown>;
-      let afterHook!: (payload: unknown, ctx: unknown) => Promise<unknown>;
-      const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown>>();
-      const api = {
-        projects: { list: async () => ({ projects: [] }) },
-        workspaces: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }), archive: async () => ({ archivedAt: new Date().toISOString(), error: null }), open: async () => ({ id: "w", projectId: "p", refresh: async () => null, setTitle: async () => {}, agents: { create: async () => ({ id: "a" }) } }) },
-        agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }) },
-        terminals: { list: async () => ({ entries: [] }) },
-        hosts: { list: async () => ({ self: { serverId: "srv-dual" } }) },
-        config: { get: async () => ({ config: {} }) },
-        providers: { snapshot: async () => ({ entries: [] }) },
-      };
-      const close = contributeServer(
-        {
-          registerSettings: (def) => ({ read: async () => ({ status: "ready", values: def.schema.parse(values) }) }),
-          addHook: (name, fn) => {
-            if (name === "workspace.create.before") beforeHook = fn as typeof beforeHook;
-            if (name === "workspace.create.after") afterHook = fn as typeof afterHook;
-            return () => {};
-          },
-          handle: (contract, fn) => {
-            handlers.set(contract.name, (val, ctx) => fn(contract.input.parse(val), ctx as never));
-          },
-        },
-        { home: root, paseoHome, pendingJournalDir: paseoHome, remoteLedger: ledger },
-      );
-
+      const { triesRoot, paseoHome, ledger, beforeHook, afterHook, handlers, ctx, close } = await setupContributeHarness(root);
       try {
-        // Local passthrough returns undefined (0.20.2 & 0.15.2 compatible).
-        const ctx = { paseo: api, signal: AbortSignal.timeout(5_000) };
-        const localPass = await beforeHook({ request: { source: { kind: "directory", path: triesRoot } } }, ctx);
-        assert.equal(localPass, undefined);
+        assert.equal(await beforeHook({ request: { source: { kind: "directory", path: triesRoot } } }, ctx), undefined);
 
-        // Remote create with spaces + replay prepares directory ONCE, returns Omit<WorkspaceCreateRequest, "type" | "requestId">, and deduplicates hookRecords!
         const nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
-        const wire = buildRemoteCreateRequestPayload({
-          nonce,
-          targetServerId: "srv-dual",
-          intent: { action: "create", query: "my space exp" },
-        });
+        const wire = buildRemoteCreateRequestPayload({ nonce, targetServerId: "srv-dual", intent: { action: "create", query: "my space exp" } });
         const rawReq = {
           type: "workspace.create.before",
           requestId: "req-1",
@@ -922,14 +918,11 @@ test("Row 5 & Row 6: contributeServer chains remote prepare + stow fence + defer
         };
         const t1 = (await beforeHook(rawReq, ctx)) as Record<string, unknown>;
         const t2 = (await beforeHook(rawReq, ctx)) as Record<string, unknown>;
-        assert.equal("type" in t1, false);
-        assert.equal("requestId" in t1, false);
-        assert.equal("request" in t1, false);
+        assert.equal("type" in t1 || "requestId" in t1 || "request" in t1, false);
         const preparedPath = (t1.source as { path: string }).path;
         assert.equal(preparedPath, (t2.source as { path: string }).path);
         assert.equal((await fs.readdir(triesRoot)).length, 1);
 
-        // Schedule deferred graduate on a POSIX directory containing literal backslash & space!
         const posixWeird = join(triesRoot, "2026-12-15-back\\slash space");
         await fs.mkdir(posixWeird, { recursive: true });
         const sched = (await handlers.get(tryScheduleGraduateRpc.name)!(
@@ -938,20 +931,493 @@ test("Row 5 & Row 6: contributeServer chains remote prepare + stow fence + defer
         )) as { id: string; sourcePath: string };
         assert.equal(sched.sourcePath.endsWith("2026-12-15-back\\slash space"), true);
 
-        // Fire workspace.create.after twice (replay): ledger confirms AND deferred scheduler records without duplicate hookRecords!
-        const wsPayload = {
-          workspace: { id: "wks_remote_1", projectId: "prj_r1", cwd: preparedPath, metadata: t1.metadata },
-        };
+        // LB-11: Replay remote workspace.create.before BEFORE afterHook and prove deferred scheduler observed transformed preparedPath!
+        await handlers.get(tryScheduleGraduateRpc.name)!({ sourcePath: preparedPath, targetName: "remote-grad", expectedIntentId: null }, ctx);
+        await beforeHook(rawReq, ctx);
+        await new Promise((r) => setTimeout(r, 25));
+        const stateAfterBefore = await readStateFile(join(paseoHome, "plugins", "paseo-try", "deferred-graduates.json"));
+        const intentAfterBefore = stateAfterBefore.intents.find((i) => i.sourcePath === preparedPath);
+        assert.equal(intentAfterBefore?.status, "paused", "LB-11: workspace.create.before must feed transformed preparedPath into deferred scheduler");
+        assert.match(intentAfterBefore?.pauseReason ?? "", /workspace\.create\.before/);
+
+        const wsPayload = { workspace: { id: "wks_remote_1", projectId: "prj_r1", cwd: preparedPath, metadata: t1.metadata } };
         await afterHook(wsPayload, ctx);
+        await new Promise((r) => setTimeout(r, 25));
+        const afterFirst = await readStateFile(join(paseoHome, "plugins", "paseo-try", "deferred-graduates.json"));
+        const countAfterFirst = afterFirst.intents.find((i) => i.sourcePath === preparedPath)?.hookRecords?.length ?? 0;
+        assert.ok(countAfterFirst > 0);
         await afterHook(wsPayload, ctx);
+        await new Promise((r) => setTimeout(r, 25));
         assert.equal(ledger.get(nonce)?.status, "confirmed");
-        const ackCheck = verifyRemoteCreateAck(
-          { nonce, idempotencyKey: wire.idempotencyKey, targetServerId: "srv-dual", action: "create" },
-          { id: "wks_remote_1", directory: preparedPath, metadata: t1.metadata as Record<string, unknown> },
+        assert.equal(
+          verifyRemoteCreateAck(
+            { nonce, idempotencyKey: wire.idempotencyKey, targetServerId: "srv-dual", action: "create" },
+            { id: "wks_remote_1", directory: preparedPath, metadata: t1.metadata as Record<string, unknown> },
+          ).ok,
+          true,
         );
-        assert.equal(ackCheck.ok, true);
+        const persisted = await readStateFile(join(paseoHome, "plugins", "paseo-try", "deferred-graduates.json"));
+        assert.equal(persisted.persistedKnownWorkspaces?.wks_remote_1?.cwd, preparedPath);
+        assert.equal(persisted.intents.find((i) => i.sourcePath === preparedPath)?.hookRecords?.length, countAfterFirst);
         void REMOTE_CREATE_METADATA_KEY;
       } finally {
         close();
       }
+    }));
+
+test("LA-01 & LB-06: same-device different-inode parent swap and archival-time projects -> trash symlink swap abort with 0 moves", () =>
+    withTempDir(async (dir) => {
+      // 1. LB-06: Same deviceId, DIFFERENT ino destination parent replacement -> 0 moves, paused ERR_SOURCE_REPLACED!
+      const memFs1 = new MemoryFs();
+      memFs1.addDir(TRIES);
+      memFs1.addDir(CODE);
+      memFs1.addDir(SRC1);
+      const origCode = memFs1.lstatEntrySync(CODE)!;
+      let swappedSameDev = false;
+      const h1 = buildHarness({
+        tempDir: dir,
+        memFs: memFs1,
+        statePath: join(dir, "lb06-samedev.json"),
+        writeState: async (p, data) => {
+          await writeStateFileAtomic(p, data);
+          if (!swappedSameDev && data.intents[0]?.status === "moving") {
+            swappedSameDev = true;
+            memFs1.addDir(CODE, { dev: origCode.deviceId ?? 1, ino: (origCode.ino ?? 2) + 777 });
+          }
+        },
+      });
+      await h1.scheduler.schedule({ sourcePath: SRC1, targetName: "exp1" });
+      await h1.scheduler.tick();
+      h1.clock.nowMs += 1_500;
+      await h1.scheduler.tick();
+      assert.equal(memFs1.lstatEntrySync(DST1), null);
+      assert.equal(h1.scheduler.getSummary(SRC1)?.status, "paused");
+      assert.equal(h1.scheduler.getSummary(SRC1)?.pauseCode, "ERR_SOURCE_REPLACED");
+      await h1.close();
+
+      // 2. LA-01: Archival-time parent directory swap (`/r/projects` -> symlink to `/r/trash`) aborts with 0 moves on BOTH manual & scheduled graduate!
+      for (const mode of ["manual", "scheduled"] as const) {
+        const fsSwap = new MemoryFs();
+        const nestedCode = "/r/projects/code";
+        fsSwap.addDir(TRIES);
+        fsSwap.addDir(nestedCode);
+        fsSwap.addDir("/r/trash/code");
+        fsSwap.addDir(SRC1);
+        const hostSwap = new FakeHost();
+        hostSwap.projects = [makeProject("p1", SRC1)];
+        hostSwap.workspaces = [makeWorkspace({ workspaceId: "ws1", projectId: "p1", cwd: SRC1 })];
+        const origArch = hostSwap.archiveWorkspace.bind(hostSwap);
+        hostSwap.archiveWorkspace = async (wsId) => {
+          await origArch(wsId);
+          fsSwap.nodes.delete(nestedCode);
+          fsSwap.nodes.delete("/r/projects");
+          fsSwap.addSymlink("/r/projects", "/r/trash");
+        };
+        const locks = new AsyncLockRegistry(), stow = new AsyncLockRegistry(), move = new AsyncLockRegistry();
+        const git = new FakeGit(fsSwap);
+        const lc = new LifecycleService(
+          { fs: fsSwap, git, host: hostSwap, locks, stowFenceLocks: stow, fsMoveFenceLocks: move },
+          { triesRoot: TRIES, codeRoot: nestedCode, extraCodeRoots: [], trashRoot: "/r/trash", autoGitInit: false },
+        );
+        if (mode === "manual") {
+          await assert.rejects(() => lc.graduate({ sourcePath: SRC1, targetName: "exp1" }), { code: "ERR_SOURCE_REPLACED" });
+        } else {
+          const sched = new DeferredGraduateScheduler({
+            fs: fsSwap, locks, stowFenceLocks: stow, fsMoveFenceLocks: move,
+            statePath: join(dir, "la01-sched.json"), pollIntervalMs: 60_000, settleMs: 1_000,
+            getRuntime: async () => ({ fs: fsSwap, git, host: hostSwap, lifecycle: lc, triesRoot: TRIES, codeRoot: nestedCode, trashRoot: "/r/trash" }),
+          });
+          await sched.schedule({ sourcePath: SRC1, targetName: "exp1" });
+          await sched.tick();
+          await new Promise((r) => setTimeout(r, 1_050));
+          await sched.tick();
+          assert.equal(sched.getSummary(SRC1)?.status, "paused");
+          sched.close();
+          await sched.flushPersistence();
+        }
+        assert.equal(fsSwap.lstatEntrySync("/r/trash/code/exp1"), null, `LA-01 (${mode}): must NEVER move repo into /r/trash/code/exp1`);
+        assert.equal(fsSwap.lstatEntrySync(SRC1)?.isDirectory, true);
+      }
+    }));
+
+test("LA-02 & LA-04: realpath(triesRoot) EIO fails closed without symlink fallback, and clone/worktree cleanup verifies (deviceId, ino) under lock", () =>
+    withTempDir(async () => {
+      // 1. LA-02: EIO on realpath(triesRoot) for symlinked triesRoot throws immediately without raw lock fallback or mkdir!
+      const memFs = new MemoryFs();
+      memFs.addDir("/r/real-tries");
+      memFs.addSymlink("/r/tries-link", "/r/real-tries");
+      memFs.addDir(CODE);
+      memFs.realpathFailures.set("/r/tries-link", "EIO");
+      const lc = new LifecycleService(
+        { fs: memFs, git: new FakeGit(memFs), host: new FakeHost() },
+        { triesRoot: "/r/tries-link", codeRoot: CODE, extraCodeRoots: [], trashRoot: TRASH, autoGitInit: false },
+      );
+      await assert.rejects(() => lc.prepareNewTryDir({ query: "exp1" }), /EIO/);
+      assert.equal((await memFs.listEntries("/r/real-tries")).length, 0);
+
+      // 2. LA-04: Replacing reserved clone target with another user directory containing note.txt during slow git clone preserves user directory!
+      const fsClone = new MemoryFs();
+      fsClone.addDir(TRIES);
+      fsClone.addDir(CODE);
+      const gitClone = new FakeGit(fsClone);
+      gitClone.cloneRepository = async ({ targetDir }) => {
+        fsClone.moveRaw(targetDir, `${TRIES}/moved-aside`);
+        fsClone.addDir(targetDir); // New user inode!
+        fsClone.addFile(`${targetDir}/note.txt`);
+        throw new Error("clone timed out");
+      };
+      const lcClone = new LifecycleService(
+        { fs: fsClone, git: gitClone, host: new FakeHost() },
+        { triesRoot: TRIES, codeRoot: CODE, extraCodeRoots: [], trashRoot: TRASH, autoGitInit: false },
+      );
+      await assert.rejects(
+        () => lcClone.prepareCloneDir({ remoteUrl: "https://github.com/example/repo.git", slug: "exp1", nowMs: Date.UTC(2026, 11, 15) }),
+        /clone timed out/,
+      );
+      assert.equal(fsClone.lstatEntrySync(`${TRIES}/2026-12-15-exp1/note.txt`)?.isFile, true, "LA-04: clone failure cleanup must NOT delete replaced user directory");
+    }));
+
+test("LA-03 & LB-07: MovePathReservationRegistry reserves claiming target & real scheduler reverse-rollback source against concurrent prepareNewTryDir", () =>
+    withTempDir(async (dir) => {
+      // 1. LA-03: Concurrent prepareNewTryDir during claiming writeState suspension skips reserved destination!
+      const fsClaim = new MemoryFs();
+      fsClaim.addDir(TRIES);
+      const sharedTargetName = "2026-12-15-claim";
+      const srcClaim = `${TRIES}/2026-12-15-src`;
+      fsClaim.addDir(srcClaim);
+      const locks1 = new AsyncLockRegistry(), stow1 = new AsyncLockRegistry(), move1 = new AsyncLockRegistry();
+      const git1 = new FakeGit(fsClaim), host1 = new FakeHost();
+      const lc1 = new LifecycleService(
+        { fs: fsClaim, git: git1, host: host1, locks: locks1, stowFenceLocks: stow1, fsMoveFenceLocks: move1 },
+        { triesRoot: TRIES, codeRoot: TRIES, extraCodeRoots: [], trashRoot: TRASH, autoGitInit: false },
+      );
+      let clock1 = 10_000;
+      let createdDuringClaim: string | null = null;
+      const sched1 = new DeferredGraduateScheduler({
+        fs: fsClaim, locks: locks1, stowFenceLocks: stow1, fsMoveFenceLocks: move1,
+        statePath: join(dir, "la03-claim.json"), pollIntervalMs: 60_000, settleMs: 1_000, now: () => clock1,
+        writeState: async (p, data) => {
+          await writeStateFileAtomic(p, data);
+          if (createdDuringClaim === null && data.intents[0]?.status === "claiming") {
+            const res = await lc1.prepareNewTryDir({ query: "claim", nowMs: Date.UTC(2026, 11, 15) });
+            createdDuringClaim = res.cwd;
+          }
+        },
+        getRuntime: async () => ({ fs: fsClaim, git: git1, host: host1, lifecycle: lc1, triesRoot: TRIES, codeRoot: TRIES, trashRoot: TRASH }),
+      });
+      await sched1.schedule({ sourcePath: srcClaim, targetName: sharedTargetName });
+      await sched1.tick();
+      clock1 += 1_500;
+      await sched1.tick();
+      assert.equal(createdDuringClaim, `${TRIES}/2026-12-15-claim-2`, "LA-03: prepareNewTryDir must skip claiming destination");
+      assert.equal(fsClaim.lstatEntrySync(`${TRIES}/${sharedTargetName}`)?.isDirectory, true);
+      sched1.close();
+      await sched1.flushPersistence();
+
+      // 2. LB-07: Real scheduler post-move commit-verify reverse-rollback (DST1 -> SRC1) with ZERO manual lock grabs causes concurrent prepareNewTryDir to allocate exp2!
+      const fsRoll = new MemoryFs();
+      fsRoll.addDir(TRIES);
+      fsRoll.addDir(CODE);
+      fsRoll.addDir(SRC1);
+      const hostRoll = new FakeHost();
+      const origObs = hostRoll.observePersistedWorkspaces.bind(hostRoll);
+      hostRoll.observePersistedWorkspaces = async () => {
+        if (fsRoll.lstatEntrySync(DST1) !== null) {
+          return { complete: true, workspaces: [{ workspaceId: "w-veto", projectId: "p1", cwd: DST1, parentWorkspaceId: null, isActive: true }], statSignature: "s" };
+        }
+        return origObs();
+      };
+      let allocatedDuringRollback: string | null = null;
+      const hRoll = buildHarness({
+        tempDir: dir,
+        memFs: fsRoll,
+        host: hostRoll,
+        statePath: join(dir, "lb07-roll.json"),
+        writeState: async (p, data) => {
+          await writeStateFileAtomic(p, data);
+          if (allocatedDuringRollback === null && data.intents[0]?.rollbackToArmedInProgress === true) {
+            const res = await hRoll.lifecycle.prepareNewTryDir({ query: "exp1", nowMs: Date.UTC(2026, 11, 15) });
+            allocatedDuringRollback = res.cwd;
+          }
+        },
+      });
+      await hRoll.scheduler.schedule({ sourcePath: SRC1, targetName: "exp1" });
+      await hRoll.scheduler.tick();
+      hRoll.clock.nowMs += 1_500;
+      await hRoll.scheduler.tick();
+      assert.equal(allocatedDuringRollback, `${TRIES}/2026-12-15-exp2`, "LB-07: concurrent prepareNewTryDir during real reverse-rollback must allocate exp2");
+      assert.equal(fsRoll.lstatEntrySync(SRC1)?.isDirectory, true, "LB-07: reverse rollback must restore SRC1 cleanly");
+      assert.equal(hRoll.scheduler.getSummary(SRC1)?.status, "armed");
+      await hRoll.close();
+    }));
+
+test("LA-05 & LB-09: direct sync & async commit-verify resolvers and alias guards traverse intermediate symlinks and Windows root-relative links", () =>
+    withTempDir(async (dir) => {
+      // (a) Windows C:/ symlink targeting `/code/dst` -> resolves to `C:/code/dst` in both sync & async commit-verify resolvers!
+      const winFs = new MemoryFs();
+      winFs.addDir("C:/Work/tries");
+      winFs.addDir("C:/code/dst");
+      winFs.addSymlink("C:/Work/tries/win-alias", "/code/dst");
+      const winAnchor = await buildPostMoveAnchor({ fs: winFs, sourcePath: "C:/Work/tries/src", targetPath: "C:/code/dst" });
+      const winAnchorSync = buildPostMoveAnchorSync({ fs: winFs, sourcePath: "C:/Work/tries/src", targetPath: "C:/code/dst" });
+      assert.equal(await resolvePostMovePath({ fs: winFs, rawPath: "C:/Work/tries/win-alias", postMove: false }), "C:/code/dst");
+      assert.equal(resolvePostMovePathSync({ fs: winFs, rawPath: "C:/Work/tries/win-alias", postMove: false }), "C:/code/dst");
+      assert.equal(await resolvePostMovePath({ fs: winFs, rawPath: "C:/Work/tries/win-alias", postMove: true, anchor: winAnchor }), "C:/code/dst");
+      assert.equal(resolvePostMovePathSync({ fs: winFs, rawPath: "C:/Work/tries/win-alias", postMove: true, anchor: winAnchorSync }), "C:/code/dst");
+
+      // (b) POSIX symlink `../code/hop/../dst` where `code/hop -> ../other/sub` resolves physically to `/r/other/dst` (NOT `/r/code/dst`)!
+      const hopFs = new MemoryFs();
+      hopFs.addDir(TRIES);
+      hopFs.addDir(CODE);
+      hopFs.addDir("/r/other/sub");
+      hopFs.addDir("/r/other/dst");
+      hopFs.addDir("/r/code/dst");
+      hopFs.addSymlink("/r/code/hop", "../other/sub");
+      hopFs.addSymlink(SRC1, "../code/hop/../dst");
+      const hopAnchor = await buildPostMoveAnchor({ fs: hopFs, sourcePath: `${TRIES}/other-src`, targetPath: "/r/code/dst" });
+      assert.equal(await resolvePostMovePath({ fs: hopFs, rawPath: SRC1, postMove: true, anchor: hopAnchor }), "/r/other/dst");
+      assert.equal(resolvePostMovePathSync({ fs: hopFs, rawPath: SRC1, postMove: true, anchor: hopAnchor }), "/r/other/dst");
+      assert.equal(await resolveAliasSymlinkTarget(hopFs, SRC1), "/r/other/dst");
+      assert.equal(await verifyAliasSymlinkPointsToTarget(hopFs, SRC1, "/r/code/dst"), false);
+
+      // Even after `/r/code/dst` is deleted on disk, `unlinkAliasesAndNotifyUnderFence` MUST NOT unlink user's `../code/hop/../dst` symlink!
+      hopFs.nodes.delete("/r/code/dst");
+      const hHop = buildHarness({ tempDir: dir, memFs: hopFs, statePath: join(dir, "la05.json") });
+      await unlinkAliasesAndNotifyUnderFence({
+        fs: hopFs,
+        fsMoveFence: hHop.fsMoveFenceLocks,
+        aliasPaths: [SRC1],
+        expectedOldTargetPath: "/r/code/dst",
+        event: { kind: "hard_delete", sourcePath: "/r/code/dst", aliasPaths: [SRC1] },
+      });
+      assert.equal(hopFs.lstatEntrySync(SRC1)?.isSymlink, true, "LA-05: intermediate symlink hop must NOT fold lexically to /r/code/dst");
+      await hHop.close();
+    }));
+
+test("LA-07 & LA-08(a): unread suppression.json preservation and pendingStateSeqLift across failed readState", () =>
+    withTempDir(async (dir) => {
+      // 1. LA-07: Boot 1 leaves hard_delete suppression; Boot 2 fails readState and unlinks unrelated alias -> preserves Boot 1 record!
+      const memFs = new MemoryFs();
+      memFs.addDir(TRIES);
+      memFs.addDir(CODE);
+      memFs.addDir(SRC1);
+      memFs.addDir(DST2);
+      memFs.addSymlink(`${TRIES}/other-link`, DST2);
+      const statePath = join(dir, "la07.json");
+      const h1 = buildHarness({ tempDir: dir, memFs, statePath });
+      const s1 = await h1.scheduler.schedule({ sourcePath: SRC1, targetName: "exp1" });
+      await h1.scheduler.beforeManualMutationCommit({
+        event: { kind: "hard_delete", sourcePath: SRC1 },
+        preSourceIdentity: normalizeNodeIdentity(memFs.lstatEntrySync(SRC1)!),
+        preSourceIsSymlink: false,
+        committedOnDisk: true,
+      });
+      await h1.close();
+
+      const core2 = new SchedulerStateCore({
+        fs: memFs,
+        locks: new AsyncLockRegistry(),
+        stowFenceLocks: new AsyncLockRegistry(),
+        statePath,
+        readState: async () => { throw Object.assign(new Error("EIO"), { code: "EIO" }); },
+      });
+      await assert.rejects(() => core2.runStartupReconciliation(memFs), /EIO/);
+      await core2.beforeManualMutationCommit({
+        event: { kind: "unlinked", sourcePath: `${TRIES}/other-link`, targetPath: DST2 },
+        preSourceIdentity: normalizeNodeIdentity(memFs.lstatEntrySync(`${TRIES}/other-link`)!),
+        preSourceIsSymlink: true,
+        committedOnDisk: true,
+      });
+      assert.equal((await readSuppressionJournal(suppressionJournalPath(statePath))).length, 2, "LA-07: must merge rather than overwrite unread suppression.json");
+
+      const h3 = buildHarness({ tempDir: dir, memFs, statePath });
+      await h3.scheduler.reconcileOnStartup();
+      assert.equal(h3.scheduler.getSummary(SRC1)?.id, s1.id);
+      assert.equal(h3.scheduler.getSummary(SRC1)?.status, "paused");
+      assert.equal(h3.scheduler.getSummary(SRC1)?.pauseCode, "ERR_MANUAL_CLEANUP_INCOMPLETE");
+      await h3.close();
+
+      // 2. LA-08(a): unlink recorded while readState fails lifts mutationSeq above unread state.json's pendingRecoveryOpens(mutationSeq=5)!
+      const state8 = join(dir, "la08a.json");
+      memFs.addDir(DST1);
+      memFs.addSymlink(SRC1, DST1);
+      const dst1Id = normalizeNodeIdentity(memFs.lstatEntrySync(DST1)!);
+      await writeStateFileAtomic(state8, {
+        version: 1,
+        mutationSeq: 5,
+        intents: [],
+        graduatedAliases: [{ sourcePath: SRC1, targetPath: DST1, graduatedAtMs: 1_000, mutationSeq: 5 }],
+        pendingRecoveryOpens: [{ targetPath: DST1, graduatedFromPath: SRC1, expectedIno: dst1Id.ino, expectedDeviceId: dst1Id.deviceId, recordedAtMs: 1_000, mutationSeq: 5 }],
+      });
+      let failRead8 = true;
+      const core8 = new SchedulerStateCore({
+        fs: memFs,
+        locks: new AsyncLockRegistry(),
+        stowFenceLocks: new AsyncLockRegistry(),
+        statePath: state8,
+        readState: async (p) => {
+          if (failRead8) throw Object.assign(new Error("EIO"), { code: "EIO" });
+          return readStateFile(p);
+        },
+      });
+      await assert.rejects(() => core8.runStartupReconciliation(memFs), /EIO/);
+      await core8.beforeManualMutationCommit({
+        event: { kind: "unlinked", sourcePath: SRC1, entryPath: SRC1, targetPath: DST1, verifiedAliases: [{ aliasPath: SRC1, targetPath: DST1 }] },
+        preSourceIdentity: normalizeNodeIdentity(memFs.lstatEntrySync(SRC1)!),
+        preSourceIsSymlink: true,
+        committedOnDisk: true,
+      });
+      memFs.nodes.delete(SRC1);
+      failRead8 = false;
+      await core8.runStartupReconciliation(memFs);
+      assert.equal(core8.pendingRecoveryOpens.size, 0, "LA-08(a): pendingStateSeqLift must lift pre-load unlink above stored mutationSeq=5");
+      assert.equal(core8.graduatedAliases.size, 0);
+    }));
+
+test("LA-08(b) & LB-05: same-path + same-target mutationSeq replay survives same-process startup retries and restarts", () =>
+    withTempDir(async (dir) => {
+      const memFs = new MemoryFs();
+      memFs.addDir(TRIES);
+      memFs.addDir(CODE);
+      memFs.addDir(DST1);
+      memFs.addSymlink(SRC1, DST1);
+      const dst1Id = normalizeNodeIdentity(memFs.lstatEntrySync(DST1)!);
+      const state5 = join(dir, "lb05.json");
+      await writeStateFileAtomic(state5, {
+        version: 1,
+        mutationSeq: 2,
+        intents: [{
+          id: "r2-hold", sourcePath: `${TRIES}/hold`, targetName: "hold", targetPath: `${CODE}/hold`,
+          expectedIno: dst1Id.ino, expectedDeviceId: dst1Id.deviceId, status: "moving",
+          createdAtMs: 1_000, updatedAtMs: 2_000, quietSinceMs: null, blockingReasons: [], pauseReason: null, pauseCode: null,
+        }],
+        graduatedAliases: [{ sourcePath: SRC1, targetPath: DST1, graduatedAtMs: 2_000, mutationSeq: 2 }],
+        pendingRecoveryOpens: [{ targetPath: DST1, graduatedFromPath: SRC1, expectedIno: dst1Id.ino, expectedDeviceId: dst1Id.deviceId, recordedAtMs: 2_000, mutationSeq: 2 }],
+      });
+      memFs.addDir(`${CODE}/hold`, { ino: dst1Id.ino ?? 10, dev: dst1Id.deviceId ?? 1 });
+      await fs.writeFile(
+        suppressionJournalPath(state5),
+        JSON.stringify({
+          version: 1,
+          records: [{
+            id: "sup-seq1",
+            event: { kind: "unlinked", sourcePath: SRC1, entryPath: SRC1, targetPath: DST1, verifiedAliases: [{ aliasPath: SRC1, targetPath: DST1 }] },
+            preSourceIdentity: { deviceId: 1, ino: 999 },
+            preSourceIsSymlink: true,
+            mutationSeq: 1,
+            committedOnDisk: true,
+            scopedIntentIds: [],
+            affectedIntentIds: [],
+          }],
+        }),
+        "utf8",
+      );
+      let runtimeReady = false;
+      const coreRetry = new SchedulerStateCore({
+        fs: memFs,
+        locks: new AsyncLockRegistry(),
+        stowFenceLocks: new AsyncLockRegistry(),
+        statePath: state5,
+        getRuntime: async () => (runtimeReady ? { fs: memFs, git: new FakeGit(memFs), host: new FakeHost(), lifecycle: {} as LifecycleService, triesRoot: TRIES, codeRoot: CODE } : null),
+      });
+      await assert.rejects(() => coreRetry.runStartupReconciliation(memFs), { code: "ERR_OBSERVATION_INCOMPLETE" });
+      runtimeReady = true;
+      await coreRetry.runStartupReconciliation(memFs);
+      assert.equal(coreRetry.graduatedAliases.get(SRC1)?.targetPath, DST1, "LA-08(b)/LB-05: seq=2 same-path/same-target alias must survive seq=1 unlink & retry");
+      assert.equal(coreRetry.pendingRecoveryOpens.get(DST1)?.graduatedFromPath, SRC1, "LB-05: seq=2 same-path/same-target pendingRecoveryOpen must survive seq=1 unlink");
+    }));
+
+test("LA-09, LB-01 & LA-10: runtime partial hard_delete/trash pauses with ERR_MANUAL_CLEANUP_INCOMPLETE, and concurrent tick observation latches into rolled-back replacement", () =>
+    withTempDir(async (dir) => {
+      // 1. LA-09 & LB-01: Runtime mid-operation EIO on BOTH hard_delete and trash pauses intent with ERR_MANUAL_CLEANUP_INCOMPLETE (even when writeState also fails)!
+      for (const mode of ["hard_delete", "trash"] as const) {
+        const memFs = new MemoryFs();
+        memFs.addDir(TRIES);
+        memFs.addDir(CODE);
+        memFs.addDir(TRASH);
+        memFs.addDir(SRC1);
+        memFs.addFile(`${SRC1}/a.txt`);
+        memFs.addFile(`${SRC1}/b.txt`);
+        const sp = join(dir, `la09-${mode}.json`);
+        let failPersist = false;
+        const h = buildHarness({
+          tempDir: dir,
+          memFs,
+          statePath: sp,
+          writeState: async (p, data) => {
+            if (failPersist) throw Object.assign(new Error("EIO"), { code: "EIO" });
+            await writeStateFileAtomic(p, data);
+          },
+        });
+        await h.scheduler.schedule({ sourcePath: SRC1, targetName: "exp1" });
+        if (mode === "hard_delete") {
+          memFs.removeRecursive = async () => {
+            memFs.nodes.delete(`${SRC1}/a.txt`);
+            throw Object.assign(new Error("EIO"), { code: "EIO" });
+          };
+        } else {
+          memFs.moveToTrash = async () => {
+            memFs.nodes.delete(`${SRC1}/a.txt`);
+            throw Object.assign(new Error("EIO"), { code: "EIO" });
+          };
+        }
+        failPersist = true;
+        const cleanRes = await h.lifecycle.cleanupEntries({ targetPaths: [SRC1], mode, forceDirty: true });
+        assert.equal(cleanRes.blocked.length, 1);
+        assert.equal(h.scheduler.getSummary(SRC1)?.status, "paused", `LA-09 (${mode}): surviving partial cleanup must pause intent immediately`);
+        assert.equal(h.scheduler.getSummary(SRC1)?.pauseCode, "ERR_MANUAL_CLEANUP_INCOMPLETE");
+        assert.equal((await readSuppressionJournal(suppressionJournalPath(sp))).length, 1, `LA-09 (${mode}): suppression journal must stay on disk`);
+        await h.close();
+
+        const hReboot = buildHarness({ tempDir: dir, memFs, statePath: sp });
+        await hReboot.scheduler.reconcileOnStartup();
+        assert.equal(hReboot.scheduler.getSummary(SRC1)?.status, "paused");
+        assert.equal(hReboot.scheduler.getSummary(SRC1)?.pauseCode, "ERR_MANUAL_CLEANUP_INCOMPLETE");
+        await hReboot.close();
+      }
+
+      // 2. LA-10: Concurrent tick() observation while replacement schedule() is suspended resets rolled-back settling intent to armed (quietSinceMs = null)!
+      const fs10 = new MemoryFs();
+      const src2 = `${TRIES}/2026-12-15-exp2`;
+      fs10.addDir(TRIES);
+      fs10.addDir(CODE);
+      fs10.addDir(SRC1);
+      fs10.addDir(src2);
+      let failReplacePersist = false;
+      const h10 = buildHarness({
+        tempDir: dir,
+        memFs: fs10,
+        statePath: join(dir, "la10.json"),
+        writeState: async (p, data) => {
+          if (failReplacePersist) throw Object.assign(new Error("EIO"), { code: "EIO" });
+          await writeStateFileAtomic(p, data);
+        },
+      });
+      h10.host.projects = [makeProject("p1", SRC1)];
+      h10.host.workspaces = [makeWorkspace({ workspaceId: "w1", projectId: "p1", cwd: SRC1, status: "done" })];
+      const sOrig = await h10.scheduler.schedule({ sourcePath: SRC1, targetName: "exp1" });
+      await h10.scheduler.schedule({ sourcePath: src2, targetName: "exp2" });
+      await h10.scheduler.tick();
+      assert.equal(h10.scheduler.getSummary(SRC1)?.status, "settling");
+
+      // Suspend schedule()'s own observation, run another tick() observing w1 active, then fail replacement persist with EIO!
+      let obsCalls = 0;
+      const origObserve = h10.host.observe.bind(h10.host);
+      h10.host.observe = async () => {
+        obsCalls += 1;
+        if (obsCalls === 1) {
+          h10.host.workspaces = [makeWorkspace({ workspaceId: "w1", projectId: "p1", cwd: SRC1, status: "running" })];
+          await h10.scheduler.tick();
+        }
+        return origObserve();
+      };
+      failReplacePersist = true;
+      await assert.rejects(
+        () => h10.scheduler.schedule({ sourcePath: SRC1, targetName: "exp1-new", expectedIntentId: sOrig.id }),
+        /EIO/,
+      );
+      assert.equal(h10.scheduler.getSummary(SRC1)?.id, sOrig.id);
+      assert.equal(h10.scheduler.getSummary(SRC1)?.status, "armed", "LA-10: rolled-back settling intent must reset to armed");
+      assert.equal(h10.scheduler.getSummary(SRC1)?.quietSinceMs, null);
+      await h10.close();
     }));

@@ -617,10 +617,59 @@ function isDirectOneArgCall(targetExpr: TsNode): boolean {
   return call.arguments.length === 1 && !ts.isSpreadElement(call.arguments[0]!);
 }
 
+const MUTATING_ARRAY_METHODS = new Set([
+  "copyWithin",
+  "fill",
+  "pop",
+  "push",
+  "reverse",
+  "shift",
+  "sort",
+  "splice",
+  "unshift",
+]);
+
+function isProcessWrapperOrPatternParent(cur: TsNode, parent: TsNode): boolean {
+  if (isAstWrapperNode(parent) || ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent)) return true;
+  if (ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent)) return true;
+  if (ts.isShorthandPropertyAssignment(parent)) return true;
+  if (ts.isPropertyAssignment(parent)) return parent.initializer === cur;
+  if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) {
+    return parent.expression === cur;
+  }
+  return false;
+}
+
 function isUnassignedPropertyRead(propAccess: TsNode): boolean {
-  const gp = propAccess.parent;
-  if (!gp || !ts.isBinaryExpression(gp) || !isAssignmentOperator(gp.operatorToken.kind)) return true;
-  return gp.left !== propAccess;
+  const directParent = propAccess.parent;
+  if (
+    directParent &&
+    ts.isPropertyAccessExpression(directParent) &&
+    directParent.expression === propAccess &&
+    MUTATING_ARRAY_METHODS.has(directParent.name.text)
+  ) {
+    return false;
+  }
+  let cur: TsNode = propAccess;
+  while (cur.parent) {
+    const parent = cur.parent;
+    if (ts.isDeleteExpression(parent)) return false;
+    if (
+      (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+      (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken)
+    ) {
+      return false;
+    }
+    if (ts.isBinaryExpression(parent) && isAssignmentOperator(parent.operatorToken.kind) && parent.left === cur) {
+      return false;
+    }
+    if ((ts.isForInStatement(parent) || ts.isForOfStatement(parent)) && parent.initializer === cur) {
+      return false;
+    }
+    if (!isProcessWrapperOrPatternParent(cur, parent)) break;
+    cur = parent;
+  }
+  return true;
 }
 
 function isAllowedProcessIdentifier(id: TsStringLikeNode): boolean {

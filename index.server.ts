@@ -201,7 +201,7 @@ function registerBeforeHooks(params: {
   const { add, waitStow, waitFsMove, runFsMove, deferred, remoteHookDeps, bindRuntime, getSupportsV20 } = params;
   add("workspace.create.before", async (event, ctx) => {
     bindRuntime(ctx.paseo);
-    await deferred.ensureReady().catch((err: unknown) => { void err; });
+    await deferred.ensureReady({ fromReentrantHook: true }).catch((err: unknown) => { void err; });
     const transformed = await handleRemoteWorkspaceCreateBefore(event, ctx, remoteHookDeps);
     await waitStow(ctx);
     const rawPayloadRequest = prop(event, "request") ?? event;
@@ -211,7 +211,7 @@ function registerBeforeHooks(params: {
   });
   add("worktree.create.before", async (event, ctx) => {
     bindRuntime(ctx.paseo);
-    await deferred.ensureReady().catch((err: unknown) => { void err; });
+    await deferred.ensureReady({ fromReentrantHook: true }).catch((err: unknown) => { void err; });
     await waitStow(ctx);
     const req = (prop(event, "request") ?? event) as { path?: string; sourceCheckout?: string; repoRoot?: string };
     if (req.path && req.sourceCheckout && req.repoRoot) {
@@ -220,7 +220,7 @@ function registerBeforeHooks(params: {
   });
   add("agent.create.before", async (event, ctx) => {
     bindRuntime(ctx.paseo);
-    await deferred.ensureReady().catch((err: unknown) => { void err; });
+    await deferred.ensureReady({ fromReentrantHook: true }).catch((err: unknown) => { void err; });
     await waitFsMove(ctx);
     const rawReq = prop(event, "request") as Record<string, unknown> | undefined;
     if (!rawReq || typeof rawReq !== "object") return undefined;
@@ -237,7 +237,7 @@ function registerBeforeHooks(params: {
     bindRuntime(ctx.paseo);
     const rawReq = prop(event, "request") as Record<string, unknown> | undefined;
     if (!rawReq || typeof rawReq !== "object") {
-      await deferred.ensureReady().catch((err: unknown) => { void err; });
+      await deferred.ensureReady({ fromReentrantHook: true }).catch((err: unknown) => { void err; });
       return undefined;
     }
     const req = {
@@ -251,7 +251,7 @@ function registerBeforeHooks(params: {
       labels: prop(rawReq, "labels") as Record<string, string | null> | undefined,
     };
     deferred.recordAgentOpenLineageEarly(req);
-    await deferred.ensureReady().catch((err: unknown) => { void err; });
+    await deferred.ensureReady({ fromReentrantHook: true }).catch((err: unknown) => { void err; });
     return runFsMove(ctx, async () => {
       const patch = await deferred.onAgentOpenBefore(req, {
         supportsV20: getSupportsV20(),
@@ -337,7 +337,7 @@ function registerV20Hooks(params: {
   try {
     add("terminal.create.before", async (event, ctx) => {
       bindRuntime(ctx.paseo);
-      await deferred.ensureReady().catch((err: unknown) => { void err; });
+      await deferred.ensureReady({ fromReentrantHook: true }).catch((err: unknown) => { void err; });
       await waitFsMove(ctx);
       const req = prop(event, "request") ?? event;
       deferred.onTerminalCreateBefore({ cwd: str(prop(req, "cwd")), workspaceId: str(prop(req, "workspaceId")) });
@@ -347,7 +347,7 @@ function registerV20Hooks(params: {
       const req = prop(event, "request") ?? event;
       const purpose = str(prop(req, "purpose"));
       if (purpose === "teardown") return;
-      await deferred.ensureReady().catch((err: unknown) => { void err; });
+      await deferred.ensureReady({ fromReentrantHook: true }).catch((err: unknown) => { void err; });
       await waitFsMove(ctx);
       deferred.onCommandRunBefore({ cwd: str(prop(req, "cwd")), workspaceId: str(prop(req, "workspaceId")), purpose });
     });
@@ -602,6 +602,37 @@ export default function contribute(server: PluginServerContext, options: Contrib
   };
 }
 
+function executeLifecycleIntent(
+  lifecycle: LifecycleService,
+  shiftEnterAgentProfile: string,
+  input: Parameters<Parameters<PluginServerContext["handle"]>[1]>[0] & {
+    readonly action: "open" | "create" | "cut_worktree" | "clone" | "checkout_pr";
+    readonly targetPath?: string;
+    readonly query?: string;
+    readonly sourceRepoPath?: string;
+    readonly topic?: string | null;
+    readonly remoteUrl?: string;
+    readonly slug?: string;
+    readonly prNumber?: number;
+    readonly spawnAgent?: boolean;
+  },
+) {
+  const opts = { spawnAgent: input.spawnAgent ? { providerModel: shiftEnterAgentProfile } : undefined };
+  switch (input.action) {
+    case "open": return lifecycle.openExisting({ path: input.targetPath!, ...opts });
+    case "create": return lifecycle.createNewTry({ query: input.query ?? "untitled", ...opts });
+    case "cut_worktree": return lifecycle.cutWorktree({ sourceRepoPath: input.sourceRepoPath!, topic: input.topic, ...opts });
+    case "clone":
+    case "checkout_pr": {
+      const remote = parseRemote(input.remoteUrl!);
+      if (!remote) throw new Error("Unsupported remote");
+      const prNumber = input.action === "checkout_pr" ? input.prNumber : undefined;
+      const slug = input.slug ?? (prNumber ? remote.repo + "-pr-" + prNumber : [...remote.ownerSegments, remote.repo].join("-"));
+      return lifecycle.cloneRepo({ remoteUrl: remote.remoteUrl, slug, prNumber, ...opts });
+    }
+  }
+}
+
 function registerRpcHandlers(params: {
   readonly server: PluginServerContext;
   readonly fs: NodeFsGitAdapter;
@@ -650,19 +681,10 @@ function registerRpcHandlers(params: {
     bindRuntime(ctx.paseo);
     await deferred.ensureReady().catch((err: unknown) => { void err; });
     const { config, lifecycle } = await services(ctx.paseo);
-    const opts = { spawnAgent: input.spawnAgent ? { providerModel: config.shiftEnterAgentProfile } : undefined };
-    switch (input.action) {
-      case "open": return lifecycle.openExisting({ path: input.targetPath, ...opts });
-      case "create": return lifecycle.createNewTry({ query: input.query ?? "untitled", ...opts });
-      case "cut_worktree": return lifecycle.cutWorktree({ ...input, ...opts });
-      case "clone":
-      case "checkout_pr": {
-        const remote = parseRemote(input.remoteUrl);
-        if (!remote) throw new Error("Unsupported remote");
-        const prNumber = input.action === "checkout_pr" ? input.prNumber : undefined;
-        const slug = input.slug ?? (prNumber ? remote.repo + "-pr-" + prNumber : [...remote.ownerSegments, remote.repo].join("-"));
-        return lifecycle.cloneRepo({ remoteUrl: remote.remoteUrl, slug, prNumber, ...opts });
-      }
+    try {
+      return await executeLifecycleIntent(lifecycle, config.shiftEnterAgentProfile, input);
+    } finally {
+      if (!deferred.mapsRestored) void deferred.ensureReady().catch((err: unknown) => { void err; });
     }
   }));
   server.handle(tryGraduateRpc, rpc(async (input, ctx) => {
@@ -697,6 +719,7 @@ function registerRpcHandlers(params: {
   }));
   server.handle(trySweepNowRpc, rpc(async ({ dryRun = true, projectIds }, ctx) => {
     bindRuntime(ctx.paseo);
+    await deferred.ensureReady().catch((err: unknown) => { void err; });
     const { sweep } = await services(ctx.paseo);
     const report = await sweep.computeCandidates();
     const selected = projectIds && new Set(projectIds);

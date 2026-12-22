@@ -16,6 +16,7 @@ import {
   errorMessage,
 } from "./guards.ts";
 import { parseRemote } from "./intent-parser.ts";
+import { matchesStrictIdentity, normalizeNodeIdentity, type NodeIdentity } from "./deferred-graduate.ts";
 import { formatDatePrefix, resolveUniqueNameAsync, slugify, stripDatePrefix } from "./naming.ts";
 import { basenamePosix, joinPosix, normalizePosix } from "./posix-path.ts";
 import type { FilesystemPort, GitPort } from "./types.ts";
@@ -48,14 +49,25 @@ export async function createUniqueDirectoryExclusive(
   desired: string,
   label: string,
   signal?: AbortSignal,
-): Promise<{ readonly name: string; readonly target: string; readonly canonicalTarget: string }> {
+): Promise<{
+  readonly name: string;
+  readonly target: string;
+  readonly canonicalTarget: string;
+  readonly pathLocks: readonly string[];
+  readonly reservedIdentity: NodeIdentity;
+}> {
   await ctx.fs.mkdir(ctx.triesRoot);
-  const realTriesRoot = normalizePosix(await ctx.fs.realpath(ctx.triesRoot).catch(() => ctx.triesRoot));
+  const realTriesRoot = normalizePosix(await ctx.fs.realpath(ctx.triesRoot));
   const tried = new Set<string>();
   for (let attempt = 0; attempt < MAX_EXCLUSIVE_ATTEMPTS; attempt += 1) {
     const name = await resolveUniqueNameAsync(desired, async (candidate) => {
       if (tried.has(candidate)) return true;
-      return ctx.fs.lexists(joinPosix(ctx.triesRoot, candidate));
+      const rawCand = joinPosix(ctx.triesRoot, candidate);
+      const canonCand = joinPosix(realTriesRoot, candidate);
+      if (ctx.locks.reservations.isReservedByOther(rawCand) || ctx.locks.reservations.isReservedByOther(canonCand)) {
+        return true;
+      }
+      return ctx.fs.lexists(rawCand);
     });
     assertValidEntryName(name);
     const target = assertInsideRoots(joinPosix(ctx.triesRoot, name), [ctx.triesRoot], label);
@@ -64,19 +76,48 @@ export async function createUniqueDirectoryExclusive(
     const pathLocks = canonicalTarget === target ? [`path:${target}`] : [`path:${target}`, `path:${canonicalTarget}`];
     const reserved = await ctx.locks.runExclusive(
       pathLocks,
-      async () => {
-        if (await ctx.fs.lexists(target)) return false;
-        if (canonicalTarget !== target && (await ctx.fs.lexists(canonicalTarget))) return false;
-        if (ctx.fs.mkdirExclusive) return ctx.fs.mkdirExclusive(target);
-        await ctx.fs.mkdir(target);
-        return true;
+      async (): Promise<NodeIdentity | null> => {
+        if (ctx.locks.reservations.isReservedByOther(target) || ctx.locks.reservations.isReservedByOther(canonicalTarget)) {
+          return null;
+        }
+        if (await ctx.fs.lexists(target)) return null;
+        if (canonicalTarget !== target && (await ctx.fs.lexists(canonicalTarget))) return null;
+        if (ctx.fs.mkdirExclusive) {
+          if (!(await ctx.fs.mkdirExclusive(target))) return null;
+        } else {
+          await ctx.fs.mkdir(target);
+        }
+        const createdInfo = await ctx.fs.lstatEntry(target);
+        return createdInfo ? normalizeNodeIdentity(createdInfo) : { deviceId: null, ino: null };
       },
       signal ? { signal } : {},
     );
-    if (reserved) return { name, target, canonicalTarget };
+    if (reserved !== null) return { name, target, canonicalTarget, pathLocks, reservedIdentity: reserved };
     tried.add(name);
   }
   throw new TryCoreError("ERR_NAME_EXHAUSTED", `Could not atomically reserve unique name for ${desired}`);
+}
+
+async function cleanupFailedReservedDirectory(
+  ctx: PrepareContext,
+  target: string,
+  pathLocks: readonly string[],
+  reservedIdentity: NodeIdentity,
+): Promise<void> {
+  await ctx.locks
+    .runExclusive(pathLocks, async () => {
+      if (ctx.locks.reservations.isReservedByOther(target)) return;
+      const info = await ctx.fs.lstatEntry(target).catch(() => null);
+      if (
+        info !== null &&
+        !info.isSymlink &&
+        info.isDirectory &&
+        matchesStrictIdentity(reservedIdentity, normalizeNodeIdentity(info))
+      ) {
+        await ctx.fs.removeRecursive(target).catch(() => {});
+      }
+    })
+    .catch(() => {});
 }
 
 /** Prepares a new dated try directory without opening a host workspace. */
@@ -128,7 +169,12 @@ export async function prepareCloneDirectory(
   return ctx.locks.runExclusive(
     [`create:${ctx.triesRoot}`],
     async () => {
-      const { name, target } = await createUniqueDirectoryExclusive(ctx, desired, "clone target", input.signal);
+      const { name, target, pathLocks, reservedIdentity } = await createUniqueDirectoryExclusive(
+        ctx,
+        desired,
+        "clone target",
+        input.signal,
+      );
       try {
         await ctx.git.cloneRepository({
           remoteUrl: parsed.remoteUrl,
@@ -138,7 +184,7 @@ export async function prepareCloneDirectory(
           ...(input.signal !== undefined ? { signal: input.signal } : {}),
         });
       } catch (error) {
-        await ctx.fs.removeRecursive(target).catch(() => {});
+        await cleanupFailedReservedDirectory(ctx, target, pathLocks, reservedIdentity);
         throw error;
       }
       await ctx.fs.touch(target, ctx.now());
@@ -162,7 +208,7 @@ export async function prepareCutWorktreeDirectory(
   const repoSlug = slugify(stripDatePrefix(basenamePosix(input.sourceRealPath)).rest, "repo");
   const topicSlug = input.topic ? slugify(input.topic, "wt") : "wt";
   const desired = `${date}-${repoSlug}-${topicSlug}`;
-  const { name, target, canonicalTarget } = await ctx.locks.runExclusive([`create:${ctx.triesRoot}`], () =>
+  const { name, target, canonicalTarget, reservedIdentity } = await ctx.locks.runExclusive([`create:${ctx.triesRoot}`], () =>
     createUniqueDirectoryExclusive(ctx, desired, "worktree target"),
   );
   const rest = name.slice(date.length + 1);
@@ -170,10 +216,27 @@ export async function prepareCutWorktreeDirectory(
   const branchName = `try/${date}-${topicPart}`;
   const pathKeys = [`path:${input.sourceRealPath}`, `path:${target}`, `path:${canonicalTarget}`];
   await ctx.locks.runExclusive(pathKeys, async () => {
+    const preInfo = await ctx.fs.lstatEntry(target);
+    if (
+      preInfo === null ||
+      preInfo.isSymlink ||
+      !preInfo.isDirectory ||
+      !matchesStrictIdentity(reservedIdentity, normalizeNodeIdentity(preInfo))
+    ) {
+      throw new TryCoreError("ERR_SOURCE_REPLACED", `worktree destination replaced before addWorktree: ${target}`);
+    }
     try {
       await ctx.git.addWorktree({ repoDir: input.sourceRealPath, targetDir: target, branchName });
     } catch (error) {
-      await ctx.fs.removeRecursive(target).catch(() => {});
+      const errInfo = await ctx.fs.lstatEntry(target).catch(() => null);
+      if (
+        errInfo !== null &&
+        !errInfo.isSymlink &&
+        errInfo.isDirectory &&
+        matchesStrictIdentity(reservedIdentity, normalizeNodeIdentity(errInfo))
+      ) {
+        await ctx.fs.removeRecursive(target).catch(() => {});
+      }
       throw error;
     }
   });

@@ -1,10 +1,14 @@
 import {
+  AsyncLockRegistry,
   TryCoreError,
   applyGraduateFailureState,
+  basenamePosix,
   errorMessage,
   isTransientGraduateError,
   isTryCoreError,
+  joinPosix,
   normalizeDeferredPath,
+  normalizePosix,
 } from "../shared/try-core/index.ts";
 import type {
   DeferredGraduateStatus,
@@ -29,6 +33,7 @@ import {
 
 export interface ClaimRunnerDeps {
   readonly rt: SchedulerRuntimeContext;
+  readonly locks: AsyncLockRegistry;
   readonly intent: MutableIntent;
   readonly expectedRevision: number;
   readonly pluginBootAtMs: number;
@@ -336,11 +341,13 @@ function buildScheduledGraduateInput(
   deps: ClaimRunnerDeps,
   st: ClaimExecutionState,
   afterClaim: MutableIntent,
+  reservationToken: string,
 ): GraduateInput {
   return {
     sourcePath: st.sourcePath,
     targetName: afterClaim.targetName,
     scheduledExecution: true,
+    reservationToken,
     expectedIdentity: { deviceId: afterClaim.expectedDeviceId, ino: afterClaim.expectedIno },
     pluginBootAtMs: deps.pluginBootAtMs,
     observePhaseSnapshot: buildPhaseObserveCallback(deps, st),
@@ -410,9 +417,20 @@ export async function runClaimAndGraduate(deps: ClaimRunnerDeps): Promise<void> 
   const initial = deps.isLiveIntent(sourcePath, deps.intent.id, deps.expectedRevision, "settling");
   if (initial === null || !deps.checkClaimAdmissions(initial, "before")) return;
 
+  const rawSourceAlias = joinPosix(normalizePosix(deps.rt.triesRoot), basenamePosix(sourcePath));
+  const rawTargetAlias = joinPosix(normalizePosix(deps.rt.codeRoot), initial.targetName);
+  const reservePaths = [...new Set([sourcePath, initial.targetPath, rawSourceAlias, rawTargetAlias])];
+  if (reservePaths.some((p) => deps.locks.isLocked(`path:${p}`) || deps.locks.pendingCount(`path:${p}`) > 0)) {
+    return;
+  }
+  const nextClaimRevision = deps.nextRevision();
+  const reservationToken = `claim:${deps.intent.id}:${nextClaimRevision}`;
+  const releaseReservation = deps.locks.reservations.tryReserve(reservePaths, reservationToken);
+  if (releaseReservation === null) return;
+
   const lastActivitySeqBefore = deps.getActivitySeqForSource(sourcePath);
   initial.status = "claiming";
-  initial.revision = deps.nextRevision();
+  initial.revision = nextClaimRevision;
   initial.updatedAtMs = deps.now();
   const st: ClaimExecutionState = {
     sourcePath,
@@ -447,7 +465,9 @@ export async function runClaimAndGraduate(deps: ClaimRunnerDeps): Promise<void> 
     if (deps.getActivitySeqForSource(sourcePath) > lastActivitySeqBefore) {
       throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "late host activity observed during claim persistence");
     }
-    const result = await deps.rt.lifecycle.graduate(buildScheduledGraduateInput(deps, st, afterClaim));
+    const result = await deps.rt.lifecycle.graduate(
+      buildScheduledGraduateInput(deps, st, afterClaim, reservationToken),
+    );
     const pendingEntry = deps.pendingRecoveryOpens.get(result.newPath);
     if (pendingEntry?.awaitingDurableCommitWitness === true) return;
     if (result.openWarning === null) deps.pendingRecoveryOpens.delete(result.newPath);
@@ -473,6 +493,7 @@ export async function runClaimAndGraduate(deps: ClaimRunnerDeps): Promise<void> 
     });
     if (mutated) await deps.persistSafely({ allowWhenClosed: true });
   } finally {
+    releaseReservation();
     deps.clearActiveClaimStateIfOwned(sourcePath, deps.intent.id);
     const lingering = deps.intents.get(sourcePath);
     if (lingering !== undefined && lingering.id === deps.intent.id && lingering.status === "claiming") {

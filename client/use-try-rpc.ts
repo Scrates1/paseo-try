@@ -50,6 +50,7 @@ export interface UseCatalogInput {
   readonly limit: number;
   readonly revision?: number;
   readonly enabled?: boolean;
+  readonly pollDeferred?: boolean;
 }
 
 /**
@@ -57,7 +58,7 @@ export interface UseCatalogInput {
  * current for the exact request instance that produced it (A -> B -> A never revives A's old reply).
  */
 export function useCatalog(input: UseCatalogInput): CatalogReply {
-  const { query, tierFilter, limit, revision = 0, enabled = true } = input;
+  const { query, tierFilter, limit, revision = 0, enabled = true, pollDeferred = true } = input;
   const queryCatalog = useRpc(contracts.tryCatalogQueryRpc);
   const key = JSON.stringify([query, tierFilter, limit, revision, enabled]);
   const [req, setReq] = useState({ rpc: queryCatalog, key, id: 1 });
@@ -81,6 +82,7 @@ export function useCatalog(input: UseCatalogInput): CatalogReply {
   }, [queryCatalog, activeId, query, tierFilter, limit, enabled]);
 
   const pollEnabled = enabled
+    && pollDeferred
     && settled?.requestId === activeId
     && settled.status === "ready"
     && hasActiveDeferredEntry(settled.data);

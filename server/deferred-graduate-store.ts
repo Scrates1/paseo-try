@@ -109,6 +109,7 @@ export interface ManualSuppressionJournalRecord {
   readonly preSourceIdentity: NodeIdentity;
   readonly preSourceIsSymlink: boolean;
   mutationSeq: number;
+  pendingStateSeqLift?: boolean;
   committedOnDisk: boolean;
   scopedIntentIds: readonly string[] | null;
   affectedIntentIds: readonly string[] | null;
@@ -339,6 +340,7 @@ export async function readSuppressionJournal(filePath: string): Promise<ManualSu
       }),
       preSourceIsSymlink: rec.preSourceIsSymlink === true,
       mutationSeq,
+      pendingStateSeqLift: rec.pendingStateSeqLift === true,
       committedOnDisk: rec.committedOnDisk === true,
       scopedIntentIds,
       affectedIntentIds,
@@ -555,7 +557,7 @@ export async function validateScheduleUnderLocks(params: {
     throw new TryCoreError("ERR_OBSERVATION_INCOMPLETE", "source inode/device identity unavailable");
   }
   if (!(await rt.fs.lexists(rt.codeRoot))) await rt.fs.mkdir(rt.codeRoot);
-  const codeReal = normalizePosix(await rt.fs.realpath(rt.codeRoot).catch(() => rt.codeRoot));
+  const codeReal = normalizePosix(await rt.fs.realpath(rt.codeRoot));
   const targetPath = assertInsideRoots(joinPosix(codeReal, params.targetName), [codeReal], "graduate target");
   await assertNotProtectedOrTrash(rt, "graduate target", await pathVariants(rt.fs, targetPath));
   if (await rt.fs.lexists(targetPath)) {

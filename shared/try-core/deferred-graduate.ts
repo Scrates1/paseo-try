@@ -389,6 +389,7 @@ export interface ManualMutationEvent {
   readonly targetPath?: string;
   readonly aliasPaths?: readonly string[];
   readonly verifiedAliases?: readonly VerifiedAliasTarget[];
+  readonly incompleteCleanup?: boolean;
 }
 
 export interface ManualMutationCommitHooks {
@@ -424,6 +425,7 @@ export interface GraduateInput extends OpenOptions {
   readonly sourcePath: string;
   readonly targetName: string;
   readonly scheduledExecution?: boolean;
+  readonly reservationToken?: string;
   readonly expectedIdentity?: NodeIdentity;
   readonly pluginBootAtMs?: number;
   readonly eventParentEdges?: ReadonlyMap<string, string>;
@@ -662,12 +664,7 @@ export async function prepareGraduateTargetPath(params: {
   readonly assertUnprotected: (label: string, path: string) => Promise<void>;
 }): Promise<string> {
   if (!(await params.fs.lexists(params.codeRoot))) await params.fs.mkdir(params.codeRoot);
-  let codeReal = params.codeRoot;
-  try {
-    codeReal = normalizePosix(await params.fs.realpath(params.codeRoot));
-  } catch (error) {
-    void error;
-  }
+  const codeReal = normalizePosix(await params.fs.realpath(params.codeRoot));
   const targetPath = assertInsideRoots(joinPosix(codeReal, params.targetName), [codeReal], "graduate target");
   await params.assertUnprotected("graduate target", targetPath);
   assertSameDevice(params.sourceInfo, await params.fs.lstatEntry(codeReal), "graduate");

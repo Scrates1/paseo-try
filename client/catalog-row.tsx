@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { Text, View } from "react-native";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { CANCELLABLE_DEFERRED_STATUSES } from "../shared/contracts.ts";
@@ -60,12 +61,14 @@ function DeferredStatusRow({ deferred, sourcePath, colors, canCommit, refresh }:
   const detail = deferred.pauseCode ? errorText(deferred.pauseCode, t)
     : deferred.pauseReason ?? deferred.blockingReasons[0] ?? null;
   const canCancel = CANCELLABLE_DEFERRED_STATUSES.has(deferred.status);
-  const expectedIntentId = deferred.id;
+  const latestDeferredIdRef = useRef(deferred.id);
+  latestDeferredIdRef.current = deferred.id;
   function cancel() {
     if (busy || isSubmitting() || (canCommit && !canCommit())) return;
+    const expectedIntentId = deferred.id;
     return submit(async isMounted => {
       await cancelGraduate({ sourcePath, expectedIntentId });
-      if (!isMounted()) return;
+      if (!isMounted() || latestDeferredIdRef.current !== expectedIntentId) return;
       if (!canCommit || canCommit()) {
         toast.show(t("deferredCanceled"));
         refresh?.();

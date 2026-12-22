@@ -1875,3 +1875,58 @@ describe("D7(c) post-review regression: pre-reconcile unlink_alias suppresses R1
       }
     }));
 });
+
+describe("LB-03 spec_guard.py recursive stuttering & manifest schema validation", () => {
+  it("LB-03: recursively detects state-changing helper calls in Next actions and rejects producer+producerCmd=null or empty requiredActions", () => {
+    const pyScript = [
+      "import importlib.util, json, pathlib, sys, tempfile",
+      "sys.dont_write_bytecode = True",
+      "spec = importlib.util.spec_from_file_location('sg', 'scripts/spec_guard.py')",
+      "sg = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(sg)",
+      "sample_tla = '''---- MODULE Sample ----",
+      "VARIABLES gen, done",
+      "vars == <<gen, done>>",
+      "MaxGen == 2",
+      "InvalidateContext == /\\\\ gen' = gen + 1 /\\\\ UNCHANGED <<done>>",
+      "SneakyIf == IF gen < MaxGen THEN InvalidateContext ELSE UNCHANGED vars",
+      "SneakyOr == \\\\/ InvalidateContext \\\\/ UNCHANGED vars",
+      "RealTerm == /\\\\ done = TRUE /\\\\ UNCHANGED vars",
+      "Next == \\\\/ InvalidateContext \\\\/ SneakyIf \\\\/ SneakyOr \\\\/ RealTerm",
+      "===='''",
+      "stut = sg.find_stuttering_operators(sg.strip_tla_comments(sample_tla))",
+      "assert stut == {'RealTerm'}, f'unexpected stuttering set: {stut}'",
+      "with tempfile.TemporaryDirectory(prefix='paseo-lb03-') as td:",
+      "    root = pathlib.Path(td)",
+      "    tla_file = root / 'Sample.tla'",
+      "    tla_file.write_text(sample_tla, encoding='utf-8')",
+      "    acts = sg.parse_spec_next_actions(tla_file)",
+      "    assert acts == {'InvalidateContext', 'SneakyIf', 'SneakyOr'}, f'unexpected actions: {acts}'",
+      "    base = json.loads(pathlib.Path('specs/spec-guard.json').read_text(encoding='utf-8'))",
+      "    for idx, extra_key in ((0, 'producer'), (1, 'producerCmd')):",
+      "        both_null = json.loads(json.dumps(base))",
+      "        both_null['traces'][idx][extra_key] = None",
+      "        m1 = root / 'm1.json'",
+      "        m1.write_text(json.dumps(both_null), encoding='utf-8')",
+      "        try:",
+      "            sg.load_manifest(m1, pathlib.Path('.').resolve())",
+      "            raise AssertionError(f'expected SpecGuardError for {extra_key}=None')",
+      "        except sg.SpecGuardError as e:",
+      "            assert 'both' in str(e)",
+      "    for bad_req in ([], ['ScheduleIntent', '   '], None):",
+      "        bad_m = json.loads(json.dumps(base))",
+      "        if bad_req is None: del bad_m['traces'][0]['requiredActions']",
+      "        else: bad_m['traces'][0]['requiredActions'] = bad_req",
+      "        m2 = root / 'm2.json'",
+      "        m2.write_text(json.dumps(bad_m), encoding='utf-8')",
+      "        try:",
+      "            sg.load_manifest(m2, pathlib.Path('.').resolve())",
+      "            raise AssertionError(f'expected SpecGuardError for requiredActions={bad_req!r}')",
+      "        except sg.SpecGuardError as e:",
+      "            assert 'requiredActions' in str(e)",
+      "print('LB03_OK')",
+    ].join("\n");
+    const out = execFileSync("python3", ["-B", "-c", pyScript], { cwd: REPO_ROOT, encoding: "utf8" });
+    assert.equal(out.trim(), "LB03_OK");
+  });
+});

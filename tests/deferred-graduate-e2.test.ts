@@ -703,7 +703,7 @@ describe("R-E2, R-E3, D5(d)/E4, and E5 regressions", () => {
       const statePath = join(dir, "deferred-graduates.json");
       const srcInfo = memFs.lstatEntrySync(SRC1)!;
 
-      // Partial hard_delete commits suppression up-front (committedOnDisk: true) and retires intent even when removeRecursive throws EACCES
+      // Partial hard_delete commits suppression up-front (committedOnDisk: true) and pauses intent with ERR_MANUAL_CLEANUP_INCOMPLETE when removeRecursive throws EACCES
       const f = makeFixture({ tempDir: dir, memFs, statePath });
       const scheduled = await f.scheduler.schedule({ sourcePath: SRC1, targetName: "exp1" });
       memFs.removeRecursive = async () => {
@@ -711,7 +711,8 @@ describe("R-E2, R-E3, D5(d)/E4, and E5 regressions", () => {
         throw Object.assign(new Error("EACCES"), { code: "EACCES" });
       };
       await f.lifecycle.cleanupEntries({ targetPaths: [SRC1], mode: "hard_delete", forceDirty: true });
-      assert.equal(f.scheduler.getSummary(SRC1), null, "partial hard_delete must retire overlapping intent");
+      assert.equal(f.scheduler.getSummary(SRC1)?.status, "paused", "partial hard_delete must pause surviving intent");
+      assert.equal(f.scheduler.getSummary(SRC1)?.pauseCode, "ERR_MANUAL_CLEANUP_INCOMPLETE");
       await f.close();
 
       // Re-seed stale moving intent (matching scheduled.id) while suppression journal stays on disk -> next boot retires it cleanly with 0 symlinks

@@ -34,11 +34,14 @@ import type {
 import type { ActivePhaseATeardownMatcher } from "./deferred-graduate-hooks.ts";
 import {
   buildPersistedStateSnapshotFromCore,
+  ensureSuppressionJournalLoaded,
+  flushSuppressionJournalBestEffort,
   lookupWorkspaceRealpathForCore,
   lookupWorktreeKeyRealpathBestEffort,
   reconcileCanonicalWorktreeKeys,
+  reconcileLoadedMutationSeqAndScope,
 } from "./deferred-graduate-cache.ts";
-import type { ActiveReplacementTransaction } from "./deferred-graduate-tx.ts";
+import { latchObservationForActiveReplacements, type ActiveReplacementTransaction } from "./deferred-graduate-tx.ts";
 import {
   applyObservationToIntents,
   buildSanitizedResolvedMap,
@@ -60,7 +63,6 @@ import {
   defaultStatePath,
   journalRecordOverlapsPair,
   readStateFile,
-  readSuppressionJournal,
   suppressionJournalPath,
   writeStateFileAtomic,
   writeSuppressionJournalAtomic,
@@ -150,6 +152,7 @@ export class SchedulerStateCore {
   activePhaseATeardown: ActivePhaseATeardownMatcher | null = null;
   pendingPostRollbackRealpathRefresh = false;
   mapsRestored = false;
+  suppressionJournalLoaded = false;
   replayingPreReconcile = false;
   reconciled = false;
   closed = false;
@@ -305,15 +308,12 @@ export class SchedulerStateCore {
 
   async pruneAppliedSuppressions(appliedIds: ReadonlySet<string>): Promise<void> {
     await this.suppressionLocks.runExclusive([SUPPRESSION_LOCK_KEY], async () => {
+      await ensureSuppressionJournalLoaded(this);
       const remaining = this.durableManualSuppressions.filter((r) => !appliedIds.has(r.id));
       if (remaining.length === this.durableManualSuppressions.length) return;
       this.durableManualSuppressions.length = 0;
       this.durableManualSuppressions.push(...remaining);
-      try {
-        await writeSuppressionJournalAtomic(this.suppressionPath, this.durableManualSuppressions);
-      } catch (error) {
-        void error;
-      }
+      await flushSuppressionJournalBestEffort(this);
     });
   }
 
@@ -337,6 +337,7 @@ export class SchedulerStateCore {
     readonly committedOnDisk?: boolean;
   }): Promise<string> {
     return this.suppressionLocks.runExclusive([SUPPRESSION_LOCK_KEY], async () => {
+      await ensureSuppressionJournalLoaded(this);
       const id = randomUUID();
       const mutationSeq = this.nextMutationSeq();
       const evPaths = collectManualMutationPaths(params.event);
@@ -367,6 +368,7 @@ export class SchedulerStateCore {
         preSourceIdentity: params.preSourceIdentity,
         preSourceIsSymlink: params.preSourceIsSymlink,
         mutationSeq,
+        pendingStateSeqLift: !this.mapsRestored,
         committedOnDisk: params.committedOnDisk === true,
         scopedIntentIds,
         affectedIntentIds,
@@ -380,6 +382,7 @@ export class SchedulerStateCore {
 
   async confirmManualMutationCommit(id: string): Promise<void> {
     await this.suppressionLocks.runExclusive([SUPPRESSION_LOCK_KEY], async () => {
+      await ensureSuppressionJournalLoaded(this);
       const rec = this.durableManualSuppressions.find((r) => r.id === id);
       if (rec === undefined || rec.committedOnDisk === true) return;
       rec.committedOnDisk = true;
@@ -389,6 +392,7 @@ export class SchedulerStateCore {
 
   async rollbackManualMutationCommit(id: string): Promise<void> {
     await this.suppressionLocks.runExclusive([SUPPRESSION_LOCK_KEY], async () => {
+      await ensureSuppressionJournalLoaded(this);
       const idx = this.durableManualSuppressions.findIndex((r) => r.id === id);
       if (idx < 0) return;
       this.durableManualSuppressions.splice(idx, 1);
@@ -402,6 +406,7 @@ export class SchedulerStateCore {
     maxMutationSeq?: number,
   ): Promise<void> {
     await this.suppressionLocks.runExclusive([SUPPRESSION_LOCK_KEY], async () => {
+      await ensureSuppressionJournalLoaded(this);
       const remaining = this.durableManualSuppressions.filter(
         (r) =>
           !journalRecordOverlapsPair(r, sourcePath, targetPath) ||
@@ -559,6 +564,10 @@ export class SchedulerStateCore {
     const anchors = [
       ...(params.extraAnchors ?? []),
       ...allIntents.flatMap((i) => discoveredAliases.get(i.sourcePath) ?? [i.sourcePath]),
+      ...[...this.activeReplacementBySource.values()].flatMap((tx) => [
+        ...tx.prevClosureSnapshot.sourceAliases,
+        ...tx.prevClosureSnapshot.treePaths,
+      ]),
     ];
     const extraPaths = collectExtraClosurePaths({
       anchors,
@@ -612,8 +621,7 @@ export class SchedulerStateCore {
     this.lineage.reconcileObservation(snapshot, archivedLineage);
     const closuresBySource = applyObservationToIntents({ snapshot, archivedLineage, sanitizedResolved, caches: view });
     params.reconcileWorktrees(snapshot);
-    if (params.suppressPersist !== true) this.queuePersist();
-    return {
+    const accepted: AcceptedObservationResult = {
       acceptedObsSeq: this.appliedObsSeq,
       acceptedLineageSeq: this.lineageSeq,
       activitySeqAtObsStart: token.activitySeqAtObsStart,
@@ -622,48 +630,27 @@ export class SchedulerStateCore {
       sanitizedResolved,
       closuresBySource,
     };
+    latchObservationForActiveReplacements(this.activeReplacementBySource, accepted, view);
+    if (params.suppressPersist !== true) this.queuePersist();
+    return accepted;
   }
 
-  async runStartupReconciliation(fallbackFs?: FilesystemPort): Promise<void> {
+  async runStartupReconciliation(
+    fallbackFs?: FilesystemPort,
+    options?: { readonly fromReentrantHook?: boolean },
+  ): Promise<void> {
     await this.seedSelfServerIdBestEffort();
     const rt = await this.getRuntime().catch(() => null);
     const fs = this.fs ?? fallbackFs ?? rt?.fs ?? null;
     if (fs === null) return;
 
-    const { stored, journalRecords } = await this.persistLocks.runExclusive([PERSIST_LOCK_KEY], async () => ({
-      stored: await this.readState(this.statePath),
-      journalRecords: await readSuppressionJournal(this.suppressionPath),
-    }));
-    const persistedMaxSeq = Math.max(
-      stored.mutationSeq ?? 0,
-      ...stored.graduatedAliases.map((a) => a.mutationSeq ?? 0),
-      ...stored.pendingRecoveryOpens.map((r) => r.mutationSeq ?? 0),
-      ...journalRecords.map((r) => r.mutationSeq ?? 0),
-    );
-    if (persistedMaxSeq > 0) {
-      for (const existing of this.durableManualSuppressions) existing.mutationSeq += persistedMaxSeq;
-      this.mutationSeq += persistedMaxSeq;
-    }
-    const storedIds = stored.intents.map((i) => i.id);
-    const narrowStartupScope = (rec: ManualSuppressionJournalRecord): void => {
-      if (rec.scopedIntentIds === null) rec.scopedIntentIds = storedIds;
-      if (rec.affectedIntentIds === null) {
-        rec.affectedIntentIds = stored.intents
-          .filter((i) => journalRecordOverlapsPair(rec, i.sourcePath, i.targetPath))
-          .map((i) => i.id);
-      }
-    };
-    for (const existing of this.durableManualSuppressions) narrowStartupScope(existing);
-    for (const rec of journalRecords) {
-      narrowStartupScope(rec);
-      if (!this.durableManualSuppressions.some((existing) => existing.id === rec.id)) {
-        this.durableManualSuppressions.push(rec);
-      }
-    }
-
-    const recoveryState = this.#buildRecoveryState(fs, rt);
-    restorePersistedMapsStep2(stored, recoveryState);
-    await revalidateStartupRealpathCachesStep3(stored.intents, recoveryState);
+    const stored = await this.persistLocks.runExclusive([PERSIST_LOCK_KEY], async () => {
+      const loadedState = await this.readState(this.statePath);
+      await this.suppressionLocks.runExclusive([SUPPRESSION_LOCK_KEY], async () => {
+        await ensureSuppressionJournalLoaded(this);
+      });
+      return loadedState;
+    });
 
     const startupPathLockSet = new Set<string>();
     for (const it of stored.intents) {
@@ -673,6 +660,24 @@ export class SchedulerStateCore {
       startupPathLockSet.add(`path:${await projectedRealpath(fs, it.targetPath)}`);
     }
     const startupPathLocks = [...startupPathLockSet];
+    if (options?.fromReentrantHook === true && startupPathLocks.some((k) => this.locks.isLocked(k))) {
+      throw new TryCoreError(
+        "ERR_CONCURRENT_HOST_CHANGE",
+        "startup reconciliation deferred inside reentrant hook while path lock is held",
+      );
+    }
+
+    const liftedAny = reconcileLoadedMutationSeqAndScope(this, stored);
+    if (liftedAny) {
+      await this.suppressionLocks.runExclusive([SUPPRESSION_LOCK_KEY], async () => {
+        await flushSuppressionJournalBestEffort(this);
+      });
+    }
+
+    const recoveryState = this.#buildRecoveryState(fs, rt);
+    restorePersistedMapsStep2(stored, recoveryState);
+    await revalidateStartupRealpathCachesStep3(stored.intents, recoveryState);
+
     const runStep4 = () => reconcileStoredIntentsStep4(stored, recoveryState);
     const runFencedStep4 = () =>
       this.fsMoveFence !== undefined ? this.fsMoveFence.runExclusive([FS_MOVE_FENCE_KEY], runStep4) : runStep4();

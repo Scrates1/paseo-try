@@ -16,7 +16,11 @@ import type {
   MutableIntent,
   TryErrorCode,
 } from "../shared/try-core/index.ts";
-import type { AcceptedObservationResult } from "./deferred-graduate-observe.ts";
+import {
+  buildExtendedClosureForIntent,
+  type AcceptedObservationResult,
+  type SchedulerCachesView,
+} from "./deferred-graduate-observe.ts";
 import type { SchedulerStateCore } from "./deferred-graduate-state.ts";
 import {
   createArmedIntent,
@@ -73,18 +77,10 @@ function assertSchedulePreconditions(
   }
 }
 
-function latchObservationIntoReplacementTx(
-  tx: ActiveReplacementTransaction | null,
-  obs: AcceptedObservationResult | null,
-  canonicalSource: string,
+function latchClosureIntoReplacementTx(
+  tx: ActiveReplacementTransaction,
+  ext: NonNullable<ReturnType<AcceptedObservationResult["closuresBySource"]["get"]>>,
 ): void {
-  if (tx === null || obs === null) return;
-  if (!obs.snapshot.observationComplete || (obs.archivedLineage && !obs.archivedLineage.complete)) {
-    tx.latchedActivityReset = true;
-    return;
-  }
-  const ext = obs.closuresBySource.get(canonicalSource);
-  if (ext === undefined) return;
   const attention = collectAttentionPauseReasons(ext.allWorkspaces, ext.allAgents);
   if (attention.length > 0 && tx.latchedPause === null) {
     tx.latchedPause = { code: "ERR_ATTENTION_REQUIRED", reason: attention.join("; "), details: attention };
@@ -103,6 +99,50 @@ function latchObservationIntoReplacementTx(
     ext.unverifiedEdgeAgentIds.length > 0 ||
     ext.disputedChildIds.length > 0;
   if (hasTreeWait) tx.latchedActivityReset = true;
+}
+
+export function latchObservationForActiveReplacements(
+  txBySource: ReadonlyMap<string, ActiveReplacementTransaction>,
+  obs: AcceptedObservationResult,
+  caches: SchedulerCachesView,
+): void {
+  if (txBySource.size === 0) return;
+  const incomplete = !obs.snapshot.observationComplete || Boolean(obs.archivedLineage && !obs.archivedLineage.complete);
+  for (const [src, tx] of txBySource.entries()) {
+    if (incomplete) {
+      tx.latchedActivityReset = true;
+      continue;
+    }
+    const liveClosure = obs.closuresBySource.get(src);
+    if (liveClosure !== undefined) latchClosureIntoReplacementTx(tx, liveClosure);
+    const prevAnchors = [...new Set([src, ...tx.prevClosureSnapshot.sourceAliases, ...tx.prevClosureSnapshot.treePaths])];
+    const prevClosure = buildExtendedClosureForIntent({
+      sourcePath: src,
+      anchors: prevAnchors,
+      snapshot: obs.snapshot,
+      archivedLineage: obs.archivedLineage,
+      sanitizedResolved: obs.sanitizedResolved,
+      caches,
+    });
+    latchClosureIntoReplacementTx(tx, prevClosure);
+    const snapWs = obs.snapshot.workspaces.filter(
+      (w) => tx.prevClosureSnapshot.treeWorkspaceIds.has(w.workspaceId) || tx.prevClosureSnapshot.projectIds.has(w.projectId),
+    );
+    const snapAg = obs.snapshot.agents.filter((a) => tx.prevClosureSnapshot.treeAgentIds.has(a.agentId));
+    if (snapWs.length === 0 && snapAg.length === 0) continue;
+    const prevAttn = collectAttentionPauseReasons(snapWs, snapAg);
+    if (prevAttn.length > 0 && tx.latchedPause === null) {
+      tx.latchedPause = { code: "ERR_ATTENTION_REQUIRED", reason: prevAttn.join("; "), details: prevAttn };
+    } else if (
+      describeActivityBlockers(snapWs, snapAg, {
+        includePins: false,
+        allowFinishedAttention: true,
+        includeBackgroundWork: true,
+      }).length > 0
+    ) {
+      tx.latchedActivityReset = true;
+    }
+  }
 }
 
 function restoreRolledBackExistingIntent(params: {
@@ -143,22 +183,58 @@ function restoreRolledBackExistingIntent(params: {
     existing.quietSinceMs = null;
     return;
   }
-  if (
-    tx.latchedActivityReset ||
-    (tx.originalStatus === "settling" && (replacement.quietSinceMs === null && replacement.blockingReasons.length > 0))
-  ) {
-    if (tx.originalStatus === "settling" || existing.quietSinceMs !== null) {
-      existing.status = "armed";
-      existing.quietSinceMs = null;
-      st.queuePersist();
-      return;
-    }
+  if (tx.latchedActivityReset || replacement.quietSinceMs === null || replacement.blockingReasons.length > 0) {
+    existing.status = "armed";
+    existing.quietSinceMs = null;
+    existing.pauseCode = null;
+    existing.pauseReason = null;
+    existing.blockingReasons = [...replacement.blockingReasons];
+    st.queuePersist();
+    return;
   }
   existing.status = tx.originalStatus;
   existing.quietSinceMs = tx.originalQuietSinceMs;
   existing.pauseCode = tx.originalPauseCode;
   existing.pauseReason = tx.originalPauseReason;
   existing.blockingReasons = [...tx.originalBlockingReasons];
+}
+
+function buildInitialReplacementTx(canonicalSource: string, existing: MutableIntent | undefined): ActiveReplacementTransaction | null {
+  if (existing === undefined) return null;
+  return {
+    sourcePath: canonicalSource,
+    replacementIntentId: "",
+    prevClosureSnapshot: snapshotIntentClosure(existing),
+    originalStatus: existing.status,
+    originalPauseCode: existing.pauseCode,
+    originalPauseReason: existing.pauseReason,
+    originalBlockingReasons: [...existing.blockingReasons],
+    originalQuietSinceMs: existing.quietSinceMs,
+    latchedPause: null,
+    latchedActivityReset: false,
+  };
+}
+
+function assertScheduleBeforeBuild(params: {
+  readonly st: SchedulerStateCore;
+  readonly canonicalSource: string;
+  readonly intent: MutableIntent;
+  readonly existing: MutableIntent | undefined;
+  readonly boundTx: ActiveReplacementTransaction | null;
+  readonly expectedIntentId: string | null | undefined;
+}): void {
+  const { st, canonicalSource, intent, existing, boundTx, expectedIntentId } = params;
+  if (st.intents.get(canonicalSource) !== intent) {
+    throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "schedule superseded before commit");
+  }
+  const prevCommittedId = existing?.id ?? null;
+  if (expectedIntentId !== undefined && prevCommittedId !== expectedIntentId) {
+    throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "deferred graduate intent ID changed before commit");
+  }
+  if (existing !== undefined && !CANCELLABLE_DEFERRED_STATUSES.has(boundTx?.originalStatus ?? existing.status)) {
+    throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "deferred graduate status not replaceable before commit");
+  }
+  intent.uncommittedSchedule = false;
 }
 
 export async function executeScheduleTransaction(params: {
@@ -184,38 +260,18 @@ export async function executeScheduleTransaction(params: {
   });
   return st.locks.runExclusive([`path:${canonicalSource}`], async () => {
     const result = await st.stowFence.runExclusive([STOW_FENCE_KEY], async () => {
-      const { targetPath, ino, deviceId } = await validateScheduleUnderLocks({ rt, canonicalSource, targetName });
+      st.locks.reservations.assertNotReservedByOther(canonicalSource, "ERR_CONCURRENT_HOST_CHANGE", "schedule source");
       const existing = st.intents.get(canonicalSource);
       assertSchedulePreconditions(existing, input.expectedIntentId);
+      const { targetPath, ino, deviceId } = await validateScheduleUnderLocks({ rt, canonicalSource, targetName });
+      st.locks.reservations.assertNotReservedByOther(targetPath, "ERR_TARGET_EXISTS", "schedule target");
       const prevTerminal = st.lastTerminalOutcomeBySource.get(canonicalSource);
-      const tx: ActiveReplacementTransaction | null =
-        existing !== undefined
-          ? {
-              sourcePath: canonicalSource,
-              replacementIntentId: "",
-              prevClosureSnapshot: snapshotIntentClosure(existing),
-              originalStatus: existing.status,
-              originalPauseCode: existing.pauseCode,
-              originalPauseReason: existing.pauseReason,
-              originalBlockingReasons: [...existing.blockingReasons],
-              originalQuietSinceMs: existing.quietSinceMs,
-              latchedPause: null,
-              latchedActivityReset: false,
-            }
-          : null;
+      const tx = buildInitialReplacementTx(canonicalSource, existing);
       const intent = createArmedIntent({
-        sourcePath: canonicalSource,
-        targetName,
-        targetPath,
-        ino,
-        deviceId,
-        revision: ++st.revisionSeq,
-        nowMs: st.now(),
-        uncommittedSchedule: true,
-        existing,
+        sourcePath: canonicalSource, targetName, targetPath, ino, deviceId,
+        revision: ++st.revisionSeq, nowMs: st.now(), uncommittedSchedule: true, existing,
       });
-      const boundTx: ActiveReplacementTransaction | null =
-        tx !== null ? { ...tx, replacementIntentId: intent.id } : null;
+      const boundTx = tx !== null ? { ...tx, replacementIntentId: intent.id } : null;
       if (boundTx !== null) st.activeReplacementBySource.set(canonicalSource, boundTx);
       st.lastTerminalOutcomeBySource.delete(canonicalSource);
       if (existing !== undefined) st.clearActiveClaimStateIfOwned(canonicalSource, existing.id);
@@ -223,13 +279,10 @@ export async function executeScheduleTransaction(params: {
 
       const obs = await st
         .collectAndApplyObservation({
-          rt,
-          extraAnchors: [canonicalSource],
-          reconcileWorktrees: params.reconcileWorktrees,
-          suppressPersist: true,
+          rt, extraAnchors: [canonicalSource], reconcileWorktrees: params.reconcileWorktrees, suppressPersist: true,
         })
-        .catch(() => null);
-      latchObservationIntoReplacementTx(boundTx, obs, canonicalSource);
+        .catch(() => "error" as const);
+      if (obs === "error" && boundTx !== null) boundTx.latchedActivityReset = true;
 
       let rolledBack = false;
       const rollbackScheduleOnce = (): void => {
@@ -252,12 +305,10 @@ export async function executeScheduleTransaction(params: {
 
       await st.persist({
         requireDurableWrite: true,
-        beforeBuild: () => {
-          if (st.intents.get(canonicalSource) !== intent) {
-            throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "schedule superseded before commit");
-          }
-          intent.uncommittedSchedule = false;
-        },
+        beforeBuild: () =>
+          assertScheduleBeforeBuild({
+            st, canonicalSource, intent, existing, boundTx, expectedIntentId: input.expectedIntentId,
+          }),
         onError: rollbackScheduleOnce,
       });
       st.activeReplacementBySource.delete(canonicalSource);

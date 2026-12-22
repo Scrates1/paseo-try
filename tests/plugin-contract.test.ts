@@ -1258,3 +1258,76 @@ test("agent.open.before strips PASEO_TRY_CREATE_SEQ even when deferred-graduates
   assert.equal("PASEO_TRY_CREATE_SEQ" in env, false);
   assert.equal(env.KEEP, "ok");
 }));
+
+test("LB-08 & LA-12: wire tryScheduleGraduateRpc & tryCancelGraduateRpc reject stale expectedIntentId with ERR_CONCURRENT_HOST_CHANGE before mkdir(codeRoot) or ERR_TARGET_EXISTS", () => plugin(async h => {
+  const dir = join(h.triesRoot, "2026-12-15-lb08");
+  await fs.mkdir(dir);
+  const s1 = await h.invoke(rpc.tryScheduleGraduateRpc, { sourcePath: dir, targetName: "t1", expectedIntentId: null });
+  const s2 = await h.invoke(rpc.tryScheduleGraduateRpc, { sourcePath: dir, targetName: "t2", expectedIntentId: s1.id });
+  assert.notEqual(s2.id, s1.id);
+
+  // Remove codeRoot completely: stale expectedIntentId MUST throw ERR_CONCURRENT_HOST_CHANGE with zero codeRoot creation!
+  await fs.rm(h.codeRoot, { recursive: true, force: true });
+  await assert.rejects(
+    () => h.invoke(rpc.tryScheduleGraduateRpc, { sourcePath: dir, targetName: "t3", expectedIntentId: s1.id }),
+    /\[paseo-try:ERR_CONCURRENT_HOST_CHANGE\]/,
+  );
+  const codeStatAfterStale = await fs.stat(h.codeRoot).then(() => true, () => false);
+  assert.equal(codeStatAfterStale, false, "LA-12: stale expectedIntentId must NOT mkdir(codeRoot)");
+
+  // Recreate codeRoot with occupied target: stale expectedIntentId MUST still throw ERR_CONCURRENT_HOST_CHANGE, never ERR_TARGET_EXISTS!
+  await fs.mkdir(join(h.codeRoot, "occupied"), { recursive: true });
+  await assert.rejects(
+    () => h.invoke(rpc.tryScheduleGraduateRpc, { sourcePath: dir, targetName: "occupied", expectedIntentId: s1.id }),
+    /\[paseo-try:ERR_CONCURRENT_HOST_CHANGE\]/,
+  );
+  await assert.rejects(
+    () => h.invoke(rpc.tryCancelGraduateRpc, { sourcePath: dir, expectedIntentId: s1.id }),
+    /\[paseo-try:ERR_CONCURRENT_HOST_CHANGE\]/,
+  );
+
+  const cat = await h.invoke(rpc.tryCatalogQueryRpc, {});
+  const cur = cat.entries.find(e => e.item.realPath === dir)?.item.deferredGraduate;
+  assert.equal(cur?.id, s2.id);
+  assert.equal(cur?.targetName, "t2");
+}));
+
+test("LA-06: openExisting with spawnAgent never deadlocks when initial startup readState failed and agent.create.before re-runs ensureReady while path:SRC is held", () => plugin(async h => {
+  const statePath = join(h.root, "plugins", "paseo-try", "deferred-graduates.json");
+  await fs.mkdir(statePath, { recursive: true }); // Causes BOTH initial bindRuntime AND top-level tryExecuteIntentRpc ensureReady to fail with EISDIR!
+  const dir = join(h.triesRoot, "2026-12-15-la06");
+  await fs.mkdir(dir);
+  const dirStat = await fs.lstat(dir);
+
+  // Repair statePath INSIDE workspaces.open (while openExisting ALREADY holds path:dir!) right before agents.create fires agent.create.before!
+  const origOpen = h.api.workspaces.open.bind(h.api.workspaces);
+  h.api.workspaces.open = async (input: { cwd: string }) => {
+    await fs.rm(statePath, { recursive: true, force: true });
+    await fs.mkdir(join(h.root, "plugins", "paseo-try"), { recursive: true });
+    await fs.writeFile(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        intents: [{
+          id: "la06-intent", sourcePath: dir, targetName: "la06-out", targetPath: join(h.codeRoot, "la06-out"),
+          expectedIno: dirStat.ino, expectedDeviceId: dirStat.dev, status: "armed",
+          createdAtMs: 1_000, updatedAtMs: 2_000, quietSinceMs: null, blockingReasons: [], pauseReason: null, pauseCode: null,
+        }],
+        pendingRecoveryOpens: [],
+        graduatedAliases: [],
+      }),
+      "utf8",
+    );
+    return origOpen(input);
+  };
+
+  const openPromise = h.invoke(rpc.tryExecuteIntentRpc, { action: "open", targetPath: dir, spawnAgent: true });
+  const res = await Promise.race([
+    openPromise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("LA-06 deadlock timeout")), 2_000)),
+  ]);
+  assert.ok(res.workspaceId);
+  assert.ok(res.agentId);
+  const cat = await h.invoke(rpc.tryCatalogQueryRpc, {});
+  assert.equal(cat.entries.find(e => e.item.realPath === dir)?.item.deferredGraduate?.id, "la06-intent");
+}));

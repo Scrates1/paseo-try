@@ -126,8 +126,41 @@ export interface LockAcquireOptions {
 
 export type LockRelease = () => void;
 
+export class MovePathReservationRegistry {
+  readonly #ownersByPath = new Map<string, string>();
+
+  tryReserve(paths: readonly string[], token: string): LockRelease | null {
+    const keys = [...new Set(paths.map((p) => normalizePosix(p)))].sort();
+    for (const k of keys) {
+      const cur = this.#ownersByPath.get(k);
+      if (cur !== undefined && cur !== token) return null;
+    }
+    for (const k of keys) this.#ownersByPath.set(k, token);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const k of keys) {
+        if (this.#ownersByPath.get(k) === token) this.#ownersByPath.delete(k);
+      }
+    };
+  }
+
+  isReservedByOther(path: string, ownToken?: string): boolean {
+    const owner = this.#ownersByPath.get(normalizePosix(path));
+    return owner !== undefined && owner !== ownToken;
+  }
+
+  assertNotReservedByOther(path: string, code: TryErrorCode, label: string, ownToken?: string): void {
+    if (this.isReservedByOther(path, ownToken)) {
+      throw new TryCoreError(code, `${label} is reserved by an active deferred move: ${path}`);
+    }
+  }
+}
+
 export class AsyncLockRegistry {
   readonly #keys = new Map<string, LockKeyState>();
+  readonly reservations = new MovePathReservationRegistry();
 
   /** `true` while some holder owns `key`. */
   isLocked(key: string): boolean {

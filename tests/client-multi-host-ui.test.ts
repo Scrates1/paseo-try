@@ -1382,3 +1382,122 @@ test("Integration Checklist Row 3 & Row 4: CatalogRow cancel refreshes preservin
   await new Promise(r => setTimeout(r, 40));
   assert.equal(queryCount, countBeforeUnmount);
 });
+
+test("LA-11 & LB-02: mounted GraduateModal and CatalogRow drop stale schedule/cancel completions when live polling advances deferred.id to a third intent", async () => {
+  resetHarness();
+  let curIntentId: string | null = "one";
+  let curTarget = "t-one";
+  let pollCallback: (() => void) | null = null;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void, ms?: number) => {
+    if (ms === 1_500) {
+      pollCallback = fn;
+      return 999_001 as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origSetTimeout(fn, ms);
+  }) as typeof setTimeout;
+  (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    if ((id as unknown as number) === 999_001) { pollCallback = null; return; }
+    origClearTimeout(id);
+  }) as typeof clearTimeout;
+
+  try {
+    rpcHandlers["try.catalog.query"] = () =>
+      makeDeferredLocalCatalog({ status: curIntentId ? "armed" : null, intentId: curIntentId ?? "none", targetName: curTarget });
+    let resolveScheduleTwo!: (v: unknown) => void;
+    rpcHandlers["try.lifecycle.graduate.schedule"] = input => {
+      assert.equal(input.expectedIntentId, "one");
+      return new Promise(r => { resolveScheduleTwo = r; });
+    };
+    let resolveCancelThree!: (v: unknown) => void;
+    rpcHandlers["try.lifecycle.graduate.cancel"] = input => {
+      assert.equal(input.expectedIntentId, "three");
+      return new Promise(r => { resolveCancelThree = r; });
+    };
+
+    const screen = mount(TryScreen, baseProps());
+    await screen.settle();
+    (screen.find("Pressable", "🎓 Graduate").onPress as () => void)();
+    screen.render();
+    (screen.find("Pressable", "⏳ Graduate when idle").onPress as () => void)();
+
+    // Live 1.5s poll fires while modal is STILL mounted and advances deferred.id from "one" -> "three"!
+    curIntentId = "three";
+    curTarget = "t-three";
+    assert.ok(pollCallback, "expected 1.5s polling timer");
+    (pollCallback as () => void)();
+    await screen.settle();
+    assert.ok(screen.texts().some(t => t.includes("t-three")));
+
+    toastLog.length = 0;
+    resolveScheduleTwo(makeDeferredLocalCatalog({ status: "armed", intentId: "two", targetName: "t-two" }).entries[0]!.item.deferredGraduate);
+    await screen.settle();
+    assert.equal(screen.all("Modal").length, 1, "LA-11/LB-02: stale response for 'two' must NOT close mounted modal displaying 'three'");
+    assert.equal(toastLog.length, 0, "LA-11/LB-02: stale response for 'two' must NOT emit toast");
+
+    // Close modal and test mounted CatalogRow cancel("three") superseded by poll advancing to "four"!
+    (screen.find("Modal").onOpenChange as (o: boolean) => void)(false);
+    screen.render();
+    (screen.find("Pressable", "Cancel schedule").onPress as () => void)();
+    curIntentId = "four";
+    curTarget = "t-four";
+    assert.ok(pollCallback);
+    (pollCallback as () => void)();
+    await screen.settle();
+    toastLog.length = 0;
+    resolveCancelThree({ canceled: true, sourcePath: "/local/shared-app" });
+    await screen.settle();
+    assert.equal(toastLog.length, 0, "LA-11/LB-02: stale row cancel for 'three' must NOT emit toast after poll moved to 'four'");
+    screen.unmount();
+  } finally {
+    (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout;
+    (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = origClearTimeout;
+  }
+});
+
+test("LB-10: Integration Checklist Row 4 genuinely schedules 1500ms active-deferred setTimeout and drops active timer count to 0 on host switch and unmount", async () => {
+  resetHarness();
+  const active1500 = new Set<number>();
+  let nextFakeId = 800_000;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((fn: () => void, ms?: number) => {
+    if (ms === 1_500) {
+      const id = ++nextFakeId;
+      active1500.add(id);
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }
+    return origSetTimeout(fn, ms);
+  }) as typeof setTimeout;
+  (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    if (active1500.delete(id as unknown as number)) return;
+    origClearTimeout(id);
+  }) as typeof clearTimeout;
+
+  try {
+    rpcHandlers["try.catalog.query"] = () => makeDeferredLocalCatalog({ status: "armed", intentId: "poll-live" });
+    const screen = mount(TryScreen, baseProps());
+    await screen.settle();
+    assert.ok(active1500.size >= 1, "LB-10: active local deferredGraduate must register a 1500ms polling timer");
+
+    // Switch away to remote host-b -> active 1500ms timer count immediately drops to 0!
+    openDevicePicker(screen, "Target: MacBook (Default)");
+    (screen.find("Pressable", "Linux Box").onPress as () => void)();
+    screen.render();
+    await screen.settle();
+    assert.equal(active1500.size, 0, "LB-10: switching away from local host must clear 1500ms polling timer to 0");
+
+    // Switch back to local host -> re-arms 1500ms timer; unmount -> immediately clears to 0!
+    openDevicePicker(screen, "Target: Linux Box");
+    (screen.find("Pressable", "MacBook · Default").onPress as () => void)();
+    screen.render();
+    await screen.settle();
+    assert.ok(active1500.size >= 1, "LB-10: returning to local host re-arms 1500ms polling timer");
+    screen.unmount();
+    assert.equal(active1500.size, 0, "LB-10: unmounting must clear active 1500ms polling timers to 0");
+  } finally {
+    (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = origSetTimeout;
+    (globalThis as unknown as { clearTimeout: typeof clearTimeout }).clearTimeout = origClearTimeout;
+  }
+});

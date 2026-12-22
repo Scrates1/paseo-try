@@ -9,7 +9,71 @@ import type {
   KnownWorkspaceEntry,
 } from "../shared/try-core/index.ts";
 import type { SchedulerStateCore } from "./deferred-graduate-state.ts";
-import type { PersistedStateFile } from "./deferred-graduate-store.ts";
+import {
+  journalRecordOverlapsPair,
+  readSuppressionJournal,
+  writeSuppressionJournalAtomic,
+  type ManualSuppressionJournalRecord,
+  type PersistedStateFile,
+} from "./deferred-graduate-store.ts";
+
+export async function ensureSuppressionJournalLoaded(st: SchedulerStateCore): Promise<void> {
+  if (st.suppressionJournalLoaded) return;
+  const diskRecords = await readSuppressionJournal(st.suppressionPath);
+  let maxDiskSeq = 0;
+  for (const r of diskRecords) {
+    if (r.mutationSeq > maxDiskSeq) maxDiskSeq = r.mutationSeq;
+  }
+  if (maxDiskSeq > st.mutationSeq) st.mutationSeq = maxDiskSeq;
+  const existingIds = new Set(st.durableManualSuppressions.map((r) => r.id));
+  const merged: ManualSuppressionJournalRecord[] = [];
+  for (const r of diskRecords) {
+    if (!existingIds.has(r.id)) merged.push(r);
+  }
+  if (merged.length > 0) st.durableManualSuppressions.unshift(...merged);
+  st.suppressionJournalLoaded = true;
+}
+
+export function reconcileLoadedMutationSeqAndScope(
+  st: SchedulerStateCore,
+  stored: PersistedStateFile,
+): boolean {
+  let maxSeq = Math.max(
+    st.mutationSeq,
+    stored.mutationSeq ?? 0,
+    ...stored.graduatedAliases.map((a) => a.mutationSeq ?? 0),
+    ...stored.pendingRecoveryOpens.map((r) => r.mutationSeq ?? 0),
+    ...st.durableManualSuppressions.filter((r) => r.pendingStateSeqLift !== true).map((r) => r.mutationSeq),
+  );
+  let liftedAny = false;
+  for (const rec of st.durableManualSuppressions) {
+    if (rec.pendingStateSeqLift === true) {
+      maxSeq += 1;
+      rec.mutationSeq = maxSeq;
+      rec.pendingStateSeqLift = false;
+      liftedAny = true;
+    }
+  }
+  st.mutationSeq = maxSeq;
+  const storedIds = stored.intents.map((i) => i.id);
+  for (const rec of st.durableManualSuppressions) {
+    if (rec.scopedIntentIds === null) rec.scopedIntentIds = storedIds;
+    if (rec.affectedIntentIds === null) {
+      rec.affectedIntentIds = stored.intents
+        .filter((i) => journalRecordOverlapsPair(rec, i.sourcePath, i.targetPath))
+        .map((i) => i.id);
+    }
+  }
+  return liftedAny;
+}
+
+export async function flushSuppressionJournalBestEffort(st: SchedulerStateCore): Promise<void> {
+  try {
+    await writeSuppressionJournalAtomic(st.suppressionPath, st.durableManualSuppressions);
+  } catch (error) {
+    void error;
+  }
+}
 
 export function buildPersistedStateSnapshotFromCore(st: SchedulerStateCore): PersistedStateFile {
   const sortedWtEntries = [...st.worktreeSourceByPath.entries()]

@@ -187,9 +187,9 @@ export class DeferredGraduateScheduler {
     return out;
   }
 
-  async ensureReady(): Promise<void> {
+  async ensureReady(options?: { readonly fromReentrantHook?: boolean }): Promise<void> {
     if (!this.#st.lineage.hasSelfServerId()) await this.#st.seedSelfServerIdBestEffort();
-    await this.#ensureReconciled();
+    await this.#ensureReconciled(undefined, options);
   }
 
   listSummaries(): readonly DeferredGraduateSummary[] {
@@ -415,10 +415,18 @@ export class DeferredGraduateScheduler {
         pendingRecoveryOpens: this.#st.pendingRecoveryOpens,
         maxMutationSeq,
         onStowIntent: (intent) => this.#pauseIntent(intent, "ERR_STOWED", "project was manually stowed"),
+        onIncompleteCleanupIntent: (intent) =>
+          this.#pauseIntent(
+            intent,
+            "ERR_MANUAL_CLEANUP_INCOMPLETE",
+            "manual cleanup did not complete; verify files on disk",
+          ),
       });
       for (const p of [event.sourcePath, event.targetPath]) {
         const n = normalizeDeferredPath(p);
-        if (n !== null && event.kind !== "stow") this.#st.lastTerminalOutcomeBySource.delete(n);
+        if (n !== null && event.kind !== "stow" && event.incompleteCleanup !== true) {
+          this.#st.lastTerminalOutcomeBySource.delete(n);
+        }
       }
       if (changed) this.#st.queuePersist();
     });
@@ -614,10 +622,13 @@ export class DeferredGraduateScheduler {
 
   // Startup Reconciliation & Recovery Drain
 
-  #ensureReconciled(fallbackFs?: FilesystemPort): Promise<void> {
+  #ensureReconciled(
+    fallbackFs?: FilesystemPort,
+    options?: { readonly fromReentrantHook?: boolean },
+  ): Promise<void> {
     if (this.#st.reconciled) return Promise.resolve();
     if (this.#reconcilePromise !== null) return this.#reconcilePromise;
-    const promise = this.#st.runStartupReconciliation(fallbackFs).finally(() => {
+    const promise = this.#st.runStartupReconciliation(fallbackFs, options).finally(() => {
       if (this.#reconcilePromise === promise) this.#reconcilePromise = null;
     });
     this.#reconcilePromise = promise;
@@ -772,12 +783,19 @@ export class DeferredGraduateScheduler {
   }
 
   async #claimAndGraduate(rt: SchedulerRuntimeContext, intent: MutableIntent, expectedRevision: number): Promise<void> {
-    const codeReal = normalizePosix(await rt.fs.realpath(rt.codeRoot).catch(() => rt.codeRoot));
+    let codeReal: string;
+    try {
+      if (!(await rt.fs.lexists(rt.codeRoot))) await rt.fs.mkdir(rt.codeRoot);
+      codeReal = normalizePosix(await rt.fs.realpath(rt.codeRoot));
+    } catch {
+      return;
+    }
     const liveBeforeClaim = this.#isLiveIntent(intent.sourcePath, intent.id, expectedRevision, "settling");
     if (liveBeforeClaim === null) return;
     liveBeforeClaim.targetPath = joinPosix(codeReal, liveBeforeClaim.targetName);
     await runClaimAndGraduate({
       rt,
+      locks: this.#st.locks,
       intent,
       expectedRevision,
       pluginBootAtMs: this.#st.pluginBootAtMs,
