@@ -237,6 +237,7 @@ function registerBeforeHooks(params: {
     bindRuntime(ctx.paseo);
     const rawReq = prop(event, "request") as Record<string, unknown> | undefined;
     if (!rawReq || typeof rawReq !== "object") {
+      await deferred.ensureAliasesLoaded().catch((err: unknown) => { void err; });
       await deferred.ensureReady({ fromReentrantHook: true }).catch((err: unknown) => { void err; });
       return undefined;
     }
@@ -251,6 +252,7 @@ function registerBeforeHooks(params: {
       labels: prop(rawReq, "labels") as Record<string, string | null> | undefined,
     };
     deferred.recordAgentOpenLineageEarly(req);
+    await deferred.ensureAliasesLoaded().catch((err: unknown) => { void err; });
     await deferred.ensureReady({ fromReentrantHook: true }).catch((err: unknown) => { void err; });
     return runFsMove(ctx, async () => {
       const patch = await deferred.onAgentOpenBefore(req, {
@@ -463,7 +465,10 @@ async function buildRuntimeServices(params: {
       deferred.onManualMutationCommitted(ev),
     beforeManualMutationCommit: (p: Parameters<DeferredGraduateScheduler["beforeManualMutationCommit"]>[0]) =>
       deferred.beforeManualMutationCommit(p),
-    confirmManualMutationCommit: (id: string) => deferred.confirmManualMutationCommit(id),
+    confirmManualMutationCommit: (
+      id: string,
+      ev?: Parameters<DeferredGraduateScheduler["confirmManualMutationCommit"]>[1],
+    ) => deferred.confirmManualMutationCommit(id, ev),
     rollbackManualMutationCommit: (id: string) => deferred.rollbackManualMutationCommit(id),
     onGraduatedAlias: (alias: Parameters<DeferredGraduateScheduler["recordGraduatedAlias"]>[0]) =>
       deferred.recordGraduatedAlias(alias),

@@ -516,6 +516,87 @@ def find_stuttering_operators(clean_text: str) -> Set[str]:
     return stuttering
 
 
+def _is_readonly_state_predicate(
+    expr: str,
+    ops: Dict[str, TlaOperatorDef],
+    allowed_symbols: Set[str],
+    stack: Set[str],
+) -> bool:
+    if re.search(r"\b[A-Za-z_][A-Za-z0-9_]*[ \t]*'", expr) is not None:
+        return False
+    if re.search(r"\bUNCHANGED\b", expr) is not None:
+        return False
+    local_allowed = allowed_symbols | _extract_quantifier_bound_vars(expr)
+    calls, remainder = _extract_balanced_calls(expr)
+    for callee, args in calls:
+        op = ops.get(callee)
+        if op is None or callee == "vars" or callee in stack or len(args) != len(op.params):
+            return False
+        for arg in args:
+            if not _is_readonly_state_predicate(arg, ops, local_allowed, stack):
+                return False
+        if not _is_readonly_state_predicate(
+            op.body,
+            ops,
+            allowed_symbols | set(op.params),
+            stack | {callee},
+        ):
+            return False
+    no_backslash_ops = re.sub(r"\\[A-Za-z]+", " ", remainder)
+    no_record_fields = re.sub(r"\[[A-Za-z_][A-Za-z0-9_]*[ \t]*\|->", "[ |->", no_backslash_ops)
+    no_dot_fields = re.sub(r"\.[A-Za-z_][A-Za-z0-9_]*", " ", no_record_fields)
+    for ident in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", no_dot_fields):
+        if ident in TLA_PURE_BUILTINS or ident in local_allowed or ident in ("IF", "THEN", "ELSE", "CASE", "OTHER", "CHOOSE"):
+            continue
+        if ident == "vars":
+            return False
+        op = ops.get(ident)
+        if op is None or ident in stack:
+            return False
+        if not _is_readonly_state_predicate(
+            op.body,
+            ops,
+            allowed_symbols | set(op.params),
+            stack | {ident},
+        ):
+            return False
+    return True
+
+
+def _parse_top_level_if_then_else(expr: str) -> Optional[Tuple[str, str, str]]:
+    s = expr.strip()
+    if re.match(r"^IF\b", s) is None:
+        return None
+    tokens = list(re.finditer(r"<<|>>|[()\[\]{}]|\b(?:IF|THEN|ELSE)\b", s))
+    depth = 0
+    if_depth = 0
+    then_span: Optional[Tuple[int, int]] = None
+    else_span: Optional[Tuple[int, int]] = None
+    for idx, m in enumerate(tokens):
+        tok = m.group(0)
+        if tok in ("<<", "(", "[", "{"):
+            depth += 1
+        elif tok in (">>", ")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if tok == "IF":
+                if_depth += 1
+            elif tok == "THEN":
+                if if_depth == 1 and then_span is None:
+                    then_span = (m.start(), m.end())
+            elif tok == "ELSE":
+                if if_depth == 1 and then_span is not None:
+                    else_span = (m.start(), m.end())
+                    break
+                if_depth = max(1, if_depth - 1)
+    if then_span is None or else_span is None:
+        return None
+    cond_expr = s[2 : then_span[0]].strip()
+    then_expr = s[then_span[1] : else_span[0]].strip()
+    else_expr = s[else_span[1] :].strip()
+    return (cond_expr, then_expr, else_expr)
+
+
 def _collect_next_disjunct_actions(
     expr: str,
     ops: Dict[str, TlaOperatorDef],
@@ -536,8 +617,44 @@ def _collect_next_disjunct_actions(
         return out
     if _guarantees_unconditional_unchanged_vars(s, ops, allowed_symbols, set()):
         return set()
-    m_head = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", s)
-    return {m_head.group(1)} if m_head is not None else set()
+    ite = _parse_top_level_if_then_else(s)
+    if ite is not None:
+        _cond, then_expr, else_expr = ite
+        out_ite = _collect_next_disjunct_actions(then_expr, ops, allowed_symbols) | _collect_next_disjunct_actions(
+            else_expr, ops, allowed_symbols
+        )
+        if not out_ite:
+            raise SpecGuardError(f"unrecognized or unnamed state-changing Next IF/THEN/ELSE branch: {s}")
+        return out_ite
+    and_parts = _split_top_level_boolean_ops(s, "/\\")
+    if len(and_parts) > 1:
+        out_and: Set[str] = set()
+        for part in and_parts:
+            p_unwrapped = _unwrap_outer_parens(part)
+            if not p_unwrapped:
+                continue
+            if _is_readonly_state_predicate(p_unwrapped, ops, allowed_symbols, set()):
+                continue
+            if _guarantees_unconditional_unchanged_vars(p_unwrapped, ops, allowed_symbols, set()):
+                continue
+            out_and |= _collect_next_disjunct_actions(p_unwrapped, ops, allowed_symbols)
+        if not out_and:
+            raise SpecGuardError(f"unrecognized or unnamed state-changing Next conjunction branch: {s}")
+        return out_and
+    m_ident = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)", s)
+    if m_ident is not None:
+        name = m_ident.group(1)
+        op = ops.get(name)
+        if op is not None and not op.params and name != "vars":
+            return {name}
+        raise SpecGuardError(f"unrecognized or unnamed state-changing Next branch: {s}")
+    calls, rem = _extract_balanced_calls(s)
+    if len(calls) == 1 and not rem.strip():
+        callee, args = calls[0]
+        op = ops.get(callee)
+        if op is not None and len(args) == len(op.params) and callee != "vars" and s.startswith(callee):
+            return {callee}
+    raise SpecGuardError(f"unrecognized or unnamed state-changing Next branch: {s}")
 
 
 def parse_spec_next_actions(spec_path: Path) -> Set[str]:

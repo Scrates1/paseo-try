@@ -234,6 +234,34 @@ function restoreRolledBackExistingIntent(params: {
   existing.blockingReasons = [...tx.originalBlockingReasons];
 }
 
+function applyPostPersistReplacementLatch(params: {
+  readonly st: SchedulerStateCore;
+  readonly intent: MutableIntent;
+  readonly boundTx: ActiveReplacementTransaction;
+}): boolean {
+  const { st, intent, boundTx } = params;
+  if (boundTx.latchedPause !== null && intent.status !== "paused") {
+    intent.status = "paused";
+    intent.pauseCode = boundTx.latchedPause.code;
+    intent.pauseReason = boundTx.latchedPause.reason;
+    intent.blockingReasons = boundTx.latchedPause.details?.length
+      ? [...boundTx.latchedPause.details]
+      : [boundTx.latchedPause.reason];
+    intent.quietSinceMs = null;
+    intent.revision = ++st.revisionSeq;
+    intent.updatedAtMs = st.now();
+    return true;
+  }
+  if (boundTx.latchedActivityReset && intent.quietSinceMs !== null) {
+    intent.status = "armed";
+    intent.quietSinceMs = null;
+    intent.revision = ++st.revisionSeq;
+    intent.updatedAtMs = st.now();
+    return true;
+  }
+  return false;
+}
+
 function buildInitialReplacementTx(canonicalSource: string, existing: MutableIntent | undefined): ActiveReplacementTransaction | null {
   if (existing === undefined) return null;
   return {
@@ -367,7 +395,19 @@ export async function executeScheduleTransaction(params: {
         onError: rollbackScheduleOnce,
       });
       st.activeReplacementBySource.delete(canonicalSource);
+      if (boundTx?.invalidatedByConcurrentRemoval === true || st.intents.get(canonicalSource) !== intent) {
+        if (st.intents.get(canonicalSource) === intent) st.intents.delete(canonicalSource);
+        await st.persistSafely({ allowWhenClosed: true });
+        throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "schedule invalidated by concurrent manual mutation");
+      }
       delete intent.uncommittedPreviousIntent;
+      if (boundTx !== null && applyPostPersistReplacementLatch({ st, intent, boundTx })) {
+        await st.persist({ requireDurableWrite: true });
+        if (st.intents.get(canonicalSource) !== intent) {
+          await st.persistSafely({ allowWhenClosed: true });
+          throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "schedule invalidated by concurrent manual mutation");
+        }
+      }
       return { summary: intentToSummary(intent, settleMs), targetPath };
     });
     st.emit("scheduled", { sourcePath: canonicalSource, targetPath: result.targetPath });

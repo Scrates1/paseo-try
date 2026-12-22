@@ -183,6 +183,18 @@ export function hasSuppressingManualMutation(
   return false;
 }
 
+function canKeepInPlaceAcrossRestart(params: {
+  readonly intent: PersistedDeferredIntent;
+  readonly srcInfo: LstatInfo | null;
+  readonly tgtInfo: LstatInfo | null;
+  readonly expected: NodeIdentity;
+  readonly suppress: boolean;
+}): boolean {
+  if (!isMatchingDirectory(params.srcInfo, params.expected)) return false;
+  if (params.tgtInfo === null) return true;
+  return !params.suppress && params.intent.status === "paused" && params.intent.pauseCode === "ERR_MANUAL_CLEANUP_INCOMPLETE";
+}
+
 /** Pure R1-R4 startup crash reconciliation for a single persisted deferred intent. */
 export async function reconcilePersistedIntent(
   fs: FilesystemPort,
@@ -222,7 +234,7 @@ export async function reconcilePersistedIntent(
     }
     return reconcileMissingSourceTargetMatch(fs, intent, tgtInfo, nowMs);
   }
-  if (isMatchingDirectory(srcInfo, expected) && tgtInfo === null) {
+  if (canKeepInPlaceAcrossRestart({ intent, srcInfo, tgtInfo, expected, suppress })) {
     return reconcileInPlaceSource(intent, nowMs);
   }
   if (suppress) return { kind: "retired" };

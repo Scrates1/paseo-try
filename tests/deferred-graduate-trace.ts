@@ -740,7 +740,7 @@ const isDirectEntry =
   process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
 
 if (isDirectEntry) {
-  const scenario = parseCliScenario(process.argv);
+  const scenario = parseCliScenario(process.argv.slice(0));
   if (!scenario) {
     console.error("Usage: node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario <name>");
     process.exit(1);

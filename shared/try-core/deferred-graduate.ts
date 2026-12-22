@@ -401,7 +401,7 @@ export interface ManualMutationCommitHooks {
     readonly preSourceIsSymlink: boolean;
     readonly committedOnDisk?: boolean;
   }) => Promise<string>;
-  readonly confirmManualMutationCommit?: (id: string) => Promise<void>;
+  readonly confirmManualMutationCommit?: (id: string, updatedEvent?: ManualMutationEvent) => Promise<void>;
   readonly rollbackManualMutationCommit?: (id: string) => Promise<void>;
 }
 

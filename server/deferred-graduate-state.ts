@@ -38,6 +38,7 @@ import {
   flushSuppressionJournalBestEffort,
   lookupWorkspaceRealpathForCore,
   lookupWorktreeKeyRealpathBestEffort,
+  preloadAliasesLockFree,
   reconcileCanonicalWorktreeKeys,
   reconcileLoadedMutationSeqAndScope,
 } from "./deferred-graduate-cache.ts";
@@ -152,6 +153,8 @@ export class SchedulerStateCore {
   lastArchivedLineage: ArchivedLineageSnapshot | undefined = undefined;
   activePhaseATeardown: ActivePhaseATeardownMatcher | null = null;
   pendingPostRollbackRealpathRefresh = false;
+  aliasesLoaded = false;
+  initialDiskLoadPromise: Promise<PersistedStateFile> | null = null;
   mapsRestored = false;
   suppressionJournalLoaded = false;
   replayingPreReconcile = false;
@@ -386,12 +389,15 @@ export class SchedulerStateCore {
     });
   }
 
-  async confirmManualMutationCommit(id: string): Promise<void> {
+  async confirmManualMutationCommit(id: string, updatedEvent?: ManualMutationEvent): Promise<void> {
     await this.suppressionLocks.runExclusive([SUPPRESSION_LOCK_KEY], async () => {
       await ensureSuppressionJournalLoaded(this);
       const rec = this.durableManualSuppressions.find((r) => r.id === id);
-      if (rec === undefined || rec.committedOnDisk === true) return;
+      if (rec === undefined || (rec.committedOnDisk === true && updatedEvent === undefined)) return;
       rec.committedOnDisk = true;
+      if (updatedEvent !== undefined) {
+        (rec as { event: ManualMutationEvent }).event = updatedEvent;
+      }
       await writeSuppressionJournalAtomic(this.suppressionPath, this.durableManualSuppressions);
     });
   }
@@ -641,6 +647,23 @@ export class SchedulerStateCore {
     return accepted;
   }
 
+  async ensureInitialDiskLoaded(fallbackFs?: FilesystemPort, allowRetryJoined = true): Promise<PersistedStateFile> {
+    if (this.initialDiskLoadPromise !== null) {
+      try {
+        return await this.initialDiskLoadPromise;
+      } catch (err) {
+        if (!allowRetryJoined) throw err;
+        return this.ensureInitialDiskLoaded(fallbackFs, false);
+      }
+    }
+    const p = preloadAliasesLockFree(this, SUPPRESSION_LOCK_KEY, fallbackFs).catch((err) => {
+      if (this.initialDiskLoadPromise === p) this.initialDiskLoadPromise = null;
+      throw err;
+    });
+    this.initialDiskLoadPromise = p;
+    return p;
+  }
+
   async runStartupReconciliation(
     fallbackFs?: FilesystemPort,
     options?: { readonly fromReentrantHook?: boolean },
@@ -650,13 +673,7 @@ export class SchedulerStateCore {
     const fs = this.fs ?? fallbackFs ?? rt?.fs ?? null;
     if (fs === null) return;
 
-    const stored = await this.persistLocks.runExclusive([PERSIST_LOCK_KEY], async () => {
-      const loadedState = await this.readState(this.statePath);
-      await this.suppressionLocks.runExclusive([SUPPRESSION_LOCK_KEY], async () => {
-        await ensureSuppressionJournalLoaded(this);
-      });
-      return loadedState;
-    });
+    const stored = await this.persistLocks.runExclusive([PERSIST_LOCK_KEY], () => this.ensureInitialDiskLoaded(fs));
 
     const startupPathLockSet = new Set<string>();
     for (const it of stored.intents) {

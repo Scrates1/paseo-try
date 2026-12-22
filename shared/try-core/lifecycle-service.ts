@@ -15,7 +15,6 @@ import { observeHostSafely } from "./catalog-service.ts";
 import {
   assertMovableLayout,
   buildManualCommitHooks,
-  captureDestinationParentWitnessSync,
   detachScheduledGraduate,
   executeGraduateFsMove,
   executeManualRename,
@@ -30,6 +29,7 @@ import {
   stowFailure,
   unregisterEmptyAliasShells,
 } from "./deferred-graduate.ts";
+import { captureLockedMoveEntryWitnessSync } from "./deferred-move-guard.ts";
 import type {
   GraduateInput,
   GraduatedAliasEvent,
@@ -54,7 +54,6 @@ import {
   normalizeRoot,
   owningTier,
   pathVariants,
-  projectedRealpath,
   resolveRootTopology,
 } from "./guards.ts";
 import type { TypedRoot } from "./guards.ts";
@@ -547,28 +546,30 @@ export class LifecycleService {
     const located = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
     const targetName = assertValidEntryName(input.targetName);
     const rawTarget = assertInsideRoots(joinPosix(this.#codeRoot, targetName), [this.#codeRoot], "graduate target");
-    const targetGuess = (await this.#fs.lexists(this.#codeRoot))
-      ? joinPosix(normalizePosix(await this.#fs.realpath(this.#codeRoot)), targetName)
-      : await projectedRealpath(this.#fs, rawTarget);
+    await this.#assertUnprotected("graduate target", rawTarget);
+    if (!(await this.#fs.lexists(this.#codeRoot))) await this.#fs.mkdir(this.#codeRoot);
+    const targetGuess = joinPosix(normalizePosix(await this.#fs.realpath(this.#codeRoot)), targetName);
     const lockKeys = [
       ...new Set([`path:${normalizePosix(input.sourcePath)}`, `path:${located.location}`, `path:${targetGuess}`, `path:${rawTarget}`]),
     ];
 
     const fenced = await this.#locks.runExclusive(lockKeys, async () =>
       this.#stowFence.runExclusive([STOW_FENCE_KEY], async () => {
-        const resv = this.#locks.reservations;
-        resv.assertNotReservedByOther(located.location, "ERR_CONCURRENT_HOST_CHANGE", "graduate source", input.reservationToken);
-        resv.assertNotReservedByOther(targetGuess, "ERR_CONCURRENT_HOST_CHANGE", "graduate target", input.reservationToken);
+        const entryWitness = captureLockedMoveEntryWitnessSync({
+          fs: this.#fs, locks: this.#locks, lockKeys, expectedSourceLocation: located.location,
+          expectedTargetLocation: targetGuess, targetBasename: targetName, fallbackSourceInfo: located.info,
+          ...(input.expectedIdentity !== undefined ? { expectedIdentity: input.expectedIdentity } : {}),
+          ...(input.reservationToken !== undefined ? { reservationToken: input.reservationToken } : {}),
+          label: "graduate",
+        });
         const src = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
         const sourcePath = src.location;
-        if (sourcePath !== located.location) {
-          throw new TryCoreError("ERR_SOURCE_REPLACED", `graduate source parent shifted before lock: ${sourcePath}`);
+        if (sourcePath !== located.location || !matchesStrictIdentity(entryWitness.pinnedSourceIdentity, normalizeNodeIdentity(src.info))) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `graduate source changed before preflight: ${sourcePath}`);
         }
-        if (scheduled && input.expectedIdentity !== undefined && !matchesStrictIdentity(input.expectedIdentity, normalizeNodeIdentity(src.info))) {
-          throw new TryCoreError("ERR_SOURCE_REPLACED", `graduate refused: source identity changed (${sourcePath})`);
+        if (await this.#fs.lexists(entryWitness.canonicalDst)) {
+          throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${entryWitness.canonicalDst}`);
         }
-        await this.#assertUnprotected("graduate target", rawTarget);
-        if (await this.#fs.lexists(targetGuess)) throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${targetGuess}`);
         if (scheduled && this.#git.pruneWorktrees !== undefined) await this.#git.pruneWorktrees(sourcePath);
         const aliases = await this.#aliasPathsFor([src.entryPath, sourcePath], sourcePath);
         const prepared = scheduled
@@ -580,16 +581,13 @@ export class LifecycleService {
           fs: this.#fs, codeRoot: this.#codeRoot, targetName, sourcePath, sourceInfo: src.info,
           assertUnprotected: (label, path) => this.#assertUnprotected(label, path),
         });
-        const srcParentWitness = captureDestinationParentWitnessSync(this.#fs, sourcePath);
-        const dstParentWitness = captureDestinationParentWitnessSync(this.#fs, targetPath);
-        const canonicalDst = joinPosix(dstParentWitness.expectedParentRealpath, targetName);
-        if (canonicalDst !== targetPath || !lockKeys.includes(`path:${canonicalDst}`)) {
-          throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent realpath shifted before archive: ${canonicalDst}`);
+        if (targetPath !== entryWitness.canonicalDst) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent realpath shifted before archive: ${targetPath}`);
         }
-        if (this.#fs.lstatEntrySync?.(canonicalDst) !== null) {
-          throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${canonicalDst}`);
+        const postPrepParent = this.#fs.lstatEntrySync?.(entryWitness.dstParentWitness.parentPath);
+        if (postPrepParent && !matchesStrictIdentity(entryWitness.dstParentWitness.expectedParentIdentity, normalizeNodeIdentity(postPrepParent))) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent identity shifted before archive: ${targetPath}`);
         }
-        resv.assertNotReservedByOther(canonicalDst, "ERR_CONCURRENT_HOST_CHANGE", "graduate target", input.reservationToken);
         if (scheduled) {
           await detachScheduledGraduate({ fs: this.#fs, host: this.#host, observeConfirm: () => this.#observeComplete("graduate (confirm)"), prepared, input });
         } else {
@@ -597,8 +595,9 @@ export class LifecycleService {
         }
         return executeGraduateFsMove({
           fs: this.#fs, git: this.#git, fsMoveFence: this.#fsMoveFence, scheduled, leaveSymlink: this.#leaveSymlink,
-          layout, sourcePath, targetPath: canonicalDst, shouldRecover: prepared.closure.workspaces.length > 0,
-          srcParentWitness, dstParentWitness, input,
+          layout, sourcePath, targetPath: entryWitness.canonicalDst, shouldRecover: prepared.closure.workspaces.length > 0,
+          srcParentWitness: entryWitness.srcParentWitness, dstParentWitness: entryWitness.dstParentWitness,
+          expectedIdentity: entryWitness.pinnedSourceIdentity, input,
           ...(this.#onGraduatedAlias !== undefined ? { onGraduatedAlias: this.#onGraduatedAlias } : {}),
           ...(this.#onManualMutationCommitted !== undefined ? { onManualMutationCommitted: this.#onManualMutationCommitted } : {}),
           ...(this.#manualCommitHooks !== undefined ? { manualCommitHooks: this.#manualCommitHooks } : {}),
@@ -618,30 +617,39 @@ export class LifecycleService {
     const newBasename = assertValidEntryName(input.newBasename);
     const newPath = joinPosix(located.realParent, newBasename);
     if (newPath === located.location) throw new TryCoreError("ERR_TARGET_EXISTS", "New name equals current name");
+    const lockKeys = [...new Set([`path:${normalizePosix(input.targetPath)}`, `path:${located.location}`, `path:${newPath}`])];
 
     let shouldRecoverSource = false;
     let shouldReopenNew = false;
+    let pinnedId = normalizeNodeIdentity(located.info);
     try {
-      await this.#locks.runExclusive([`path:${located.location}`, `path:${newPath}`], async () => {
-        this.#locks.reservations.assertNotReservedByOther(located.location, "ERR_CONCURRENT_HOST_CHANGE", "rename source");
-        this.#locks.reservations.assertNotReservedByOther(newPath, "ERR_CONCURRENT_HOST_CHANGE", "rename target");
+      await this.#locks.runExclusive(lockKeys, async () => {
+        const entryWitness = captureLockedMoveEntryWitnessSync({
+          fs: this.#fs, locks: this.#locks, lockKeys, expectedSourceLocation: located.location,
+          expectedTargetLocation: newPath, targetBasename: newBasename, fallbackSourceInfo: located.info, label: "rename",
+        });
+        pinnedId = entryWitness.pinnedSourceIdentity;
         const src = await this.#locateDirectChild(input.targetPath, "rename source", this.#roots, "dir");
         const targetPath = src.location;
+        if (targetPath !== located.location || joinPosix(src.realParent, newBasename) !== newPath) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `rename source parent shifted after lock: ${targetPath}`);
+        }
+        if (!matchesStrictIdentity(pinnedId, normalizeNodeIdentity(src.info))) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `rename source identity changed: ${targetPath}`);
+        }
+        this.#locks.reservations.assertNotReservedByOther(targetPath, "ERR_CONCURRENT_HOST_CHANGE", "rename source");
+        this.#locks.reservations.assertNotReservedByOther(newPath, "ERR_CONCURRENT_HOST_CHANGE", "rename target");
         await this.#assertUnprotected("rename target", newPath);
         if (await this.#fs.lexists(newPath)) throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
         const prepared = await this.#prepareMutation("rename", [src.entryPath, targetPath], targetPath, false);
         const layout = await this.#git.inspectLayout(targetPath);
         assertMovableLayout(layout, "rename");
         await assertLeafNotSymlink(this.#fs, targetPath, "rename");
-        const dstParentWitness = captureDestinationParentWitnessSync(this.#fs, newPath);
-        if (joinPosix(dstParentWitness.expectedParentRealpath, newBasename) !== newPath) {
-          throw new TryCoreError("ERR_SOURCE_REPLACED", `rename destination parent shifted: ${newPath}`);
-        }
-        if (this.#fs.lstatEntrySync?.(newPath) !== null) throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
         shouldRecoverSource = prepared.closure.workspaces.length > 0;
         await executeManualRename({
           fs: this.#fs, git: this.#git, fsMoveFence: this.#fsMoveFence, triesRoot: this.#triesRoot,
-          layout, targetPath, newPath, preSourceInfo: src.info, dstParentWitness, detachHost: () => this.#detachHost("rename", prepared),
+          layout, targetPath, newPath, preSourceInfo: src.info, pinnedSourceIdentity: pinnedId,
+          dstParentWitness: entryWitness.dstParentWitness, detachHost: () => this.#detachHost("rename", prepared),
           ...(this.#manualCommitHooks !== undefined ? { hooks: this.#manualCommitHooks } : {}),
           ...(this.#onManualMutationCommitted !== undefined ? { onManualMutationCommitted: this.#onManualMutationCommitted } : {}),
         });
@@ -649,7 +657,10 @@ export class LifecycleService {
         shouldReopenNew = prepared.closure.workspaces.length > 0;
       });
     } catch (error) {
-      if (shouldRecoverSource) await this.#host.openDirectoryWorkspace({ cwd: located.location }).catch(() => {});
+      const curInfo = this.#fs.lstatEntrySync ? this.#fs.lstatEntrySync(located.location) : located.info;
+      if (shouldRecoverSource && curInfo && !curInfo.isSymlink && matchesStrictIdentity(pinnedId, normalizeNodeIdentity(curInfo))) {
+        await this.#host.openDirectoryWorkspace({ cwd: located.location }).catch(() => {});
+      }
       throw error;
     }
     if (!shouldReopenNew) return { newPath, workspaceId: null };

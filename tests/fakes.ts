@@ -485,7 +485,7 @@ export class FakeGit implements GitPort {
 
   async cloneRepository(input: { remoteUrl: string; targetDir: string; prNumber?: number }): Promise<{ branch: string | null }> {
     this.#record(`clone ${input.remoteUrl} ${input.targetDir}${input.prNumber !== undefined ? ` pr=${input.prNumber}` : ""}`);
-    this.fs.addDir(input.targetDir);
+    await this.fs.mkdir(input.targetDir);
     this.fs.addDir(joinPosix(input.targetDir, ".git"));
     return { branch: input.prNumber !== undefined ? `pr-${input.prNumber}` : "main" };
   }

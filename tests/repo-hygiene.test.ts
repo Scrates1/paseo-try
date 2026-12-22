@@ -1076,6 +1076,11 @@ describe("trace-producer process.env / process.argv AST negative controls", () =
       `${valid}\nprocess.argv["splice"](2, 1);`,
       `${valid}\nconst fn = "splice" as const; (process.argv)[fn](2, 1);`,
       `${valid}\nconst extracted = (process.argv).slice; void extracted;`,
+      `${valid}\nconst key = "splice" as const; const extracted = (process.argv)[key]; void extracted;`,
+      `${valid}\nconst a = process.argv; a.splice(2, 1);`,
+      `${valid}\nfunction sneak(x: unknown) { void x; } sneak(process.argv);`,
+      `${valid}\nconst e = process.env; void e;`,
+      `${valid}\nconst dynEnv = (process.env)["PATH"]; void dynEnv;`,
       `${valid}\nprocess.argv[0] = "spoof";`,
       `${valid}\n(process.argv)[2] = "x";`,
     ];

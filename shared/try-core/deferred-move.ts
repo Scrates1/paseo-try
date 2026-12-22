@@ -126,14 +126,17 @@ export async function runAtomicManualMutation<T>(params: {
   readonly fs: FilesystemPort;
   readonly sourcePath: string;
   readonly preSourceInfo: LstatInfo;
+  readonly preSourceIdentity?: NodeIdentity;
   readonly event: ManualMutationEvent;
   readonly committedOnDisk?: boolean;
   readonly hooks?: ManualMutationCommitHooks;
   readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
   readonly skipNotifyOnSuccess?: boolean;
+  readonly skipConfirmOnSuccess?: boolean;
+  readonly precheckSync?: () => void;
   readonly mutate: () => Promise<T>;
-}): Promise<T> {
-  const preSourceIdentity = normalizeNodeIdentity(params.preSourceInfo);
+}): Promise<{ readonly result: T; readonly suppressionId: string | undefined }> {
+  const preSourceIdentity = params.preSourceIdentity ?? normalizeNodeIdentity(params.preSourceInfo);
   const preSourceIsSymlink = params.preSourceInfo.isSymlink;
   const suppressionId = params.hooks?.beforeManualMutationCommit
     ? await params.hooks.beforeManualMutationCommit({
@@ -143,15 +146,25 @@ export async function runAtomicManualMutation<T>(params: {
         committedOnDisk: params.committedOnDisk === true,
       })
     : undefined;
+  if (params.precheckSync !== undefined) {
+    try {
+      params.precheckSync();
+    } catch (precheckError) {
+      if (suppressionId !== undefined) {
+        await params.hooks?.rollbackManualMutationCommit?.(suppressionId).catch(() => {});
+      }
+      throw precheckError;
+    }
+  }
   try {
     const result = await params.mutate();
-    if (suppressionId !== undefined) {
+    if (suppressionId !== undefined && params.skipConfirmOnSuccess !== true) {
       await params.hooks?.confirmManualMutationCommit?.(suppressionId).catch(() => {});
     }
     if (params.skipNotifyOnSuccess !== true) {
       notifyManualMutationSafe(params.onManualMutationCommitted, params.event);
     }
-    return result;
+    return { result, suppressionId };
   } catch (error) {
     await reconcileManualMutationFailure({
       fs: params.fs,
@@ -450,6 +463,7 @@ export async function executeGraduateFsMove(params: {
   readonly shouldRecover: boolean;
   readonly srcParentWitness: DestinationParentWitness;
   readonly dstParentWitness: DestinationParentWitness;
+  readonly expectedIdentity: NodeIdentity;
   readonly input: GraduateInput;
   readonly onGraduatedAlias?: (alias: GraduatedAliasEvent) => void;
   readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
@@ -457,12 +471,8 @@ export async function executeGraduateFsMove(params: {
 }): Promise<GraduateFsMoveOutcome> {
   return params.fsMoveFence.runExclusive([FS_MOVE_FENCE_KEY], async () => {
     const latestInfo = await assertLeafNotSymlink(params.fs, params.sourcePath, "graduate");
-    const expectedIdentity = params.input.expectedIdentity ?? normalizeNodeIdentity(latestInfo);
-    if (
-      params.scheduled &&
-      params.input.expectedIdentity !== undefined &&
-      !matchesStrictIdentity(params.input.expectedIdentity, normalizeNodeIdentity(latestInfo))
-    ) {
+    const expectedIdentity = params.expectedIdentity;
+    if (!matchesStrictIdentity(expectedIdentity, normalizeNodeIdentity(latestInfo))) {
       throw new TryCoreError("ERR_SOURCE_REPLACED", `graduate refused: source identity changed (${params.sourcePath})`);
     }
     if (await params.fs.lexists(params.targetPath)) {
@@ -494,6 +504,7 @@ export async function executeGraduateFsMove(params: {
       targetPath: params.targetPath,
       shouldRecover: params.shouldRecover,
       latestInfo,
+      expectedIdentity,
       dstParentWitness: params.dstParentWitness,
       ...(params.onGraduatedAlias !== undefined ? { onGraduatedAlias: params.onGraduatedAlias } : {}),
       ...(params.onManualMutationCommitted !== undefined
@@ -513,12 +524,13 @@ async function runManualMoveInFence(params: {
   readonly targetPath: string;
   readonly shouldRecover: boolean;
   readonly latestInfo: LstatInfo;
+  readonly expectedIdentity: NodeIdentity;
   readonly dstParentWitness: DestinationParentWitness;
   readonly onGraduatedAlias?: (alias: GraduatedAliasEvent) => void;
   readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
   readonly manualCommitHooks?: ManualMutationCommitHooks;
 }): Promise<GraduateFsMoveOutcome> {
-  const preSourceIdentity = normalizeNodeIdentity(params.latestInfo);
+  const preSourceIdentity = params.expectedIdentity;
   const manualEvent: ManualMutationEvent = {
     kind: "graduate",
     sourcePath: params.sourcePath,

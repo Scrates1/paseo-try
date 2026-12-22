@@ -17,8 +17,10 @@ import type {
   VerifiedAliasTarget,
 } from "./deferred-graduate.ts";
 import {
+  basenamePosix,
   dirnamePosix,
   joinDialectWalkSegment,
+  joinPosix,
   normalizePosix,
   parseDialectSymlinkStep,
 } from "./posix-path.ts";
@@ -99,6 +101,62 @@ export function captureDestinationParentWitnessSync(
     expectedParentIdentity: normalizeNodeIdentity(parentInfo),
     expectedParentRealpath,
   };
+}
+
+export interface LockedMoveEntryWitness {
+  readonly srcParentWitness: DestinationParentWitness;
+  readonly dstParentWitness: DestinationParentWitness;
+  readonly canonicalDst: string;
+  readonly pinnedSourceIdentity: NodeIdentity;
+}
+
+/**
+ * Synchronously captures source & destination parent witnesses, pins the exact
+ * source `(deviceId, ino)`, verifies canonical paths are inside held `lockKeys`,
+ * and verifies destination non-existence immediately at lock entry (`F-01` / `F-02`).
+ */
+export function captureLockedMoveEntryWitnessSync(params: {
+  readonly fs: FilesystemPort;
+  readonly locks: AsyncLockRegistry;
+  readonly lockKeys: readonly string[];
+  readonly expectedSourceLocation: string;
+  readonly expectedTargetLocation: string;
+  readonly targetBasename: string;
+  readonly fallbackSourceInfo: LstatInfo;
+  readonly expectedIdentity?: NodeIdentity;
+  readonly reservationToken?: string;
+  readonly label: string;
+}): LockedMoveEntryWitness {
+  const { fs, locks, lockKeys, expectedSourceLocation, expectedTargetLocation, targetBasename, label } = params;
+  const resv = locks.reservations;
+  resv.assertNotReservedByOther(expectedSourceLocation, "ERR_CONCURRENT_HOST_CHANGE", `${label} source`, params.reservationToken);
+  resv.assertNotReservedByOther(expectedTargetLocation, "ERR_CONCURRENT_HOST_CHANGE", `${label} target`, params.reservationToken);
+  const srcParentWitness = captureDestinationParentWitnessSync(fs, expectedSourceLocation);
+  const dstParentWitness = captureDestinationParentWitnessSync(fs, expectedTargetLocation);
+  if (joinPosix(srcParentWitness.expectedParentRealpath, basenamePosix(expectedSourceLocation)) !== expectedSourceLocation) {
+    throw new TryCoreError("ERR_SOURCE_REPLACED", `${label} source parent shifted before lock: ${expectedSourceLocation}`);
+  }
+  const canonicalDst = joinPosix(dstParentWitness.expectedParentRealpath, targetBasename);
+  if (canonicalDst !== expectedTargetLocation || !lockKeys.includes(`path:${canonicalDst}`)) {
+    throw new TryCoreError("ERR_SOURCE_REPLACED", `${label} destination parent shifted before lock: ${canonicalDst}`);
+  }
+  let liveId = normalizeNodeIdentity(params.fallbackSourceInfo);
+  if (typeof fs.lstatEntrySync === "function") {
+    const initialSrc = fs.lstatEntrySync(expectedSourceLocation);
+    if (initialSrc === null) throw new TryCoreError("ERR_NOT_FOUND", `${label} source vanished before lock: ${expectedSourceLocation}`);
+    if (initialSrc.isSymlink) throw new TryCoreError("ERR_SYMLINK_MUTATION_FORBIDDEN", `${label} source is a symlink: ${expectedSourceLocation}`);
+    if (!initialSrc.isDirectory) throw new TryCoreError("ERR_NOT_A_DIRECTORY", `${label} source is not a directory: ${expectedSourceLocation}`);
+    liveId = normalizeNodeIdentity(initialSrc);
+    if (fs.lstatEntrySync(canonicalDst) !== null) {
+      throw new TryCoreError("ERR_TARGET_EXISTS", `${label} target already exists: ${canonicalDst}`);
+    }
+  }
+  if (params.expectedIdentity !== undefined && !matchesStrictIdentity(params.expectedIdentity, liveId)) {
+    throw new TryCoreError("ERR_SOURCE_REPLACED", `${label} refused: source identity changed (${expectedSourceLocation})`);
+  }
+  const pinnedSourceIdentity = params.expectedIdentity ?? liveId;
+  resv.assertNotReservedByOther(canonicalDst, "ERR_CONCURRENT_HOST_CHANGE", `${label} target`, params.reservationToken);
+  return { srcParentWitness, dstParentWitness, canonicalDst, pinnedSourceIdentity };
 }
 
 function assertSyncFsAvailable(
@@ -273,21 +331,29 @@ export async function captureMatchingTriesAliases(
   return out;
 }
 
+async function isOldTargetNowOccupied(fs: FilesystemPort, pinnedOldTarget: string | null): Promise<boolean> {
+  if (pinnedOldTarget === null) return false;
+  if (typeof fs.lstatEntrySync === "function") {
+    return fs.lstatEntrySync(pinnedOldTarget) !== null;
+  }
+  return (await fs.lstatEntry(pinnedOldTarget).catch(() => undefined)) !== null;
+}
+
 export async function unlinkAliasesAndNotifyUnderFence(params: {
   readonly fs: FilesystemPort;
   readonly fsMoveFence: AsyncLockRegistry;
   readonly aliasPaths: readonly string[];
   readonly expectedOldTargetPath?: string;
   readonly event: ManualMutationEvent;
+  readonly suppressionId?: string;
+  readonly hooks?: ManualMutationCommitHooks;
   readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
 }): Promise<void> {
   await params.fsMoveFence.runExclusive([FS_MOVE_FENCE_KEY], async () => {
     const verifiedPaths: string[] = [];
     const verifiedAliases: VerifiedAliasTarget[] = [];
     const pinnedOldTarget = params.expectedOldTargetPath ? normalizePosix(params.expectedOldTargetPath) : null;
-    const oldTargetStat =
-      pinnedOldTarget !== null ? await params.fs.lstatEntry(pinnedOldTarget).catch(() => undefined) : null;
-    const oldTargetOccupied = pinnedOldTarget !== null && oldTargetStat !== null;
+    let oldTargetOccupied = await isOldTargetNowOccupied(params.fs, pinnedOldTarget);
     if (!oldTargetOccupied) {
       for (const aliasPath of params.aliasPaths) {
         if (
@@ -295,6 +361,10 @@ export async function unlinkAliasesAndNotifyUnderFence(params: {
           !(await verifyAliasSymlinkPointsToTarget(params.fs, aliasPath, pinnedOldTarget))
         ) {
           continue;
+        }
+        if (await isOldTargetNowOccupied(params.fs, pinnedOldTarget)) {
+          oldTargetOccupied = true;
+          break;
         }
         try {
           await params.fs.unlink(aliasPath);
@@ -314,6 +384,9 @@ export async function unlinkAliasesAndNotifyUnderFence(params: {
             verifiedAliases,
             ...(oldTargetOccupied ? { oldTargetOccupied: true } : {}),
           };
+    if (params.suppressionId !== undefined) {
+      await params.hooks?.confirmManualMutationCommit?.(params.suppressionId, nextEvent).catch(() => {});
+    }
     notifyManualMutationSafe(params.onManualMutationCommitted, nextEvent);
   });
 }
@@ -375,6 +448,7 @@ export async function executeManualRename(params: {
   readonly targetPath: string;
   readonly newPath: string;
   readonly preSourceInfo: LstatInfo;
+  readonly pinnedSourceIdentity?: NodeIdentity;
   readonly dstParentWitness: DestinationParentWitness;
   readonly detachHost: () => Promise<void>;
   readonly hooks?: ManualMutationCommitHooks;
@@ -383,30 +457,28 @@ export async function executeManualRename(params: {
   const pinnedOldTargetRealpath = normalizePosix(await params.fs.realpath(params.targetPath));
   const triesAliases = await captureMatchingTriesAliases(params.fs, params.triesRoot, pinnedOldTargetRealpath);
   await params.detachHost();
-  const preSourceIdentity = normalizeNodeIdentity(params.preSourceInfo);
+  const preSourceIdentity = params.pinnedSourceIdentity ?? normalizeNodeIdentity(params.preSourceInfo);
   const renameEvent: ManualMutationEvent = {
     kind: "rename",
     sourcePath: pinnedOldTargetRealpath,
     targetPath: params.newPath,
-    ...(triesAliases.length > 0
-      ? {
-          aliasPaths: triesAliases,
-          verifiedAliases: triesAliases.map((aliasPath) => ({ aliasPath, targetPath: pinnedOldTargetRealpath })),
-        }
-      : {}),
+    verifiedAliases: [],
   };
+  let suppressionId: string | undefined;
   try {
-    await runAtomicManualMutation({
+    const outcome = await runAtomicManualMutation({
       fs: params.fs,
       sourcePath: params.targetPath,
       preSourceInfo: params.preSourceInfo,
+      preSourceIdentity,
       event: renameEvent,
       ...(params.hooks !== undefined ? { hooks: params.hooks } : {}),
       ...(params.onManualMutationCommitted !== undefined
         ? { onManualMutationCommitted: params.onManualMutationCommitted }
         : {}),
       skipNotifyOnSuccess: true,
-      mutate: () => {
+      skipConfirmOnSuccess: true,
+      precheckSync: () => {
         assertFinalMovePreconditionsSync({
           fs: params.fs,
           fromPath: params.targetPath,
@@ -414,15 +486,17 @@ export async function executeManualRename(params: {
           expectedFromIdentity: preSourceIdentity,
           dstParentWitness: params.dstParentWitness,
         });
-        return moveDirectoryPort({
+      },
+      mutate: () =>
+        moveDirectoryPort({
           fs: params.fs,
           git: params.git,
           layout: params.layout,
           from: params.targetPath,
           to: params.newPath,
-        });
-      },
+        }),
     });
+    suppressionId = outcome.suppressionId;
   } catch (error) {
     if (error instanceof TryCoreError && error.code !== "ERR_MOVE_FAILED") throw error;
     throw new TryCoreError("ERR_MOVE_FAILED", `rename failed: ${errorMessage(error)}`);
@@ -433,6 +507,8 @@ export async function executeManualRename(params: {
     aliasPaths: triesAliases,
     expectedOldTargetPath: pinnedOldTargetRealpath,
     event: renameEvent,
+    ...(suppressionId !== undefined ? { suppressionId } : {}),
+    ...(params.hooks !== undefined ? { hooks: params.hooks } : {}),
     ...(params.onManualMutationCommitted !== undefined
       ? { onManualMutationCommitted: params.onManualMutationCommitted }
       : {}),
@@ -457,21 +533,16 @@ export async function executeManualTrashOrDelete(params: {
   const baseEvent: ManualMutationEvent = {
     kind: params.mode,
     sourcePath: pinnedOldTargetRealpath,
-    ...(triesAliases.length > 0
-      ? {
-          aliasPaths: triesAliases,
-          verifiedAliases: triesAliases.map((aliasPath) => ({ aliasPath, targetPath: pinnedOldTargetRealpath })),
-        }
-      : {}),
+    verifiedAliases: [],
   };
-  if (params.hooks?.beforeManualMutationCommit) {
-    await params.hooks.beforeManualMutationCommit({
-      event: baseEvent,
-      preSourceIdentity: normalizeNodeIdentity(params.preSourceInfo),
-      preSourceIsSymlink: params.preSourceInfo.isSymlink,
-      committedOnDisk: true,
-    });
-  }
+  const suppressionId = params.hooks?.beforeManualMutationCommit
+    ? await params.hooks.beforeManualMutationCommit({
+        event: baseEvent,
+        preSourceIdentity: normalizeNodeIdentity(params.preSourceInfo),
+        preSourceIsSymlink: params.preSourceInfo.isSymlink,
+        committedOnDisk: true,
+      })
+    : undefined;
   let trashedTo: string | undefined;
   try {
     if (params.mode === "trash") {
@@ -488,6 +559,8 @@ export async function executeManualTrashOrDelete(params: {
         aliasPaths: triesAliases,
         expectedOldTargetPath: pinnedOldTargetRealpath,
         event: baseEvent,
+        ...(suppressionId !== undefined ? { suppressionId } : {}),
+        ...(params.hooks !== undefined ? { hooks: params.hooks } : {}),
         ...(params.onManualMutationCommitted !== undefined
           ? { onManualMutationCommitted: params.onManualMutationCommitted }
           : {}),
@@ -503,6 +576,8 @@ export async function executeManualTrashOrDelete(params: {
     aliasPaths: triesAliases,
     expectedOldTargetPath: pinnedOldTargetRealpath,
     event: trashedTo !== undefined ? { ...baseEvent, targetPath: trashedTo } : baseEvent,
+    ...(suppressionId !== undefined ? { suppressionId } : {}),
+    ...(params.hooks !== undefined ? { hooks: params.hooks } : {}),
     ...(params.onManualMutationCommitted !== undefined
       ? { onManualMutationCommitted: params.onManualMutationCommitted }
       : {}),

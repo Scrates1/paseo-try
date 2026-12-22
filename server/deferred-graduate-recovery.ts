@@ -150,6 +150,7 @@ export function restorePersistedMapsStep2(stored: PersistedStateFile, st: Startu
   }
   restoreWorktreeAndWorkspaceMaps(stored, st);
   restoreAgentLocations(stored, st);
+  st.graduatedAliases.clear();
   for (const alias of stored.graduatedAliases) st.graduatedAliases.set(alias.sourcePath, alias);
   for (const rec of stored.pendingRecoveryOpens) st.pendingRecoveryOpens.set(rec.targetPath, rec);
 }

@@ -203,7 +203,7 @@ test("R2-01(a): real-disk parent swap to trash symlink or new directory between 
           memFs.addFile(`${reservedCwd}/note.txt`);
           assert.equal(memFs.lstatEntrySync(reservedCwd)?.ino, origInfo.ino, "simulated exact OS inode reuse");
           if (cloneFails) throw new Error("clone timed out");
-          memFs.addDir(targetDir);
+          await memFs.mkdir(targetDir);
           memFs.addFile(`${targetDir}/cloned.txt`);
           return { branch: "main" };
         };

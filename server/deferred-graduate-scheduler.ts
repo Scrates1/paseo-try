@@ -54,6 +54,7 @@ import {
   type AcceptedObservationResult,
 } from "./deferred-graduate-observe.ts";
 import { SchedulerStateCore } from "./deferred-graduate-state.ts";
+import { resolveGraduatedTargetForCore } from "./deferred-graduate-cache.ts";
 import {
   drainRecoveryOpenEntries,
   type DeferredGraduateSchedulerOptions,
@@ -193,6 +194,11 @@ export class DeferredGraduateScheduler {
     await this.#ensureReconciled(undefined, options);
   }
 
+  async ensureAliasesLoaded(fallbackFs?: FilesystemPort): Promise<void> {
+    if (this.#st.mapsRestored || this.#st.aliasesLoaded) return;
+    await this.#st.ensureInitialDiskLoaded(fallbackFs);
+  }
+
   listSummaries(): readonly DeferredGraduateSummary[] {
     return [...this.#st.intents.values()].map((i) => intentToSummary(i, this.#settleMs));
   }
@@ -221,7 +227,9 @@ export class DeferredGraduateScheduler {
   beforeManualMutationCommit(params: Parameters<SchedulerStateCore["beforeManualMutationCommit"]>[0]): Promise<string> {
     return this.#st.beforeManualMutationCommit(params);
   }
-  confirmManualMutationCommit(id: string): Promise<void> { return this.#st.confirmManualMutationCommit(id); }
+  confirmManualMutationCommit(id: string, updatedEvent?: ManualMutationEvent): Promise<void> {
+    return this.#st.confirmManualMutationCommit(id, updatedEvent);
+  }
   rollbackManualMutationCommit(id: string): Promise<void> { return this.#st.rollbackManualMutationCommit(id); }
 
   // Intent helpers
@@ -374,6 +382,9 @@ export class DeferredGraduateScheduler {
     const targetPath = normalizeDeferredPath(alias.targetPath);
     if (sourcePath === null || targetPath === null) return;
     const graduatedAtMs = this.#st.now();
+    if (this.#st.aliasesLoaded && !this.#st.mapsRestored) {
+      this.#st.graduatedAliases.set(sourcePath, { sourcePath, targetPath, graduatedAtMs });
+    }
     this.#st.runOrBufferMapMutation(() => {
       const mutationSeq = this.#st.nextMutationSeq();
       this.#st.graduatedAliases.set(sourcePath, { sourcePath, targetPath, graduatedAtMs, mutationSeq });
@@ -383,20 +394,7 @@ export class DeferredGraduateScheduler {
   }
 
   async resolveGraduatedTarget(cwd: string | null): Promise<string | null> {
-    const run = async () => {
-      if (!this.#st.mapsRestored || this.#st.graduatedAliases.size === 0) return null;
-      const fs = this.#st.fs ?? (await this.#st.getRuntime())?.fs ?? null;
-      if (fs === null) return null;
-      const verified = await verifyGraduatedAliasOnDisk({
-        aliases: this.#st.graduatedAliases,
-        fs,
-        cwd,
-        onPruned: () => this.#st.queuePersist(),
-      });
-      return verified?.canonicalCwd ?? null;
-    };
-    if (this.#st.fsMoveFence !== undefined) return this.#st.fsMoveFence.runExclusive([FS_MOVE_FENCE_KEY], run);
-    return run();
+    return resolveGraduatedTargetForCore(this.#st, cwd);
   }
 
   onProjectStowedUnderFence(projectId: string): void {
@@ -406,6 +404,14 @@ export class DeferredGraduateScheduler {
   onManualMutationCommitted(event: ManualMutationEvent): void {
     if (!this.#st.mapsRestored && !this.#st.replayingPreReconcile) {
       this.#st.preReconcileManualMutations.push(event);
+      if (this.#st.aliasesLoaded) {
+        applyManualMutationToMaps({
+          event,
+          intents: new Map(),
+          graduatedAliases: this.#st.graduatedAliases,
+          onStowIntent: () => {},
+        });
+      }
     }
     this.#st.runOrBufferMapMutation(() => {
       const maxMutationSeq = this.#st.nextMutationSeq();
@@ -574,13 +580,18 @@ export class DeferredGraduateScheduler {
       ...(options.lineageAlreadyRecorded !== undefined ? { lineageAlreadyRecorded: options.lineageAlreadyRecorded } : {}),
     });
     const fs = this.#st.fs ?? (await this.#st.getRuntime())?.fs ?? null;
+    if (!this.#st.mapsRestored && !this.#st.aliasesLoaded) {
+      await this.ensureAliasesLoaded(fs ?? undefined).catch(() => {});
+    }
     const alias =
-      this.#st.mapsRestored && this.#st.graduatedAliases.size > 0 && fs !== null
+      (this.#st.mapsRestored || this.#st.aliasesLoaded) && this.#st.graduatedAliases.size > 0 && fs !== null
         ? await verifyGraduatedAliasOnDisk({
             aliases: this.#st.graduatedAliases,
             fs,
             cwd: normCwd,
-            onPruned: () => this.#st.queuePersist(),
+            onPruned: () => {
+              if (this.#st.mapsRestored) this.#st.queuePersist();
+            },
           })
         : null;
     return applyGraduatedAliasToOpenHook({
@@ -624,22 +635,28 @@ export class DeferredGraduateScheduler {
 
   // Startup Reconciliation & Recovery Drain
 
-  #ensureReconciled(
+  async #ensureReconciled(
     fallbackFs?: FilesystemPort,
-    options?: { readonly fromReentrantHook?: boolean },
+    options?: { readonly fromReentrantHook?: boolean; readonly noRetryJoined?: boolean },
   ): Promise<void> {
-    if (this.#st.reconciled) return Promise.resolve();
+    if (this.#st.reconciled) return;
     if (options?.fromReentrantHook === true) {
-      if (this.#reconcilePromise !== null || this.#st.locks.hasActiveLocks()) {
-        return Promise.resolve();
+      if (this.#reconcilePromise !== null || this.#st.locks.hasActiveLocks()) return;
+    }
+    if (this.#reconcilePromise !== null) {
+      try {
+        await this.#reconcilePromise;
+        return;
+      } catch (err) {
+        if (options?.noRetryJoined === true || options?.fromReentrantHook === true) throw err;
+        return this.#ensureReconciled(fallbackFs, { ...options, noRetryJoined: true });
       }
     }
-    if (this.#reconcilePromise !== null) return this.#reconcilePromise;
     const promise = this.#st.runStartupReconciliation(fallbackFs, options).finally(() => {
       if (this.#reconcilePromise === promise) this.#reconcilePromise = null;
     });
     this.#reconcilePromise = promise;
-    return promise;
+    await promise;
   }
 
   async reconcileOnStartup(): Promise<void> {

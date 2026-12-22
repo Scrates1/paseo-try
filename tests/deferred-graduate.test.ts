@@ -150,22 +150,101 @@ function extractTlaNextBody(rawTla: string): string {
   return b ? rest.slice(0, b.index) : rest;
 }
 
+function splitTopLevelTlaOps(expr: string, token: "\\/" | "/\\"): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quantActive = false;
+  let cur = "";
+  for (let i = 0; i < expr.length; i += 1) {
+    const two = expr.slice(i, i + 2);
+    if ((two === "\\A" || two === "\\E") && depth === 0 && !/[A-Za-z0-9_]/.test(expr[i + 2] ?? "")) {
+      quantActive = true;
+    }
+    if (two === "<<" || two === ">>") {
+      depth = two === "<<" ? depth + 1 : Math.max(0, depth - 1);
+      cur += two;
+      i += 1;
+      continue;
+    }
+    const ch = expr[i]!;
+    if ("([{".includes(ch)) {
+      depth += 1;
+      cur += ch;
+      continue;
+    }
+    if (")]}".includes(ch)) {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+      continue;
+    }
+    if (depth === 0 && two === token && !(token === "\\/" && quantActive)) {
+      if (token === "/\\") quantActive = false;
+      if (cur.trim()) parts.push(cur.trim());
+      cur = "";
+      i += 1;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function collectTlaNextBranchActions(
+  rawExpr: string,
+  declaredOps: ReadonlySet<string>,
+  stutteringOps: ReadonlySet<string>,
+): string[] {
+  let s = rawExpr.trim();
+  while (s.startsWith("(") && s.endsWith(")")) s = s.slice(1, -1).trim();
+  if (!s || /^UNCHANGED\s+vars$/.test(s)) return [];
+  const qMatch = /^\\E\b[^:]+:([\s\S]+)$/.exec(s);
+  if (qMatch) return collectTlaNextBranchActions(qMatch[1]!, declaredOps, stutteringOps);
+  const orParts = splitTopLevelTlaOps(s, "\\/");
+  if (orParts.length > 1) {
+    return orParts.flatMap((p) => collectTlaNextBranchActions(p, declaredOps, stutteringOps));
+  }
+  const ifMatch = /^IF\b([\s\S]+?)\bTHEN\b([\s\S]+)\bELSE\b([\s\S]+)$/.exec(s);
+  if (ifMatch) {
+    const out = [
+      ...collectTlaNextBranchActions(ifMatch[2]!, declaredOps, stutteringOps),
+      ...collectTlaNextBranchActions(ifMatch[3]!, declaredOps, stutteringOps),
+    ];
+    assert.ok(out.length > 0, `Unnamed state-changing IF/THEN/ELSE Next branch: ${s}`);
+    return out;
+  }
+  const andParts = splitTopLevelTlaOps(s, "/\\");
+  if (andParts.length > 1) {
+    const actionParts = andParts.filter((p) => {
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?$/.exec(p.trim());
+      return m !== null && declaredOps.has(m[1]!);
+    });
+    assert.ok(actionParts.length > 0, `Unnamed state-changing conjunction Next branch: ${s}`);
+    return actionParts.flatMap((p) => collectTlaNextBranchActions(p, declaredOps, stutteringOps));
+  }
+  const headMatch = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?$/.exec(s);
+  assert.ok(headMatch && declaredOps.has(headMatch[1]!), `Unnamed state-changing Next branch: ${s}`);
+  return stutteringOps.has(headMatch[1]!) ? [] : [headMatch[1]!];
+}
+
+function extractTlaNextActions(rawTla: string, stutteringNames: readonly string[]): string[] {
+  const clean = rawTla.replace(/\(\*[\s\S]*?\*\)/g, "").replace(/\\\*[^\n]*/g, "");
+  const declaredOps = new Set<string>();
+  for (const m of clean.matchAll(/^[ \t]*(?:LOCAL[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\([^)\n]*\))?[ \t]*==(?!=)/gm)) {
+    declaredOps.add(m[1]!);
+  }
+  const nextBody = extractTlaNextBody(rawTla);
+  return [...new Set(collectTlaNextBranchActions(nextBody, declaredOps, new Set(stutteringNames)))].sort();
+}
+
 describe("formal spec guard & dual-model 29 + 10 action Next coverage", () => {
   it("verifies DeferredGraduate.tla + RemoteTryProtocol.tla (4 specs, 8 broken mutations, 11 traces, 29/29 + 10/10 actions) via spec_guard.py from inside npm test", () => {
     const deferredTla = readFileSync(join(REPO_ROOT, "specs", "DeferredGraduate.tla"), "utf8");
-    const deferredNextBody = extractTlaNextBody(deferredTla);
-    const expectedDeferredActions = [...deferredNextBody.matchAll(/\\\/\s+([A-Za-z_][A-Za-z0-9_]*)/g)]
-      .map((m) => m[1]!)
-      .filter((name) => name !== "Terminated")
-      .sort();
+    const expectedDeferredActions = extractTlaNextActions(deferredTla, ["Terminated"]);
     assert.equal(expectedDeferredActions.length, 29);
 
     const remoteTla = readFileSync(join(REPO_ROOT, "specs", "RemoteTryProtocol.tla"), "utf8");
-    const remoteNextBody = extractTlaNextBody(remoteTla);
-    const expectedRemoteActions = [...remoteNextBody.matchAll(/\\\/\s+([A-Za-z_][A-Za-z0-9_]*)/g)]
-      .map((m) => m[1]!)
-      .filter((name) => name !== "TerminalIdle")
-      .sort();
+    const expectedRemoteActions = extractTlaNextActions(remoteTla, ["TerminalIdle"]);
     assert.equal(expectedRemoteActions.length, 10);
 
     let stdout = "";
@@ -1955,5 +2034,37 @@ describe("LB-03 spec_guard.py recursive stuttering & manifest schema validation"
     ].join("\n");
     const out = execFileSync("python3", ["-B", "-c", pyScript], { cwd: REPO_ROOT, encoding: "utf8" });
     assert.equal(out.trim(), "LB03_OK");
+  });
+
+  it("F-08: spec_guard.py recursively extracts guarded /\\ and IF/THEN/ELSE Next actions and fails closed on unnamed inline Next mutations", () => {
+    const pyScript = [
+      "import importlib.util, pathlib, sys, tempfile",
+      "sys.dont_write_bytecode = True",
+      "spec = importlib.util.spec_from_file_location('sg', 'scripts/spec_guard.py')",
+      "sg = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(sg)",
+      "base_tla = pathlib.Path('specs/RemoteTryProtocol.tla').read_text(encoding='utf-8')",
+      "extra_op = '\\nExtraTransition == /\\\\ gen\\' = gen /\\\\ targetReady\\' = FALSE /\\\\ UNCHANGED <<activeHost, connEpoch, nonceStatus, nonceContextHost, nonceHost, nonceGen, nonceExecConn, nonceAckValid, dirCount, clientSettled, navCount, agentCount, ackViolation, genViolation, readyViolation>>\\n'",
+      "with tempfile.TemporaryDirectory(prefix='paseo-f08-') as td:",
+      "    root = pathlib.Path(td)",
+      "    c1 = base_tla.replace('Next ==', extra_op + 'Next ==').replace('  \\\\/ TerminalIdle', '  \\\\/ TerminalIdle\\n  \\\\/ /\\\\ gen < MaxGen /\\\\ ExtraTransition')",
+      "    f1 = root / 'GuardedAnd.tla'; f1.write_text(c1, encoding='utf-8')",
+      "    acts1 = sg.parse_spec_next_actions(f1)",
+      "    assert 'ExtraTransition' in acts1, f'F-08 guarded /\\\\ missed ExtraTransition: {acts1}'",
+      "    c2 = base_tla.replace('Next ==', extra_op + 'Next ==').replace('  \\\\/ TerminalIdle', '  \\\\/ TerminalIdle\\n  \\\\/ IF gen < MaxGen THEN ExtraTransition ELSE UNCHANGED vars')",
+      "    f2 = root / 'GuardedIf.tla'; f2.write_text(c2, encoding='utf-8')",
+      "    acts2 = sg.parse_spec_next_actions(f2)",
+      "    assert 'ExtraTransition' in acts2, f'F-08 IF/THEN/ELSE missed ExtraTransition: {acts2}'",
+      "    c3 = base_tla.replace('  \\\\/ TerminalIdle', '  \\\\/ TerminalIdle\\n  \\\\/ gen\\' = gen + 1')",
+      "    f3 = root / 'InlineUnnamed.tla'; f3.write_text(c3, encoding='utf-8')",
+      "    try:",
+      "        sg.parse_spec_next_actions(f3)",
+      "        raise AssertionError('expected SpecGuardError on inline unnamed Next mutation')",
+      "    except sg.SpecGuardError as e:",
+      "        assert 'unrecognized or unnamed' in str(e)",
+      "print('F08_OK')",
+    ].join("\n");
+    const out = execFileSync("python3", ["-B", "-c", pyScript], { cwd: REPO_ROOT, encoding: "utf8" });
+    assert.equal(out.trim(), "F08_OK");
   });
 });

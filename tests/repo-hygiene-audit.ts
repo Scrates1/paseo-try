@@ -153,6 +153,7 @@ interface TsAuditApi {
   isPostfixUnaryExpression(node: TsNode): node is TsUnaryNode;
   isDeleteExpression(node: TsNode): node is TsDeleteNode;
   isIdentifier(node: TsNode): node is TsStringLikeNode;
+  isNumericLiteral(node: TsNode): node is TsStringLikeNode;
   isStringLiteral(node: TsNode): node is TsStringLikeNode;
   isNoSubstitutionTemplateLiteral(node: TsNode): node is TsStringLikeNode;
   isTemplateHead(node: TsNode): node is TsStringLikeNode;
@@ -620,17 +621,6 @@ function isDirectOneArgCall(targetExpr: TsNode): boolean {
   return call.arguments.length === 1 && !ts.isSpreadElement(call.arguments[0]!);
 }
 
-const ALLOWED_ARGV_READONLY_METHODS = new Set([
-  "filter",
-  "find",
-  "findIndex",
-  "includes",
-  "indexOf",
-  "join",
-  "map",
-  "slice",
-]);
-
 function unwrapParentExpr(node: TsNode): { readonly outer: TsNode; readonly parent: TsNode | undefined } {
   let outer = node;
   while (outer.parent && isAstWrapperNode(outer.parent)) {
@@ -693,29 +683,30 @@ function isAllowedProcessArgvRead(propAccess: TsNode): boolean {
     if (parent.questionDotToken !== undefined) return false;
     const method = parent.name.text;
     if (method === "length") return hasNoAncestorMutation(parent) && !isDirectCalleeOfCall(parent);
-    if (!ALLOWED_ARGV_READONLY_METHODS.has(method)) return false;
-    return isDirectCalleeOfCall(parent);
+    if (method !== "slice") return false;
+    const { outer: sliceOuter, parent: sliceParent } = unwrapParentExpr(parent);
+    if (!sliceParent || !ts.isCallExpression(sliceParent) || sliceParent.expression !== sliceOuter) return false;
+    if (sliceParent.arguments.length > 2) return false;
+    for (const arg of sliceParent.arguments) {
+      if (ts.isSpreadElement(arg) || !ts.isNumericLiteral(unwrapAstExpr(arg))) return false;
+    }
+    return hasNoAncestorMutation(sliceParent);
   }
   if (parent && ts.isElementAccessExpression(parent) && parent.expression === outer) {
     if (parent.questionDotToken !== undefined) return false;
     const idx = unwrapAstExpr(parent.argumentExpression);
-    if (ts.isStringLiteral(idx) || ts.isNoSubstitutionTemplateLiteral(idx)) return false;
+    if (!ts.isNumericLiteral(idx)) return false;
     return hasNoAncestorMutation(parent) && !isDirectCalleeOfCall(parent);
   }
-  return !isDirectCalleeOfCall(propAccess);
+  return false;
 }
 
 function isAllowedProcessEnvRead(propAccess: TsNode): boolean {
   if (!hasNoAncestorMutation(propAccess)) return false;
   const { outer, parent } = unwrapParentExpr(propAccess);
-  if (
-    parent &&
-    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
-    parent.expression === outer
-  ) {
-    return hasNoAncestorMutation(parent) && !isDirectCalleeOfCall(parent);
-  }
-  return !isDirectCalleeOfCall(propAccess);
+  if (!parent || !ts.isPropertyAccessExpression(parent) || parent.expression !== outer) return false;
+  if (parent.questionDotToken !== undefined) return false;
+  return hasNoAncestorMutation(parent) && !isDirectCalleeOfCall(parent);
 }
 
 function isAllowedProcessIdentifier(id: TsStringLikeNode): boolean {

@@ -59,6 +59,61 @@ async function isOwnedEmptyDirectory(
   return children !== null && children.length === 0;
 }
 
+async function createOwnedStagingDirectory(params: {
+  readonly ctx: PrepareContext;
+  readonly parentDir: string;
+  readonly stagingToken: string;
+}): Promise<{
+  readonly stagingDir: string;
+  readonly stagingIdentity: NodeIdentity;
+  readonly releaseStagingResv: LockRelease;
+}> {
+  const { ctx, parentDir, stagingToken } = params;
+  for (let i = 0; i < 16; i += 1) {
+    const cand = joinPosix(parentDir, `.paseo-try-clone-${nextPrepareHex()}`);
+    if (ctx.locks.reservations.hasConflictingReservation(cand, stagingToken)) continue;
+    if (await ctx.fs.lexists(cand)) continue;
+    const allocated = await ctx.locks.runExclusive([`path:${cand}`], async () => {
+      if (ctx.locks.reservations.hasConflictingReservation(cand, stagingToken)) return null;
+      if (await ctx.fs.lexists(cand)) return null;
+      const releaseStagingResv = ctx.locks.reservations.tryReserve([cand], stagingToken);
+      if (releaseStagingResv === null) return null;
+      try {
+        await createEmptyStagingDirectory(ctx.fs, cand);
+        const info = await ctx.fs.lstatEntry(cand);
+        if (info === null || info.isSymlink || !info.isDirectory) {
+          releaseStagingResv();
+          return null;
+        }
+        return { stagingDir: cand, stagingIdentity: normalizeNodeIdentity(info), releaseStagingResv };
+      } catch (err) {
+        releaseStagingResv();
+        throw err;
+      }
+    });
+    if (allocated !== null) return allocated;
+  }
+  throw new TryCoreError("ERR_NAME_EXHAUSTED", "Could not allocate exclusive clone staging directory");
+}
+
+async function cleanupOwnedStagingDirectory(params: {
+  readonly ctx: PrepareContext;
+  readonly stagingDir: string;
+  readonly ownedIdentity: NodeIdentity;
+  readonly stagingToken: string;
+}): Promise<void> {
+  const { ctx, stagingDir, ownedIdentity, stagingToken } = params;
+  await ctx.locks
+    .runExclusive([`path:${stagingDir}`], async () => {
+      if (ctx.locks.reservations.hasConflictingReservation(stagingDir, stagingToken)) return;
+      const cur = await ctx.fs.lstatEntry(stagingDir);
+      if (cur !== null && !cur.isSymlink && cur.isDirectory && matchesStrictIdentity(ownedIdentity, normalizeNodeIdentity(cur))) {
+        await ctx.fs.removeRecursive(stagingDir).catch(() => {});
+      }
+    })
+    .catch(() => {});
+}
+
 async function createEmptyStagingDirectory(fs: FilesystemPort, stagingDir: string): Promise<void> {
   if (fs.mkdirExclusive) {
     if (!(await fs.mkdirExclusive(stagingDir))) {
@@ -244,9 +299,15 @@ export async function prepareCloneDirectory(
           ...(input.signal !== undefined ? { signal: input.signal } : {}),
           holdReservation: true,
         });
-      const stagingDir = joinPosix(dirnamePosix(target), `.paseo-try-clone-${nextPrepareHex()}`);
+      const stagingToken = reservationToken ?? `prepare-stage:${target}:${nextPrepareHex()}`;
+      let stagingDir = "";
+      let ownedStagingIdentity: NodeIdentity | null = null;
+      let releaseStagingResv: LockRelease | undefined;
       try {
-        await createEmptyStagingDirectory(ctx.fs, stagingDir);
+        const allocated = await createOwnedStagingDirectory({ ctx, parentDir: dirnamePosix(target), stagingToken });
+        stagingDir = allocated.stagingDir;
+        ownedStagingIdentity = allocated.stagingIdentity;
+        releaseStagingResv = allocated.releaseStagingResv;
         await ctx.git.cloneRepository({
           remoteUrl: parsed.remoteUrl,
           targetDir: stagingDir,
@@ -254,19 +315,36 @@ export async function prepareCloneDirectory(
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
           ...(input.signal !== undefined ? { signal: input.signal } : {}),
         });
-        await ctx.locks.runExclusive(pathLocks, async () => {
-          if (ctx.locks.reservations.hasConflictingReservation(target, reservationToken)) {
+        const finalizeLocks = [...new Set([...pathLocks, `path:${stagingDir}`])].sort();
+        await ctx.locks.runExclusive(finalizeLocks, async () => {
+          if (
+            ctx.locks.reservations.hasConflictingReservation(target, reservationToken) ||
+            ctx.locks.reservations.hasConflictingReservation(stagingDir, stagingToken)
+          ) {
             throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", `clone target became reserved: ${target}`);
           }
           if (!(await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity))) {
             throw new TryCoreError("ERR_SOURCE_REPLACED", `clone destination modified during clone: ${target}`);
           }
+          const stageCur = await ctx.fs.lstatEntry(stagingDir);
+          if (
+            ownedStagingIdentity === null ||
+            stageCur === null ||
+            stageCur.isSymlink ||
+            !stageCur.isDirectory ||
+            !matchesStrictIdentity(ownedStagingIdentity, normalizeNodeIdentity(stageCur))
+          ) {
+            throw new TryCoreError("ERR_SOURCE_REPLACED", `clone staging directory modified during clone: ${stagingDir}`);
+          }
           await removeEmptyPlaceholderOnly(ctx.fs, target);
           await ctx.fs.rename(stagingDir, target);
+          ownedStagingIdentity = null;
           await ctx.fs.touch(target, ctx.now());
         });
       } catch (error) {
-        await ctx.fs.removeRecursive(stagingDir).catch(() => {});
+        if (ownedStagingIdentity !== null && stagingDir.length > 0) {
+          await cleanupOwnedStagingDirectory({ ctx, stagingDir, ownedIdentity: ownedStagingIdentity, stagingToken });
+        }
         await cleanupFailedReservedDirectory({
           ctx,
           target,
@@ -276,6 +354,7 @@ export async function prepareCloneDirectory(
         });
         throw error;
       } finally {
+        releaseStagingResv?.();
         releaseReservation?.();
       }
       return { cwd: target, basename: name, warning: null };

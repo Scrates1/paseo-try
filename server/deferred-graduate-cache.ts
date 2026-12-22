@@ -1,15 +1,21 @@
 import {
+  FS_MOVE_FENCE_KEY,
+  applyManualMutationToMaps,
+  isMatchingDirectory,
   isMissingPathError,
   normalizePosix,
   serializeIntents,
+  verifyGraduatedAliasOnDisk,
 } from "../shared/try-core/index.ts";
 import type {
   CachedRealpathEntry,
+  FilesystemPort,
   KnownAgentLocation,
   KnownWorkspaceEntry,
 } from "../shared/try-core/index.ts";
 import type { SchedulerStateCore } from "./deferred-graduate-state.ts";
 import {
+  isDurableSuppressionCommittedOnDisk,
   journalRecordOverlapsPair,
   readSuppressionJournal,
   writeSuppressionJournalAtomic,
@@ -32,6 +38,75 @@ export async function ensureSuppressionJournalLoaded(st: SchedulerStateCore): Pr
   }
   if (merged.length > 0) st.durableManualSuppressions.unshift(...merged);
   st.suppressionJournalLoaded = true;
+}
+
+export async function preloadAliasesLockFree(
+  st: SchedulerStateCore,
+  suppressionLockKey: string,
+  fallbackFs?: FilesystemPort,
+): Promise<PersistedStateFile> {
+  const stored = await st.readState(st.statePath);
+  await st.suppressionLocks.runExclusive([suppressionLockKey], async () => {
+    await ensureSuppressionJournalLoaded(st);
+  });
+  if (!st.mapsRestored && !st.aliasesLoaded) {
+    for (const alias of stored.graduatedAliases) {
+      if (!st.graduatedAliases.has(alias.sourcePath)) {
+        st.graduatedAliases.set(alias.sourcePath, alias);
+      }
+    }
+    const fs = st.fs ?? fallbackFs ?? (await st.getRuntime().catch(() => null))?.fs ?? null;
+    for (const rec of st.durableManualSuppressions) {
+      const committed = fs !== null ? await isDurableSuppressionCommittedOnDisk(fs, rec) : rec.committedOnDisk;
+      if (!committed) continue;
+      if (rec.event.kind === "hard_delete" || rec.event.kind === "trash") {
+        const curInfo = fs !== null ? await fs.lstatEntry(rec.event.sourcePath) : null;
+        if (!rec.preSourceIsSymlink && isMatchingDirectory(curInfo, rec.preSourceIdentity)) continue;
+      }
+      applyManualMutationToMaps({
+        event: rec.event,
+        intents: new Map(),
+        graduatedAliases: st.graduatedAliases,
+        maxMutationSeq: rec.mutationSeq,
+        onStowIntent: () => {},
+      });
+    }
+    for (const ev of st.preReconcileManualMutations) {
+      applyManualMutationToMaps({
+        event: ev,
+        intents: new Map(),
+        graduatedAliases: st.graduatedAliases,
+        onStowIntent: () => {},
+      });
+    }
+    st.aliasesLoaded = true;
+  }
+  return stored;
+}
+
+export async function resolveGraduatedTargetForCore(
+  st: SchedulerStateCore,
+  cwd: string | null,
+): Promise<string | null> {
+  if (!st.mapsRestored && !st.aliasesLoaded) {
+    await st.ensureInitialDiskLoaded().catch(() => {});
+  }
+  const run = async (): Promise<string | null> => {
+    if ((!st.mapsRestored && !st.aliasesLoaded) || st.graduatedAliases.size === 0) return null;
+    const fs = st.fs ?? (await st.getRuntime())?.fs ?? null;
+    if (fs === null) return null;
+    const verified = await verifyGraduatedAliasOnDisk({
+      aliases: st.graduatedAliases,
+      fs,
+      cwd,
+      onPruned: () => {
+        if (st.mapsRestored) st.queuePersist();
+      },
+    });
+    return verified?.canonicalCwd ?? null;
+  };
+  if (st.fsMoveFence !== undefined) return st.fsMoveFence.runExclusive([FS_MOVE_FENCE_KEY], run);
+  return run();
 }
 
 export function reconcileLoadedMutationSeqAndScope(

@@ -144,7 +144,7 @@ function mount<P extends object>(component: (props: P) => unknown, props: P) {
   const root: Root = { dirty: false, layoutEffects: [], effects: [], postUnmountUpdates: 0 };
   const slots = new Map<string, Slot>();
   const visited = new Set<string>();
-  let nodes: Element[] = [];
+  let nodes: { el: Element; path: string }[] = [];
   function visit(child: unknown, path: string) {
     if (Array.isArray(child)) { child.forEach((v, i) => visit(v, `${path}/${(v as Element | null)?.key ?? i}`)); return; }
     if (!child || typeof child !== "object") return;
@@ -159,7 +159,7 @@ function mount<P extends object>(component: (props: P) => unknown, props: P) {
       active = undefined;
       visit(rendered, id);
     } else {
-      nodes.push(el);
+      nodes.push({ el, path });
       visit(el.props.children, `${path}/body`);
       visit(el.props.trailing, `${path}/trailing`);
     }
@@ -184,12 +184,20 @@ function mount<P extends object>(component: (props: P) => unknown, props: P) {
   render();
   return {
     render,
-    all: (type: string) => nodes.filter(n => n.type === type).map(n => n.props),
-    texts: () => nodes.filter(n => n.type === "Text").map(n => [n.props.children].flat(Infinity).filter(Boolean).join("")),
+    get postUnmountUpdates() { return root.postUnmountUpdates; },
+    all: (type: string) => nodes.filter(n => n.el.type === type).map(n => n.el.props),
+    texts: () => nodes.filter(n => n.el.type === "Text").map(n => [n.el.props.children].flat(Infinity).filter(Boolean).join("")),
     find(type: string, label?: string) {
-      const hit = nodes.find(n => n.type === type && (!label || n.props.accessibilityLabel === label || n.props.label === label));
+      const hit = nodes.find(n => n.el.type === type && (!label || n.el.props.accessibilityLabel === label || n.el.props.label === label));
       assert.ok(hit, `Missing ${type} ${label ?? ""}`);
-      return hit.props;
+      return hit.el.props;
+    },
+    findInModal(type: string, label?: string) {
+      const hit = nodes.find(
+        n => n.path.includes("/GraduateModal/") && n.el.type === type && (!label || n.el.props.accessibilityLabel === label || n.el.props.label === label),
+      );
+      assert.ok(hit, `Missing modal ${type} ${label ?? ""}`);
+      return hit.el.props;
     },
     async settle(maxTicks = 12) {
       for (let i = 0; i < maxTicks; i += 1) {
@@ -1563,8 +1571,13 @@ test("R2-08(a) & (b): GraduateModal and CatalogRow suppress stale schedule/cance
     await screen.settle();
     assert.equal(toastLog.length, 0, "R2-08(a): stale schedule rejection must NOT emit error toast on intent-c");
 
-    // Modal cancel in-flight while polling switches intent-c -> intent-d (stale resolution) and intent-d -> intent-e (stale rejection)!
-    (screen.find("Pressable", "Cancel schedule").onPress as () => void)();
+    // Modal cancel (strictly inside GraduateModal subtree!) in-flight while polling switches intent-c -> intent-d (stale resolution) and intent-d -> intent-e (stale rejection)!
+    const modalCancelC = screen.findInModal("Pressable", "Cancel schedule");
+    const rowCancelC = screen.find("Pressable", "Cancel schedule");
+    assert.notEqual(modalCancelC, rowCancelC, "F-10: must target GraduateModal's own Cancel schedule button, not background CatalogRow");
+    (modalCancelC.onPress as () => void)();
+    assert.equal(cancelDeferreds.length, 1);
+    assert.equal(cancelDeferreds[0]?.id, "intent-c");
     curIntentId = "intent-d";
     curTarget = "target-d";
     poll.firePoll();
@@ -1572,9 +1585,10 @@ test("R2-08(a) & (b): GraduateModal and CatalogRow suppress stale schedule/cance
     toastLog.length = 0;
     cancelDeferreds.shift()!.resolve({ canceled: true, sourcePath: "/local/shared-app" });
     await screen.settle();
-    assert.equal(toastLog.length, 0, "R2-08(b): stale modal cancel resolution must NOT emit toast");
+    assert.equal(toastLog.length, 0, "R2-08(b) & F-10: stale modal cancel resolution must NOT emit toast");
 
-    (screen.find("Pressable", "Cancel schedule").onPress as () => void)();
+    (screen.findInModal("Pressable", "Cancel schedule").onPress as () => void)();
+    assert.equal(cancelDeferreds[0]?.id, "intent-d");
     curIntentId = "intent-e";
     curTarget = "target-e";
     poll.firePoll();
@@ -1582,7 +1596,7 @@ test("R2-08(a) & (b): GraduateModal and CatalogRow suppress stale schedule/cance
     toastLog.length = 0;
     cancelDeferreds.shift()!.reject(new Error("[ERR_CONCURRENT_HOST_CHANGE] stale modal cancel D"));
     await screen.settle();
-    assert.equal(toastLog.length, 0, "R2-08(a): stale modal cancel rejection must NOT emit error toast");
+    assert.equal(toastLog.length, 0, "R2-08(a) & F-10: stale modal cancel rejection must NOT emit error toast");
 
     // CatalogRow cancel rejection superseded by polling intent-e -> intent-f!
     (screen.find("Modal").onOpenChange as (o: boolean) => void)(false);
@@ -1645,6 +1659,7 @@ test("R2-08(c): in-flight 1.5s polling catalog query resolving after device swit
     screen.unmount();
     resolveStaleLocalPoll(makeDeferredLocalCatalog({ status: "armed", intentId: "post-unmount" }));
     await new Promise(r => setTimeout(r, 20));
+    assert.equal(screen.postUnmountUpdates, 0, "F-10: stale polling catalog query resolving after unmount must produce 0 post-unmount state updates");
     assert.equal(toastLog.length, 0);
   } finally {
     poll.restore();
