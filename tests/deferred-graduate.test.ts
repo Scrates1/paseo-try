@@ -259,12 +259,17 @@ function tlaGuard(s: string, scope: TlaScope, allowIdle = false, stack: string[]
   return true;
 }
 
+function quantifierRequiresBody(expr: string, header: string): boolean {
+  // A universal can hold vacuously. Only simple enumerations prove a witness.
+  return expr.startsWith("\\E") || /^\s*\w+\s*\\in\s*\{\s*(?:\w+|"")(?:\s*,\s*(?:\w+|""))*\s*\}\s*$/.test(header);
+}
+
 function stutters(expr: string, scope: TlaScope): boolean {
   const s = unwrap(expr);
   if (!tlaGuard(s, scope, true)) return false;
   if (/^UNCHANGED\s+vars$/.test(s)) return true;
-  const q = /^\\[EA]\b[^:]+:([\s\S]+)$/.exec(s);
-  if (q) return stutters(q[1]!, withNames(scope, boundNames(s)));
+  const q = /^\\[EA]\b([^:]+):([\s\S]+)$/.exec(s);
+  if (q) return quantifierRequiresBody(s, q[1]!) && stutters(q[2]!, withNames(scope, boundNames(s)));
   const or = splitTopLevelTlaOps(s, "\\/");
   if (or.length > 1) return or.every(part => stutters(part, scope));
   const and = splitTopLevelTlaOps(s, "/\\");
@@ -330,19 +335,24 @@ function splitTopLevelTlaOps(expr: string, token: "\\/" | "/\\" | ","): string[]
   return parts;
 }
 
-function collectTlaNextBranchActions(expr: string, scope: TlaScope): string[] {
+function collectTlaNextBranchActions(expr: string, scope: TlaScope, canSkipStutter = true): string[] {
   const s = unwrap(unwrap(expr).replace(/^(?:\\\/|\/\\)/, ""));
   const diagnostic = "Unnamed state-changing Next branch " + s;
   const q = /^\\[EA]\b([^:]+):([\s\S]+)$/.exec(s);
   if (q) {
     const domain = /\\in\b([\s\S]*)/.exec(q[1]!)?.[1];
     assert.ok(!domain || tlaGuard(domain, scope), diagnostic);
-    return collectTlaNextBranchActions(q[2]!, withNames(scope, boundNames(s)));
+    return collectTlaNextBranchActions(
+      q[2]!, withNames(scope, boundNames(s)), canSkipStutter && quantifierRequiresBody(s, q[1]!),
+    );
+  }
+  const or = splitTopLevelTlaOps(s, "\\/");
+  if (or.length > 1) return or.flatMap(part => collectTlaNextBranchActions(part, scope, canSkipStutter));
+  if (stutters(s, scope)) {
+    assert.ok(canSkipStutter, diagnostic);
+    return [];
   }
   const collect = (part: string) => collectTlaNextBranchActions(part, scope);
-  const or = splitTopLevelTlaOps(s, "\\/");
-  if (or.length > 1) return or.flatMap(collect);
-  if (stutters(s, scope)) return [];
   const ite = conditional(s);
   if (ite) {
     assert.ok(tlaGuard(ite[0]!, scope), diagnostic);
@@ -2204,6 +2214,7 @@ describe("LB-03 spec_guard.py recursive stuttering & manifest schema validation"
 });
 
 const sampleNext = String.raw`---- MODULE Sample ----
+CONSTANT Keys
 VARIABLES gen, done
 vars == <<gen, done>>
 Guard(k) == k = gen
@@ -2212,6 +2223,10 @@ Step(k) == gen' = k
 ExtraTransition == done' = TRUE
 Hold(k) == Guard(k) /\ UNCHANGED vars
 Idle == Hold(gen)
+Vacuous == \A k \in {} : UNCHANGED vars
+MaybeIdle == \A k \in Keys : Hold(k)
+AlwaysIdle == \A k \in {gen} : Hold(k)
+ExistsIdle == \E k \in Keys : UNCHANGED vars
 Next ==
   \/ Step(gen)
 `;
@@ -2231,8 +2246,13 @@ const guardedCases = [
   String.raw`  \/ (Ready) /\ (IF Ready THEN IF Guard(gen) THEN ExtraTransition ELSE Hold(gen) ELSE Step(gen))`,
   String.raw`  \/ \E k \in {gen} : Guard(k) /\ (ExtraTransition \/ Hold(k))`,
   String.raw`  \/ \A k \in {gen} : Guard(k) /\ ExtraTransition`,
+  String.raw`  \/ \A k \in Keys : ExtraTransition`,
 ];
 const anonymousCases = [
+  String.raw`  \/ \A k \in {} : UNCHANGED vars`,
+  String.raw`  \/ \A k \in Keys : Hold(k)`,
+  String.raw`  \/ \A k \in {} : UNCHANGED vars
+  \/ ExtraTransition`,
   String.raw`  \/ \E k \in {gen \in {done'}} : Step(k)`,
   String.raw`  \/ UNCHANGED
        <<gen>> /\ done' = TRUE`,
@@ -2263,6 +2283,13 @@ for (const lang of ["Python", "TypeScript"]) {
       return result;
     };
     for (const branch of guardedCases) assert.deepEqual(await parse(branch), ["ExtraTransition", "Step"], branch);
+    for (const name of ["Vacuous", "MaybeIdle"]) {
+      assert.deepEqual(await parse(String.raw`  \/ ${name}`), [name, "Step"].sort());
+    }
+    assert.deepEqual(await parse(String.raw`  \/ AlwaysIdle
+  \/ ExistsIdle
+  \/ \A k \in {gen, done} : UNCHANGED vars
+  \/ \E k \in {} : Hold(k)`), ["Step"]);
     for (const branch of anonymousCases) await assert.rejects(parse(branch), /unrecognized|unnamed/i, branch);
   }));
 }

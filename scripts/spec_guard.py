@@ -489,6 +489,14 @@ def _unwrap_outer_parens(expr: str) -> str:
     return s
 
 
+def _quantifier_requires_body(expr: str, header: str) -> bool:
+    # A universal over an empty set is true even when vars change. Prove
+    # nonemptiness only for a single binding over a simple enumeration.
+    return expr.startswith("\\E") or re.fullmatch(
+        r'\s*\w+\s*\\in\s*\{\s*(?:\w+|"")(?:\s*,\s*(?:\w+|""))*\s*\}\s*', header
+    ) is not None
+
+
 def _guarantees_unconditional_unchanged_vars(
     expr: str,
     ops: Dict[str, TlaOperatorDef],
@@ -502,6 +510,8 @@ def _guarantees_unconditional_unchanged_vars(
         return True
     m_quant = re.match(r"^\\[EA]\b([^:]+):([\s\S]+)$", s)
     if m_quant is not None:
+        if not _quantifier_requires_body(s, m_quant.group(1)):
+            return False
         q_vars = _extract_quantifier_bound_vars(s)
         return _guarantees_unconditional_unchanged_vars(m_quant.group(2), ops, allowed_symbols | q_vars, stack)
     or_parts = _split_top_level_boolean_ops(s, "\\/")
@@ -631,6 +641,7 @@ def _collect_next_disjunct_actions(
     expr: str,
     ops: Dict[str, TlaOperatorDef],
     allowed_symbols: Set[str],
+    can_skip_stutter: bool = True,
 ) -> Set[str]:
     s = _unwrap_outer_parens(expr)
     if s.startswith(("\\/", "/\\")):
@@ -643,14 +654,19 @@ def _collect_next_disjunct_actions(
         domain = re.split(r"\\in\b", m_quant.group(1), maxsplit=1)
         if len(domain) > 1 and not _is_readonly_state_predicate(domain[1], ops, allowed_symbols, set()):
             raise SpecGuardError(f"unrecognized or unnamed Next domain: {s}")
-        return _collect_next_disjunct_actions(m_quant.group(2), ops, allowed_symbols | q_vars)
+        return _collect_next_disjunct_actions(
+            m_quant.group(2), ops, allowed_symbols | q_vars,
+            can_skip_stutter and _quantifier_requires_body(s, m_quant.group(1)),
+        )
     or_parts = _split_top_level_boolean_ops(s, "\\/")
     if len(or_parts) > 1:
         out: Set[str] = set()
         for part in or_parts:
-            out |= _collect_next_disjunct_actions(part, ops, allowed_symbols)
+            out |= _collect_next_disjunct_actions(part, ops, allowed_symbols, can_skip_stutter)
         return out
     if _guarantees_unconditional_unchanged_vars(s, ops, allowed_symbols, set()):
+        if not can_skip_stutter:
+            raise SpecGuardError(f"unnamed Next branch with possibly empty universal domain: {s}")
         return set()
     ite = _parse_top_level_if_then_else(s)
     if ite is not None:
