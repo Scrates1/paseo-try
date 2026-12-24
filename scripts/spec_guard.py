@@ -200,8 +200,43 @@ class TlaOperatorDef:
 
 
 def strip_tla_comments(text: str) -> str:
-    no_block = re.sub(r"\(\*[\s\S]*?\*\)", "", text)
-    return re.sub(r"\\\*[^\n]*", "", no_block)
+    out: List[str] = []
+    depth = i = 0
+    quoted = line = False
+    while i < len(text):
+        ch = text[i]
+        pair = text[i:i+2]
+        i += 1
+        if line:
+            if ch in "\r\n":
+                line = False
+                out.append(ch)
+        elif quoted:
+            out.append(ch)
+            if ch == "\\" and i < len(text):
+                out.append(text[i])
+                i += 1
+            elif ch == '"':
+                quoted = False
+        elif pair == "(*":
+            depth += 1
+            out.append(" ")
+            i += 1
+        elif depth:
+            if pair == "*)":
+                depth -= 1
+                i += 1
+            elif ch in "\r\n":
+                out.append(ch)
+        elif pair == "\\*":
+            line = True
+            i += 1
+        else:
+            quoted = ch == '"'
+            out.append(ch)
+    if depth or quoted:
+        raise SpecGuardError("unterminated TLA+ comment or string")
+    return "".join(out)
 
 
 def strip_tla_string_literals(text: str) -> str:
@@ -340,7 +375,7 @@ def _extract_quantifier_bound_vars(expr: str) -> Set[str]:
 
 
 def _has_forbidden_action_syntax(expr: str) -> bool:
-    if re.search(r"\b[A-Za-z_][A-Za-z0-9_]*[ \t]*'", expr) is not None:
+    if "'" in expr:
         return True
     if re.search(r"\b(?:IF|THEN|ELSE|CASE|OTHER|CHOOSE)\b", expr) is not None:
         return True
@@ -470,7 +505,7 @@ def _guarantees_unconditional_unchanged_vars(
         return False
     if re.fullmatch(r"UNCHANGED[ \t]+vars", s):
         return True
-    m_quant = re.match(r"^\\E\b([^:]+):([\s\S]+)$", s)
+    m_quant = re.match(r"^\\[EA]\b([^:]+):([\s\S]+)$", s)
     if m_quant is not None:
         q_vars = _extract_quantifier_bound_vars(s)
         return _guarantees_unconditional_unchanged_vars(m_quant.group(2), ops, allowed_symbols | q_vars, stack)
@@ -522,7 +557,7 @@ def _is_readonly_state_predicate(
     allowed_symbols: Set[str],
     stack: Set[str],
 ) -> bool:
-    if re.search(r"\b[A-Za-z_][A-Za-z0-9_]*[ \t]*'", expr) is not None:
+    if "'" in expr:
         return False
     if re.search(r"\bUNCHANGED\b", expr) is not None:
         return False
@@ -603,11 +638,16 @@ def _collect_next_disjunct_actions(
     allowed_symbols: Set[str],
 ) -> Set[str]:
     s = _unwrap_outer_parens(expr)
+    if s.startswith(("\\/", "/\\")):
+        s = _unwrap_outer_parens(s[2:])
     if not s:
-        return set()
-    m_quant = re.match(r"^\\E\b([^:]+):([\s\S]+)$", s)
+        raise SpecGuardError("unrecognized empty Next branch")
+    m_quant = re.match(r"^\\[EA]\b([^:]+):([\s\S]+)$", s)
     if m_quant is not None:
         q_vars = _extract_quantifier_bound_vars(s)
+        domain = re.split(r"\\in\b", m_quant.group(1), maxsplit=1)
+        if len(domain) > 1 and not _is_readonly_state_predicate(domain[1], ops, allowed_symbols, set()):
+            raise SpecGuardError(f"unrecognized or unnamed Next domain: {s}")
         return _collect_next_disjunct_actions(m_quant.group(2), ops, allowed_symbols | q_vars)
     or_parts = _split_top_level_boolean_ops(s, "\\/")
     if len(or_parts) > 1:
@@ -619,7 +659,9 @@ def _collect_next_disjunct_actions(
         return set()
     ite = _parse_top_level_if_then_else(s)
     if ite is not None:
-        _cond, then_expr, else_expr = ite
+        cond, then_expr, else_expr = ite
+        if not _is_readonly_state_predicate(cond, ops, allowed_symbols, set()):
+            raise SpecGuardError(f"unrecognized or unnamed Next condition: {s}")
         out_ite = _collect_next_disjunct_actions(then_expr, ops, allowed_symbols) | _collect_next_disjunct_actions(
             else_expr, ops, allowed_symbols
         )
@@ -653,7 +695,8 @@ def _collect_next_disjunct_actions(
         callee, args = calls[0]
         op = ops.get(callee)
         if op is not None and len(args) == len(op.params) and callee != "vars" and s.startswith(callee):
-            return {callee}
+            if not any("'" in arg for arg in args):
+                return {callee}
     raise SpecGuardError(f"unrecognized or unnamed state-changing Next branch: {s}")
 
 

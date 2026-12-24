@@ -78,9 +78,10 @@ export async function preloadAliasesLockFree(
     await ensureSuppressionJournalLoaded(st);
   });
   if (!st.mapsRestored && !st.aliasesLoaded) {
+    const staged = new Map(st.graduatedAliases);
     for (const alias of stored.graduatedAliases) {
-      if (!st.graduatedAliases.has(alias.sourcePath)) {
-        st.graduatedAliases.set(alias.sourcePath, alias);
+      if (!staged.has(alias.sourcePath)) {
+        staged.set(alias.sourcePath, alias);
       }
     }
     const fs = st.fs ?? fallbackFs ?? (await st.getRuntime().catch(() => null))?.fs ?? null;
@@ -96,7 +97,7 @@ export async function preloadAliasesLockFree(
       applyManualMutationToMaps({
         event: rec.event,
         intents: new Map(),
-        graduatedAliases: st.graduatedAliases,
+        graduatedAliases: staged,
         maxMutationSeq: effectiveSeq,
         onStowIntent: () => {},
       });
@@ -105,10 +106,11 @@ export async function preloadAliasesLockFree(
       applyManualMutationToMaps({
         event: ev,
         intents: new Map(),
-        graduatedAliases: st.graduatedAliases,
+        graduatedAliases: staged,
         onStowIntent: () => {},
       });
     }
+    st.publishAliases(staged);
     st.aliasesLoaded = true;
   }
   return stored;

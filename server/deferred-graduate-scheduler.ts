@@ -382,12 +382,12 @@ export class DeferredGraduateScheduler {
     const targetPath = normalizeDeferredPath(alias.targetPath);
     if (sourcePath === null || targetPath === null) return;
     const graduatedAtMs = this.#st.now();
-    if (this.#st.aliasesLoaded && !this.#st.mapsRestored) {
+    if (this.#st.aliasesLoaded && !this.#st.mapsRestored && !this.#st.replayingPreReconcile) {
       this.#st.graduatedAliases.set(sourcePath, { sourcePath, targetPath, graduatedAtMs });
     }
     this.#st.runOrBufferMapMutation(() => {
       const mutationSeq = this.#st.nextMutationSeq();
-      this.#st.graduatedAliases.set(sourcePath, { sourcePath, targetPath, graduatedAtMs, mutationSeq });
+      (this.#st.replayAliases ?? this.#st.graduatedAliases).set(sourcePath, { sourcePath, targetPath, graduatedAtMs, mutationSeq });
       this.#st.emit("alias_published", { sourcePath, targetPath });
       this.#st.queuePersist();
     });
@@ -419,7 +419,7 @@ export class DeferredGraduateScheduler {
       const changed = applyManualMutationToMaps({
         event,
         intents: this.#st.intents,
-        graduatedAliases: this.#st.graduatedAliases,
+        graduatedAliases: this.#st.replayAliases ?? this.#st.graduatedAliases,
         pendingRecoveryOpens: this.#st.pendingRecoveryOpens,
         maxMutationSeq,
         onStowIntent: (intent) => this.#pauseIntent(intent, "ERR_STOWED", "project was manually stowed"),

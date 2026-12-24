@@ -17,6 +17,7 @@ import type {
   ArchivedAgentLineageRecord,
   ArchivedLineageSnapshot,
   FilesystemPort,
+  DirectoryPin,
   GitLayoutInspection,
   GitPort,
   HostProjectRecord,
@@ -322,6 +323,16 @@ export class MemoryFs implements FilesystemPort {
     return { path: p, maxMtimeMs: max, complete: true, probedCount: probed };
   }
 
+  async mkdirExclusive(targetPath: string, pin?: (value: DirectoryPin) => void): Promise<boolean> {
+    const path = this.#lpath(targetPath);
+    if (this.nodes.has(path)) return false;
+    const created = this.mkdir(path);
+    const node = this.nodes.get(path);
+    pin?.({ matches: () => node !== undefined && this.nodes.get(path) === node, close: () => undefined });
+    await created;
+    return true;
+  }
+
   async mkdir(targetPath: string): Promise<void> {
     this.#record(`mkdir ${targetPath}`);
     const p = normalizePosix(targetPath);
@@ -388,6 +399,10 @@ export class MemoryFs implements FilesystemPort {
   }
 
   async unlink(targetPath: string): Promise<void> {
+    this.unlinkSync(targetPath);
+  }
+
+  unlinkSync(targetPath: string): void {
     this.#record(`unlink ${targetPath}`);
     const p = this.#lpath(targetPath);
     const node = this.nodes.get(p);

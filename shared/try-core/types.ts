@@ -223,6 +223,11 @@ export interface GitLayoutInspection {
 // Ports
 // ---------------------------------------------------------------------------
 
+export interface DirectoryPin {
+  matches(): boolean;
+  close(): void;
+}
+
 export interface FilesystemPort {
   /** `stat`-based existence (follows symlinks; dangling symlink => `false`). */
   exists(targetPath: string): Promise<boolean>;
@@ -237,13 +242,14 @@ export interface FilesystemPort {
   /** Recursive mkdir (`mkdir -p`). */
   mkdir(targetPath: string): Promise<void>;
   /** Atomic exclusive directory creation (`mkdir` without recursive); returns `false` on EEXIST. */
-  mkdirExclusive?(targetPath: string): Promise<boolean>;
+  mkdirExclusive?(targetPath: string, pin?: (value: DirectoryPin) => void): Promise<boolean>;
   /** Sets atime/mtime (defaults to now). */
   touch(targetPath: string, timeMs?: number): Promise<void>;
   rename(oldPath: string, newPath: string): Promise<void>;
   symlink(targetPath: string, linkPath: string): Promise<void>;
   /** Removes a single non-directory entry (used for symlink aliases only). */
   unlink(targetPath: string): Promise<void>;
+  unlinkSync?(targetPath: string): void;
   moveToTrash(targetPath: string, trashRoot: string): Promise<{ readonly trashedTo: string }>;
   removeRecursive(targetPath: string): Promise<void>;
   /** Removes a single directory ONLY when it is completely empty (throws ENOTEMPTY otherwise). */

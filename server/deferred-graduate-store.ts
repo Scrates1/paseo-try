@@ -89,6 +89,8 @@ export interface PersistedKnownAgentLocationInfo {
 }
 
 export interface PersistedStateFile extends PersistedLineageState {
+  /** A prepared row can never execute. A successful promotion removes this marker. */
+  readonly preparedReplacementId?: string;
   readonly version: 1;
   readonly mutationSeq?: number;
   readonly liftedSuppressionSeqById?: Readonly<Record<string, number>>;
@@ -280,7 +282,8 @@ export async function readStateFile(filePath: string): Promise<PersistedStateFil
     version: 1,
     mutationSeq,
     liftedSuppressionSeqById: decodeNonNegativeIntMap(raw.liftedSuppressionSeqById),
-    intents: raw.intents as readonly PersistedDeferredIntent[],
+    intents: raw.intents.filter(i => typeof raw.preparedReplacementId !== "string" ||
+      !isPlainObject(i) || i.id !== raw.preparedReplacementId) as readonly PersistedDeferredIntent[],
     pendingRecoveryOpens: raw.pendingRecoveryOpens as readonly PendingRecoveryOpen[],
     graduatedAliases: raw.graduatedAliases as readonly PersistedGraduatedAlias[],
     verifiedLineageEdges: decodeStringMap(raw.verifiedLineageEdges),
@@ -300,12 +303,38 @@ export async function readStateFile(filePath: string): Promise<PersistedStateFil
   };
 }
 
+// Only the atomic file adapter may turn a paused envelope into a publishable
+// sibling. A redirected or copying store can only persist the inert envelope.
+interface ReplacementWrite {
+  readonly path: string;
+  readonly contents: PersistedStateFile;
+  written: boolean;
+}
+const replacementWrites = new WeakMap<PersistedStateFile, ReplacementWrite>();
+
+export async function writeReplacementFile(
+  writer: NonNullable<DeferredGraduateSchedulerOptions["writeState"]>,
+  envelope: PersistedStateFile,
+  request: ReplacementWrite,
+): Promise<void> {
+  replacementWrites.set(envelope, request);
+  try {
+    await writer(request.path, envelope);
+    if (!request.written) throw new Error("replacement requires atomic file publication");
+  } finally {
+    replacementWrites.delete(envelope);
+  }
+}
+
 export async function writeStateFileAtomic(filePath: string, data: PersistedStateFile): Promise<void> {
+  const request = replacementWrites.get(data);
+  if (request && (request.path !== filePath || request.written)) throw new Error("redirected replacement write");
   await mkdir(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${randomUUID()}.tmp`;
-  await writeFile(tmpPath, JSON.stringify(data, null, 2), "utf8");
   try {
+    await writeFile(tmpPath, JSON.stringify(request?.contents ?? data, null, 2), "utf8");
     await rename(tmpPath, filePath);
+    if (request) request.written = true;
   } catch (error) {
     try {
       await unlink(tmpPath);

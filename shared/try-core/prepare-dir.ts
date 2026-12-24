@@ -19,8 +19,8 @@ import {
 import { parseRemote } from "./intent-parser.ts";
 import { matchesStrictIdentity, normalizeNodeIdentity, type NodeIdentity } from "./deferred-graduate.ts";
 import { formatDatePrefix, resolveUniqueNameAsync, slugify, stripDatePrefix } from "./naming.ts";
-import { basenamePosix, dirnamePosix, joinPosix, normalizePosix } from "./posix-path.ts";
-import type { FilesystemPort, GitPort } from "./types.ts";
+import { basenamePosix, joinPosix, normalizePosix } from "./posix-path.ts";
+import type { DirectoryPin, FilesystemPort, GitPort } from "./types.ts";
 
 export interface PreparedDirectoryResult {
   readonly cwd: string;
@@ -63,82 +63,69 @@ interface OwnedStagingBox {
   readonly stagingBox: string;
   readonly sentinelDir: string;
   readonly stagingRepoDir: string;
-  readonly ownedBoxIdentity: NodeIdentity;
-  readonly ownedSentinelIdentity: NodeIdentity;
-  readonly releaseStagingResv: LockRelease;
+  readonly paths: readonly string[];
+  readonly pins: DirectoryPin[];
+  readonly release: LockRelease;
 }
 
-async function isOwnedStagingBoxVerified(fs: FilesystemPort, box: OwnedStagingBox): Promise<boolean> {
-  const boxCur = await fs.lstatEntry(box.stagingBox).catch(() => null);
-  if (boxCur === null || boxCur.isSymlink || !boxCur.isDirectory) return false;
-  if (!matchesStrictIdentity(box.ownedBoxIdentity, normalizeNodeIdentity(boxCur))) return false;
-  const sentCur = await fs.lstatEntry(box.sentinelDir).catch(() => null);
-  if (sentCur === null || sentCur.isSymlink || !sentCur.isDirectory) return false;
-  return matchesStrictIdentity(box.ownedSentinelIdentity, normalizeNodeIdentity(sentCur));
+function requirePins(box: OwnedStagingBox, count: number): void {
+  try {
+    if (box.pins.length >= count && box.pins.slice(0, count).every(pin => pin.matches())) return;
+  } catch (error) {
+    void error;
+  }
+  throw new TryCoreError("ERR_SOURCE_REPLACED", `clone staging directory changed: ${box.stagingBox}`);
 }
 
-async function initStagingBoxChildren(fs: FilesystemPort, stagingBox: string): Promise<{
-  readonly sentinelDir: string;
-  readonly stagingRepoDir: string;
-  readonly ownedSentinelIdentity: NodeIdentity;
-} | null> {
-  const sentinelDir = joinPosix(stagingBox, `.owner-${nextPrepareHex()}${nextPrepareHex()}`);
-  const stagingRepoDir = joinPosix(stagingBox, "repo");
-  await createEmptyStagingDirectory(fs, sentinelDir);
-  await createEmptyStagingDirectory(fs, stagingRepoDir);
-  const sentInfo = await fs.lstatEntry(sentinelDir);
-  const repoInfo = await fs.lstatEntry(stagingRepoDir);
-  if (!sentInfo || sentInfo.isSymlink || !sentInfo.isDirectory) return null;
-  if (!repoInfo || repoInfo.isSymlink || !repoInfo.isDirectory) return null;
-  return { sentinelDir, stagingRepoDir, ownedSentinelIdentity: normalizeNodeIdentity(sentInfo) };
+async function initializeStaging(fs: FilesystemPort, box: OwnedStagingBox): Promise<void> {
+  if (!fs.mkdirExclusive || !fs.rmdirEmpty) {
+    throw new TryCoreError("ERR_SOURCE_REPLACED", "exclusive clone staging unavailable");
+  }
+  const dirs = [box.stagingBox, box.sentinelDir, box.stagingRepoDir];
+  for (const [index, path] of dirs.entries()) {
+    if (!await fs.mkdirExclusive(path, pin => box.pins.push(pin))) {
+      throw new TryCoreError("ERR_TARGET_EXISTS", `clone staging directory already exists: ${path}`);
+    }
+    requirePins(box, index + 1);
+  }
+  const entries = await fs.listEntries(box.stagingRepoDir);
+  if (entries.length) throw new TryCoreError("ERR_SOURCE_REPLACED", "clone destination not empty");
+  requirePins(box, 3);
 }
 
 async function createOwnedStagingDirectory(params: {
   readonly ctx: PrepareContext;
-  readonly parentDir: string;
+  readonly realTriesRoot: string;
   readonly stagingToken: string;
 }): Promise<OwnedStagingBox> {
-  const { ctx, parentDir, stagingToken } = params;
+  const { ctx, realTriesRoot, stagingToken } = params;
   for (let i = 0; i < 16; i += 1) {
-    const cand = joinPosix(parentDir, `.paseo-try-clone-${nextPrepareHex()}`);
-    if (ctx.locks.reservations.hasConflictingReservation(cand, stagingToken)) continue;
-    if (await ctx.fs.lexists(cand)) continue;
-    const allocated = await ctx.locks.runExclusive([`path:${cand}`], async () => {
-      if (ctx.locks.reservations.hasConflictingReservation(cand, stagingToken)) return null;
-      if (await ctx.fs.lexists(cand)) return null;
-      const releaseStagingResv = ctx.locks.reservations.tryReserve([cand], stagingToken);
-      if (releaseStagingResv === null) return null;
-      let boxIdentity: NodeIdentity | null = null;
-      try {
-        await createEmptyStagingDirectory(ctx.fs, cand);
-        const info = await ctx.fs.lstatEntry(cand);
-        if (info === null || info.isSymlink || !info.isDirectory) {
-          releaseStagingResv();
-          return null;
-        }
-        boxIdentity = normalizeNodeIdentity(info);
-        const children = await initStagingBoxChildren(ctx.fs, cand);
-        if (children === null) {
-          await ctx.fs.removeRecursive(cand).catch(() => {});
-          releaseStagingResv();
-          return null;
-        }
-        return {
-          stagingBox: cand,
-          sentinelDir: children.sentinelDir,
-          stagingRepoDir: children.stagingRepoDir,
-          ownedBoxIdentity: boxIdentity,
-          ownedSentinelIdentity: children.ownedSentinelIdentity,
-          releaseStagingResv,
-        };
-      } catch (err) {
-        if (boxIdentity !== null) {
-          const cur = await ctx.fs.lstatEntry(cand).catch(() => null);
-          if (cur && !cur.isSymlink && cur.isDirectory && matchesStrictIdentity(boxIdentity, normalizeNodeIdentity(cur))) {
-            await ctx.fs.removeRecursive(cand).catch(() => {});
+    const name = `.paseo-try-clone-${nextPrepareHex()}`;
+    const stagingBox = joinPosix(realTriesRoot, name);
+    const paths = [...new Set([stagingBox, joinPosix(ctx.triesRoot, name)])];
+    const allocated = await ctx.locks.runExclusive(paths.map(p => `path:${p}`), async () => {
+      if (await ctx.fs.lexists(stagingBox)) return null;
+      if (paths.some(p => ctx.locks.reservations.hasConflictingReservation(p, stagingToken))) return null;
+      const release = ctx.locks.reservations.tryReserve(paths, stagingToken);
+      if (!release) return null;
+      const pins: DirectoryPin[] = [];
+      const box = {
+        stagingBox, paths, pins,
+        sentinelDir: joinPosix(stagingBox, `.owner-${nextPrepareHex()}${nextPrepareHex()}`),
+        stagingRepoDir: joinPosix(stagingBox, "repo"),
+        release: () => {
+          for (const pin of pins) {
+            try { pin.close(); } catch (error) { void error; }
           }
-        }
-        releaseStagingResv();
+          release();
+        },
+      };
+      try {
+        await initializeStaging(ctx.fs, box);
+        return box;
+      } catch (err) {
+        // Partial initialization grants no authority over any pre-existing children.
+        box.release();
         throw err;
       }
     });
@@ -147,30 +134,25 @@ async function createOwnedStagingDirectory(params: {
   throw new TryCoreError("ERR_NAME_EXHAUSTED", "Could not allocate exclusive clone staging directory");
 }
 
-async function cleanupOwnedStagingDirectory(params: {
-  readonly ctx: PrepareContext;
-  readonly box: OwnedStagingBox;
-  readonly stagingToken: string;
-}): Promise<void> {
-  const { ctx, box, stagingToken } = params;
-  await ctx.locks
-    .runExclusive([`path:${box.stagingBox}`], async () => {
-      if (ctx.locks.reservations.hasConflictingReservation(box.stagingBox, stagingToken)) return;
-      if (await isOwnedStagingBoxVerified(ctx.fs, box)) {
-        await ctx.fs.removeRecursive(box.stagingBox).catch(() => {});
-      }
-    })
-    .catch(() => {});
-}
-
-async function createEmptyStagingDirectory(fs: FilesystemPort, stagingDir: string): Promise<void> {
-  if (fs.mkdirExclusive) {
-    if (!(await fs.mkdirExclusive(stagingDir))) {
-      throw new TryCoreError("ERR_TARGET_EXISTS", `clone staging directory already exists: ${stagingDir}`);
+async function cleanupOwnedStagingDirectory(fs: FilesystemPort, box: OwnedStagingBox, published: boolean): Promise<void> {
+  if (!fs.rmdirEmpty) return;
+  if (!published) {
+    requirePins(box, 3);
+    try {
+      await fs.rmdirEmpty(box.stagingRepoDir);
+    } catch (error) {
+      // Preserve populated checkouts (including unknown files) under a private sibling.
+      if (!(error instanceof Error && "code" in error && error.code === "ENOTEMPTY")) return;
+      const residue = joinPosix(box.stagingBox, `.incomplete-${nextPrepareHex()}`);
+      if (await fs.lexists(residue)) return;
+      requirePins(box, 3);
+      await fs.rename(box.stagingRepoDir, residue);
     }
-    return;
   }
-  await fs.mkdir(stagingDir);
+  requirePins(box, 2);
+  await fs.rmdirEmpty(box.sentinelDir);
+  requirePins(box, 1);
+  await fs.rmdirEmpty(box.stagingBox);
 }
 
 async function removeEmptyPlaceholderOnly(fs: FilesystemPort, target: string): Promise<void> {
@@ -191,7 +173,7 @@ export async function createUniqueDirectoryExclusive(
   ctx: PrepareContext,
   desired: string,
   label: string,
-  options?: { readonly signal?: AbortSignal; readonly holdReservation?: boolean },
+  options?: { readonly signal?: AbortSignal; readonly holdReservation?: boolean; readonly pin?: (value: DirectoryPin) => void },
 ): Promise<{
   readonly name: string;
   readonly target: string;
@@ -240,7 +222,7 @@ export async function createUniqueDirectoryExclusive(
         if (await ctx.fs.lexists(target)) return null;
         if (canonicalTarget !== target && (await ctx.fs.lexists(canonicalTarget))) return null;
         if (ctx.fs.mkdirExclusive) {
-          if (!(await ctx.fs.mkdirExclusive(target))) return null;
+          if (!(await ctx.fs.mkdirExclusive(target, options?.pin))) return null;
         } else {
           await ctx.fs.mkdir(target);
         }
@@ -250,6 +232,7 @@ export async function createUniqueDirectoryExclusive(
         const token = `prepare:${canonicalTarget}:${nextPrepareHex()}`;
         const release = ctx.locks.reservations.tryReserve([target, canonicalTarget], token);
         if (release === null) {
+          if (options?.pin) throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "clone reservation lost");
           await removeEmptyPlaceholderOnly(ctx.fs, target).catch(() => {});
           return null;
         }
@@ -280,12 +263,13 @@ async function cleanupFailedReservedDirectory(params: {
   readonly pathLocks: readonly string[];
   readonly reservedIdentity: NodeIdentity;
   readonly ownToken?: string;
+  readonly pin?: DirectoryPin;
 }): Promise<void> {
   const { ctx, target, pathLocks, reservedIdentity, ownToken } = params;
   await ctx.locks
     .runExclusive(pathLocks, async () => {
       if (ctx.locks.reservations.hasConflictingReservation(target, ownToken)) return;
-      if (await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity)) {
+      if (await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity) && params.pin?.matches()) {
         await removeEmptyPlaceholderOnly(ctx.fs, target).catch(() => {});
       }
     })
@@ -319,6 +303,22 @@ export async function prepareNewTryDirectory(
   );
 }
 
+async function reserveClonePlaceholder(ctx: PrepareContext, desired: string, signal?: AbortSignal) {
+  if (!ctx.fs.mkdirExclusive || !ctx.fs.rmdirEmpty || !ctx.fs.realpathSync) {
+    throw new TryCoreError("ERR_SOURCE_REPLACED", "exclusive clone staging unavailable");
+  }
+  let pin: DirectoryPin | undefined;
+  try {
+    const reserved = await createUniqueDirectoryExclusive(ctx, desired, "clone target", {
+      signal, holdReservation: true, pin: value => { pin = value; },
+    });
+    return { ...reserved, pin };
+  } catch (error) {
+    pin?.close();
+    throw error;
+  }
+}
+
 /** Validates remote input, reserves target under path lock, and clones outside path/move fences. */
 export async function prepareCloneDirectory(
   ctx: PrepareContext,
@@ -343,18 +343,15 @@ export async function prepareCloneDirectory(
   return ctx.locks.runExclusive(
     [`create:${ctx.triesRoot}`],
     async () => {
-      const { name, target, pathLocks, reservedIdentity, reservationToken, releaseReservation } =
-        await createUniqueDirectoryExclusive(ctx, desired, "clone target", {
-          ...(input.signal !== undefined ? { signal: input.signal } : {}),
-          holdReservation: true,
-        });
+      const { name, target, realTriesRoot, pathLocks, reservedIdentity, reservationToken, releaseReservation, pin } =
+        await reserveClonePlaceholder(ctx, desired, input.signal);
       const stagingToken = reservationToken ?? `prepare-stage:${target}:${nextPrepareHex()}`;
       let ownedBox: OwnedStagingBox | null = null;
-      let releaseStagingResv: LockRelease | undefined;
+      let published = false;
       try {
-        const allocated = await createOwnedStagingDirectory({ ctx, parentDir: dirnamePosix(target), stagingToken });
+        const allocated = await createOwnedStagingDirectory({ ctx, realTriesRoot, stagingToken });
         ownedBox = allocated;
-        releaseStagingResv = allocated.releaseStagingResv;
+        requirePins(allocated, 3);
         await ctx.git.cloneRepository({
           remoteUrl: parsed.remoteUrl,
           targetDir: allocated.stagingRepoDir,
@@ -362,7 +359,7 @@ export async function prepareCloneDirectory(
           ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
           ...(input.signal !== undefined ? { signal: input.signal } : {}),
         });
-        const finalizeLocks = [...new Set([...pathLocks, `path:${allocated.stagingBox}`])].sort();
+        const finalizeLocks = [...new Set([...pathLocks, ...allocated.paths.map(p => `path:${p}`)])].sort();
         await ctx.locks.runExclusive(finalizeLocks, async () => {
           if (
             ctx.locks.reservations.hasConflictingReservation(target, reservationToken) ||
@@ -370,42 +367,36 @@ export async function prepareCloneDirectory(
           ) {
             throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", `clone target became reserved: ${target}`);
           }
-          if (!(await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity))) {
+          if (!(await isOwnedEmptyDirectory(ctx.fs, target, reservedIdentity)) || !pin?.matches()) {
             throw new TryCoreError("ERR_SOURCE_REPLACED", `clone destination modified during clone: ${target}`);
           }
-          const repoCur = await ctx.fs.lstatEntry(allocated.stagingRepoDir).catch(() => null);
-          if (
-            ownedBox === null ||
-            !(await isOwnedStagingBoxVerified(ctx.fs, ownedBox)) ||
-            repoCur === null ||
-            repoCur.isSymlink ||
-            !repoCur.isDirectory
-          ) {
-            throw new TryCoreError("ERR_SOURCE_REPLACED", `clone staging directory modified during clone: ${allocated.stagingBox}`);
-          }
+          requirePins(allocated, 3);
           await removeEmptyPlaceholderOnly(ctx.fs, target);
-          await ctx.fs.rename(allocated.stagingRepoDir, target);
-          if (await isOwnedStagingBoxVerified(ctx.fs, ownedBox)) {
-            await ctx.fs.removeRecursive(ownedBox.stagingBox).catch(() => {});
+          if (await ctx.fs.lexists(target)) throw new TryCoreError("ERR_TARGET_EXISTS", "clone target occupied");
+          if (ctx.fs.realpathSync?.(ctx.triesRoot) !== realTriesRoot) {
+            throw new TryCoreError("ERR_SOURCE_REPLACED", "clone root changed");
           }
-          ownedBox = null;
+          requirePins(allocated, 3);
+          await ctx.fs.rename(allocated.stagingRepoDir, joinPosix(realTriesRoot, name));
+          published = true;
           await ctx.fs.touch(target, ctx.now());
         });
       } catch (error) {
-        if (ownedBox !== null) {
-          await cleanupOwnedStagingDirectory({ ctx, box: ownedBox, stagingToken });
-        }
         await cleanupFailedReservedDirectory({
           ctx,
           target,
           pathLocks,
-          reservedIdentity,
+          reservedIdentity, pin,
           ...(reservationToken !== undefined ? { ownToken: reservationToken } : {}),
         });
         throw error;
       } finally {
-        releaseStagingResv?.();
+        if (ownedBox) {
+          await cleanupOwnedStagingDirectory(ctx.fs, ownedBox, published).catch(() => undefined);
+          ownedBox.release();
+        }
         releaseReservation?.();
+        pin?.close();
       }
       return { cwd: target, basename: name, warning: null };
     },

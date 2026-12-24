@@ -137,20 +137,160 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   }
 }
 
-function extractTlaNextBody(rawTla: string): string {
-  const clean = rawTla.replace(/\(\*[\s\S]*?\*\)/g, "").replace(/\\\*[^\n]*/g, "");
-  const headerRe = /^[ \t]*(?:LOCAL[ \t]+)?Next[ \t]*==(?!=)[ \t]*/m;
-  const m = headerRe.exec(clean);
-  assert.ok(m, "Next == block not found in TLA+ spec");
-  const start = m.index + m[0].length;
-  const rest = clean.slice(start);
-  const boundaryRe =
-    /^[ \t]*(?:(?:LOCAL[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*(?:\([^)\n]*\))?[ \t]*==(?!=)|(?:VARIABLE|VARIABLES|CONSTANT|CONSTANTS|ASSUME|THEOREM|AXIOM|LEMMA|COROLLARY|PROPOSITION|INSTANCE|EXTENDS)\b|----+.*|====+.*)/m;
-  const b = boundaryRe.exec(rest);
-  return b ? rest.slice(0, b.index) : rest;
+function scanTla(raw: string): string {
+  let clean = "";
+  let blocks = 0;
+  let quoted = false;
+  let line = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    const pair = raw.slice(i, i + 2);
+    if (line) {
+      if (/[\r\n]/.test(ch)) {
+        line = false;
+        clean += ch;
+      }
+      continue;
+    }
+    if (quoted) {
+      if (ch === "\\") i++;
+      else if (ch === '"') quoted = false;
+      continue;
+    }
+    if (pair === "(*") {
+      blocks++;
+      clean += " ";
+      i++;
+      continue;
+    }
+    if (blocks) {
+      if (pair === "*)") {
+        blocks--;
+        i++;
+      } else if (/[\r\n]/.test(ch)) clean += ch;
+      continue;
+    }
+    if (pair === "\\*") {
+      line = true;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      quoted = true;
+      clean += '""';
+    } else clean += ch;
+  }
+  assert.ok(!quoted && !blocks, "unterminated TLA+ comment or string");
+  return clean;
 }
 
-function splitTopLevelTlaOps(expr: string, token: "\\/" | "/\\"): string[] {
+type TlaOp = { args: string[]; body: string };
+type TlaScope = { ops: Map<string, TlaOp>; names: Set<string> };
+
+function tlaScope(clean: string): TlaScope {
+  const headers = [...clean.matchAll(/^[ \t]*(?:(?:LOCAL[ \t]+)?(\w+)[ \t]*(?:\(([^)\n]*)\))?[ \t]*==(?!=)|((?:VARIABLES?|CONSTANTS?|ASSUME|THEOREM|AXIOM|LEMMA|COROLLARY|PROPOSITION|INSTANCE|EXTENDS)\b|----+.*|====+.*))/gm)];
+  const ops = new Map<string, TlaOp>();
+  const names = new Set("TRUE FALSE BOOLEAN Nat Int STRING SUBSET UNION DOMAIN EXCEPT Len Seq Head Tail Append SubSeq SelectSeq Cardinality IsFiniteSet IF THEN ELSE CASE OTHER CHOOSE".split(" "));
+  for (const [i, m] of headers.entries()) {
+    const body = clean.slice(m.index + m[0].length, headers[i + 1]?.index).trim();
+    if (m[1]) ops.set(m[1], { args: m[2]?.split(",").map(x => x.trim()) ?? [], body });
+    if (/^(VARIABLES?|CONSTANTS?)$/.test(m[3] ?? "")) {
+      for (const name of body.split(",")) names.add(name.trim());
+    }
+  }
+  return { ops, names };
+}
+
+function closingParen(s: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < s.length; i++) {
+    if (s[i] === "(") depth++;
+    if (s[i] === ")" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function unwrap(s: string): string {
+  s = s.trim();
+  while (s.startsWith("(") && closingParen(s, 0) === s.length - 1) s = s.slice(1, -1).trim();
+  return s;
+}
+
+function boundNames(s: string): string[] {
+  return [...s.matchAll(/\\[AE]\b([^:]+):/g)].flatMap(m =>
+    m[1]!.split(/\\in\b/)[0]!.replace(/[<>]/g, "").split(",").map(name => name.trim()));
+}
+
+function withNames(scope: TlaScope, names: string[]): TlaScope {
+  return { ops: scope.ops, names: new Set([...scope.names, ...names]) };
+}
+
+function namedTlaCall(s: string, scope: TlaScope) {
+  const match = /^(\w+)(?:\s*\(([\s\S]*)\))?$/.exec(s);
+  if (!match || match[1] === "vars") return null;
+  if (match[2] !== undefined && closingParen(s, s.indexOf("(")) !== s.length - 1) return null;
+  const op = scope.ops.get(match[1]!);
+  const args = match[2]?.trim() ? splitTopLevelTlaOps(match[2], ",") : [];
+  if (!op || op.args.length !== args.length) return null;
+  return { name: match[1]!, op, args };
+}
+
+function tlaGuard(s: string, scope: TlaScope, allowIdle = false, stack: string[] = []): boolean {
+  if (s.includes("'")) return false;
+  if (allowIdle) {
+    if (/\b(IF|THEN|ELSE|CASE|OTHER|CHOOSE)\b/.test(s)) return false;
+    s = s.replace(/\bUNCHANGED\s+vars\b/g, " ");
+  }
+  if (/\b(UNCHANGED|vars)\b/.test(s)) return false;
+  const local = withNames(scope, boundNames(s));
+  s = s.replace(/\\[A-Za-z]+|\.\w+|\[\w+\s*\|->/g, " ");
+  const tokens = /\b[A-Za-z_]\w*\b(?:[ \t]*\()?/g;
+  for (let m = tokens.exec(s); m; m = tokens.exec(s)) {
+    if (scope.names.has(m[0]) || local.names.has(m[0])) continue;
+    if (m[0].endsWith("(")) {
+      tokens.lastIndex = closingParen(s, tokens.lastIndex - 1) + 1;
+      if (!tokens.lastIndex) return false;
+    }
+    const call = namedTlaCall(s.slice(m.index, tokens.lastIndex), scope);
+    if (!call || stack.includes(call.name)) return false;
+    if (!call.args.every(a => tlaGuard(a, local, allowIdle, stack))) return false;
+    if (!tlaGuard(call.op.body, withNames(scope, call.op.args), allowIdle, [...stack, call.name])) return false;
+  }
+  return true;
+}
+
+function stutters(expr: string, scope: TlaScope): boolean {
+  const s = unwrap(expr);
+  if (!tlaGuard(s, scope, true)) return false;
+  if (/^UNCHANGED\s+vars$/.test(s)) return true;
+  const q = /^\\[EA]\b[^:]+:([\s\S]+)$/.exec(s);
+  if (q) return stutters(q[1]!, withNames(scope, boundNames(s)));
+  const or = splitTopLevelTlaOps(s, "\\/");
+  if (or.length > 1) return or.every(part => stutters(part, scope));
+  const and = splitTopLevelTlaOps(s, "/\\");
+  if (and.length > 1) return and.some(part => stutters(part, scope));
+  const call = namedTlaCall(s, scope);
+  return !!call && stutters(call.op.body, withNames(scope, call.op.args));
+}
+
+function conditional(s: string): string[] | null {
+  if (!/^IF\b/.test(s)) return null;
+  let depth = 0;
+  let level = 0;
+  let then = 0;
+  for (const m of s.matchAll(/<<|>>|[()[\]{}]|\b(?:IF|THEN|ELSE)\b/g)) {
+    if (["<<", "(", "[", "{"].includes(m[0])) depth++;
+    else if ([">>", ")", "]", "}"].includes(m[0])) depth--;
+    if (depth) continue;
+    if (m[0] === "IF") level++;
+    if (m[0] === "THEN" && level === 1) then = m.index;
+    if (m[0] === "ELSE" && --level === 0 && then) {
+      return [s.slice(2, then), s.slice(then + 4, m.index), s.slice(m.index + 4)];
+    }
+  }
+  return null;
+}
+function splitTopLevelTlaOps(expr: string, token: "\\/" | "/\\" | ","): string[] {
   const parts: string[] = [];
   let depth = 0;
   let quantActive = false;
@@ -177,11 +317,11 @@ function splitTopLevelTlaOps(expr: string, token: "\\/" | "/\\"): string[] {
       cur += ch;
       continue;
     }
-    if (depth === 0 && two === token && !(token === "\\/" && quantActive)) {
+    if (depth === 0 && expr.startsWith(token, i) && !(token === "\\/" && quantActive)) {
       if (token === "/\\") quantActive = false;
       if (cur.trim()) parts.push(cur.trim());
       cur = "";
-      i += 1;
+      i += token.length - 1;
       continue;
     }
     cur += ch;
@@ -190,51 +330,45 @@ function splitTopLevelTlaOps(expr: string, token: "\\/" | "/\\"): string[] {
   return parts;
 }
 
-function collectTlaNextBranchActions(
-  rawExpr: string,
-  declaredOps: ReadonlySet<string>,
-  stutteringOps: ReadonlySet<string>,
-): string[] {
-  let s = rawExpr.trim();
-  while (s.startsWith("(") && s.endsWith(")")) s = s.slice(1, -1).trim();
-  if (!s || /^UNCHANGED\s+vars$/.test(s)) return [];
-  const qMatch = /^\\E\b[^:]+:([\s\S]+)$/.exec(s);
-  if (qMatch) return collectTlaNextBranchActions(qMatch[1]!, declaredOps, stutteringOps);
-  const orParts = splitTopLevelTlaOps(s, "\\/");
-  if (orParts.length > 1) {
-    return orParts.flatMap((p) => collectTlaNextBranchActions(p, declaredOps, stutteringOps));
+function collectTlaNextBranchActions(expr: string, scope: TlaScope): string[] {
+  const s = unwrap(unwrap(expr).replace(/^(?:\\\/|\/\\)/, ""));
+  const diagnostic = "Unnamed state-changing Next branch " + s;
+  const q = /^\\[EA]\b([^:]+):([\s\S]+)$/.exec(s);
+  if (q) {
+    const domain = q[1]!.split(/\\in\b/)[1];
+    assert.ok(!domain || tlaGuard(domain, scope), diagnostic);
+    return collectTlaNextBranchActions(q[2]!, withNames(scope, boundNames(s)));
   }
-  const ifMatch = /^IF\b([\s\S]+?)\bTHEN\b([\s\S]+)\bELSE\b([\s\S]+)$/.exec(s);
-  if (ifMatch) {
-    const out = [
-      ...collectTlaNextBranchActions(ifMatch[2]!, declaredOps, stutteringOps),
-      ...collectTlaNextBranchActions(ifMatch[3]!, declaredOps, stutteringOps),
-    ];
-    assert.ok(out.length > 0, `Unnamed state-changing IF/THEN/ELSE Next branch: ${s}`);
-    return out;
+  const collect = (part: string) => collectTlaNextBranchActions(part, scope);
+  const or = splitTopLevelTlaOps(s, "\\/");
+  if (or.length > 1) return or.flatMap(collect);
+  if (stutters(s, scope)) return [];
+  const ite = conditional(s);
+  if (ite) {
+    assert.ok(tlaGuard(ite[0]!, scope), diagnostic);
+    const actions = ite.slice(1).flatMap(collect);
+    assert.ok(actions.length > 0, diagnostic);
+    return actions;
   }
-  const andParts = splitTopLevelTlaOps(s, "/\\");
-  if (andParts.length > 1) {
-    const actionParts = andParts.filter((p) => {
-      const m = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?$/.exec(p.trim());
-      return m !== null && declaredOps.has(m[1]!);
-    });
-    assert.ok(actionParts.length > 0, `Unnamed state-changing conjunction Next branch: ${s}`);
-    return actionParts.flatMap((p) => collectTlaNextBranchActions(p, declaredOps, stutteringOps));
+  const and = splitTopLevelTlaOps(s, "/\\");
+  if (and.length > 1) {
+    const actions = and.filter(p => !tlaGuard(unwrap(p), scope) && !stutters(p, scope)).flatMap(collect);
+    assert.ok(actions.length > 0, diagnostic);
+    return actions;
   }
-  const headMatch = /^([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?$/.exec(s);
-  assert.ok(headMatch && declaredOps.has(headMatch[1]!), `Unnamed state-changing Next branch: ${s}`);
-  return stutteringOps.has(headMatch[1]!) ? [] : [headMatch[1]!];
+  const call = namedTlaCall(s, scope);
+  assert.ok(call && !s.includes("'"), diagnostic);
+  return [call.name];
 }
 
 function extractTlaNextActions(rawTla: string, stutteringNames: readonly string[]): string[] {
-  const clean = rawTla.replace(/\(\*[\s\S]*?\*\)/g, "").replace(/\\\*[^\n]*/g, "");
-  const declaredOps = new Set<string>();
-  for (const m of clean.matchAll(/^[ \t]*(?:LOCAL[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\([^)\n]*\))?[ \t]*==(?!=)/gm)) {
-    declaredOps.add(m[1]!);
-  }
-  const nextBody = extractTlaNextBody(rawTla);
-  return [...new Set(collectTlaNextBranchActions(nextBody, declaredOps, new Set(stutteringNames)))].sort();
+  const scope = tlaScope(scanTla(rawTla));
+  for (const name of stutteringNames) assert.ok(stutters(name, scope), name);
+  const body = scope.ops.get("Next")?.body;
+  assert.ok(body, "Next == block not found");
+  const actions = [...new Set(collectTlaNextBranchActions(body, scope))].sort();
+  assert.ok(actions.length, "no non-stuttering actions");
+  return actions;
 }
 
 describe("formal spec guard & dual-model 29 + 10 action Next coverage", () => {
@@ -2067,4 +2201,93 @@ describe("LB-03 spec_guard.py recursive stuttering & manifest schema validation"
     const out = execFileSync("python3", ["-B", "-c", pyScript], { cwd: REPO_ROOT, encoding: "utf8" });
     assert.equal(out.trim(), "F08_OK");
   });
+});
+
+const sampleNext = String.raw`---- MODULE Sample ----
+VARIABLES gen, done
+vars == <<gen, done>>
+Guard(k) == k = gen
+Ready == Guard(gen)
+Step(k) == gen' = k
+ExtraTransition == done' = TRUE
+Hold(k) == Guard(k) /\ UNCHANGED vars
+Idle == Hold(gen)
+Next ==
+  \/ Step(gen)
+`;
+
+const guardedCases = [
+  String.raw`  \* (*
+  \/ ExtraTransition
+  \* *)`,
+  String.raw`  (* outer (* inner *) \/ gen' = gen *)
+  \/ "a\"(*" = "b" /\ ExtraTransition
+  \* *)`,
+  String.raw`  \/ Ready /\ (Guard(gen) /\ (IF Ready THEN ExtraTransition ELSE Idle))`,
+  String.raw`  \/ (Ready) /\ (IF Ready THEN IF Guard(gen) THEN ExtraTransition ELSE Hold(gen) ELSE Step(gen))`,
+  String.raw`  \/ \E k \in {gen} : Guard(k) /\ (ExtraTransition \/ Hold(k))`,
+  String.raw`  \/ \A k \in {gen} : Guard(k) /\ ExtraTransition`,
+];
+const anonymousCases = [
+  String.raw`  \/ Step(gen) /\ gen' = 2`,
+  String.raw`  \/ (Ready /\ (Step(gen) /\ (done' = TRUE)))`,
+  String.raw`  \/ IF gen' = 1 THEN ExtraTransition ELSE Step(gen)`,
+  String.raw`  \/ Step(gen, done)`,
+  String.raw`  \/ Step(gen' = 2)`,
+  String.raw`  \/ \E k \in {gen'} : Step(k)`,
+];
+
+for (const lang of ["Python", "TypeScript"]) {
+  it("F08 " + lang + " parses comments, guarded actions and anonymous mutations", () => withTempDir(async dir => {
+    const filename = join(dir, "Sample.tla");
+    const parse = async (branch: string) => {
+      const source = sampleNext + branch + "\n====";
+      if (lang === "TypeScript") return extractTlaNextActions(source, []);
+      await fs.writeFile(filename, source);
+      const script = [
+        "import sys,json,pathlib",
+        "sys.path.insert(0,'scripts')",
+        "import spec_guard as sg",
+        "try: print(json.dumps(sorted(sg.parse_spec_next_actions(pathlib.Path(sys.argv[1])))))",
+        "except sg.SpecGuardError as err: print(json.dumps(str(err)))",
+      ].join("\n");
+      const result = JSON.parse(execFileSync("python3", ["-B", "-c", script, filename], { cwd: REPO_ROOT, encoding: "utf8" }));
+      if (typeof result === "string") throw new Error(result);
+      return result;
+    };
+    for (const branch of guardedCases) assert.deepEqual(await parse(branch), ["ExtraTransition", "Step"], branch);
+    for (const branch of anonymousCases) await assert.rejects(parse(branch), /unrecognized|unnamed/i, branch);
+  }));
+}
+
+for (const direction of ["uncovered", "extra"]) {
+  it("F08 CLI rejects " + direction + " actions", () => withTempDir(async dir => {
+    for (const path of ["package.json", "scripts", "client", "server", "shared", "tests", "specs"]) {
+      await fs.cp(join(REPO_ROOT, path), join(dir, path), { recursive: true });
+    }
+    const specPath = join(dir, "specs", "RemoteTryProtocol.tla");
+    const raw = readFileSync(specPath, "utf8");
+    const mutant = direction === "uncovered"
+      ? raw.replace("Next ==", "ExtraTransition == SwitchHost\nNext ==\n  \\/ /\\ gen < MaxGen /\\ ExtraTransition")
+      : raw.replace("Next ==", "ExtraIdle == UNCHANGED vars\nNext ==\n  \\/ ExtraIdle");
+    if (direction === "extra") {
+      const producer = join(dir, "tests", "remote-spec-trace.test.ts");
+      await fs.writeFile(producer, readFileSync(producer, "utf8").replace("    record();", '    record();\n    record("ExtraIdle");'));
+    }
+    await fs.writeFile(specPath, mutant);
+    assert.throws(() => execFileSync("python3", ["-B", "scripts/spec_guard.py", "verify", "--repo", dir], {
+      cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    }), (error: { status: number; stderr: string }) => {
+      assert.ok(error.status > 0);
+      assert.match(error.stderr, direction === "uncovered"
+        ? /RemoteTryProtocol\.tla action coverage mismatch: uncovered=\['ExtraTransition'\], extra=\[\]/
+        : /RemoteTryProtocol\.tla action coverage mismatch: uncovered=\[\], extra=\['ExtraIdle'\]/);
+      return true;
+    });
+  }));
+}
+
+it("F07 verifies replacement safety, liveness, exact mutations and scheduler restart trace", () => {
+  const out = execFileSync("python3", ["-B", "scripts/verify_replacement.py"], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.match(out, /Replacement conforms, actions=8, transitions=\d+, ignored=0/);
 });

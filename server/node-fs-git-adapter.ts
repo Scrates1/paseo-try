@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import { basename, join, sep } from "node:path";
 import { homedir } from "node:os";
 import { execFile } from "node:child_process";
-import type { FilesystemPort, GitPort, GitLayoutInspection, RawDirEntry, ShallowActivityProbe } from "../shared/try-core/types.ts";
+import type { DirectoryPin, FilesystemPort, GitPort, GitLayoutInspection, RawDirEntry, ShallowActivityProbe } from "../shared/try-core/types.ts";
 
 function codeOf(error: unknown) {
   return error && typeof error === "object" && "code" in error ? error.code : undefined;
@@ -159,9 +159,29 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
   }
 
   async mkdir(path: string) { await fs.mkdir(this.expand(path), { recursive: true }); }
-  async mkdirExclusive(path: string) {
+  async mkdirExclusive(path: string, pin?: (value: DirectoryPin) => void) {
     try {
-      await fs.mkdir(this.expand(path));
+      const dir = this.expand(path);
+      if (pin) {
+        // Retain an open handle across clone so an unlinked inode cannot be recycled.
+        fsSync.mkdirSync(dir);
+        const handle = fsSync.opendirSync(dir);
+        try {
+          const created = fsSync.lstatSync(dir, { bigint: true });
+          pin({
+            matches: () => {
+              const cur = fsSync.lstatSync(dir, { bigint: true });
+              return cur.isDirectory() && cur.dev === created.dev && cur.ino === created.ino;
+            },
+            close: () => handle.closeSync(),
+          });
+        } catch (err) {
+          handle.closeSync();
+          throw err;
+        }
+      } else {
+        await fs.mkdir(dir);
+      }
       return true;
     } catch (error) {
       if (codeOf(error) === "EEXIST") return false;
@@ -178,6 +198,7 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
     const expandedTarget = target === "~" || target.startsWith("~/") ? this.expand(target) : target;
     fsSync.symlinkSync(expandedTarget, this.expand(link));
   }
+  unlinkSync(path: string) { fsSync.unlinkSync(this.expand(path)); }
   async unlink(path: string) { await fs.unlink(this.expand(path)); }
   async removeRecursive(path: string) { await fs.rm(this.expand(path), { recursive: true }); }
   async rmdirEmpty(path: string) { await fs.rmdir(this.expand(path)); }

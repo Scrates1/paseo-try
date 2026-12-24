@@ -13,6 +13,7 @@ import { evaluateAutoStow, runTwoPhaseStow } from "./auto-stow.ts";
 import type { StowEvaluator } from "./auto-stow.ts";
 import { observeHostSafely } from "./catalog-service.ts";
 import {
+  assertFinalMovePreconditionsSync,
   assertMovableLayout,
   buildManualCommitHooks,
   detachScheduledGraduate,
@@ -423,9 +424,12 @@ export class LifecycleService {
    * zero remaining workspaces + quiet agents before unregistering projects
    * rooted inside the target (projects rooted elsewhere are never unregistered).
    */
-  async #detachHost(operation: string, prepared: PreparedMutation): Promise<void> {
+  async #detachHost(operation: string, prepared: PreparedMutation, verify?: () => void): Promise<void> {
     const { closure, resolved, targetKeys, aliases } = prepared;
-    for (const ws of closure.workspaces) await this.#host.archiveWorkspace(ws.workspaceId);
+    for (const ws of closure.workspaces) {
+      verify?.();
+      await this.#host.archiveWorkspace(ws.workspaceId);
+    }
     const toUnregister = closure.projects.filter((p) => keysWithin(pathKeys(p.rootPath, resolved), targetKeys));
     if (closure.workspaces.length === 0 && toUnregister.length === 0) return;
     const snapshot = await this.#observeComplete(`${operation} (confirm)`);
@@ -441,12 +445,11 @@ export class LifecycleService {
         ],
       );
     }
-    for (const project of toUnregister) await this.#host.unregisterProjectKeepFiles(project.projectId);
+    for (const project of toUnregister) {
+      verify?.();
+      await this.#host.unregisterProjectKeepFiles(project.projectId);
+    }
   }
-
-  // -------------------------------------------------------------------------
-  // Open / create / clone / worktree
-  // -------------------------------------------------------------------------
 
   /** Opens an existing directory through its canonical realPath and refreshes mtime before releasing path lock. */
   async openExisting(input: { readonly path: string } & OpenOptions): Promise<OpenResult> {
@@ -584,14 +587,15 @@ export class LifecycleService {
         if (targetPath !== entryWitness.canonicalDst) {
           throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent realpath shifted before archive: ${targetPath}`);
         }
-        const postPrepParent = this.#fs.lstatEntrySync?.(entryWitness.dstParentWitness.parentPath);
-        if (postPrepParent && !matchesStrictIdentity(entryWitness.dstParentWitness.expectedParentIdentity, normalizeNodeIdentity(postPrepParent))) {
-          throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent identity shifted before archive: ${targetPath}`);
-        }
+        const verify = () => assertFinalMovePreconditionsSync({
+          fs: this.#fs, fromPath: sourcePath, toPath: targetPath,
+          expectedFromIdentity: entryWitness.pinnedSourceIdentity, dstParentWitness: entryWitness.dstParentWitness,
+        });
+        verify();
         if (scheduled) {
-          await detachScheduledGraduate({ fs: this.#fs, host: this.#host, observeConfirm: () => this.#observeComplete("graduate (confirm)"), prepared, input });
+          await detachScheduledGraduate({ fs: this.#fs, host: this.#host, observeConfirm: () => this.#observeComplete("graduate (confirm)"), prepared, input, verify });
         } else {
-          await this.#detachHost("graduate", prepared);
+          await this.#detachHost("graduate", prepared, verify);
         }
         return executeGraduateFsMove({
           fs: this.#fs, git: this.#git, fsMoveFence: this.#fsMoveFence, scheduled, leaveSymlink: this.#leaveSymlink,

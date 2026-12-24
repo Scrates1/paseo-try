@@ -595,6 +595,7 @@ export async function prepareScheduledGraduate(params: {
 }
 
 export async function detachScheduledGraduate(params: {
+  readonly verify?: () => void;
   readonly fs: FilesystemPort;
   readonly host: WorkspaceHostPort;
   readonly observeConfirm: () => Promise<HostSnapshot>;
@@ -610,6 +611,7 @@ export async function detachScheduledGraduate(params: {
   }): Promise<void> => {
     for (const ws of params.prepared.closure.workspaces) {
       hooks?.beforeArchiveWorkspace(ws);
+      params.verify?.();
       await params.host.archiveWorkspace(ws.workspaceId);
       hooks?.afterArchiveWorkspace(ws);
     }
@@ -652,6 +654,7 @@ export async function detachScheduledGraduate(params: {
   });
   for (const project of toUnregister) {
     params.input.beforePhaseBUnregister?.();
+    params.verify?.();
     await params.host.unregisterProjectKeepFiles(project.projectId);
   }
   params.input.beforePhaseBUnregister?.();

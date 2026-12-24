@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { renameSync } from "node:fs";
+import { unlink } from "node:fs/promises";
 import {
   CANCELLABLE_DEFERRED_STATUSES,
   STOW_FENCE_KEY,
@@ -9,6 +12,7 @@ import {
   normalizeDeferredPath,
   pathsOverlap,
   snapshotIntentClosure,
+  serializeIntents,
 } from "../shared/try-core/index.ts";
 import type {
   DeferredGraduateStatus,
@@ -27,6 +31,8 @@ import {
 import type { SchedulerStateCore } from "./deferred-graduate-state.ts";
 import {
   createArmedIntent,
+  writeReplacementFile,
+  type PersistedStateFile,
   prepareScheduleTarget,
   resolveIntentKeyForCancel,
   validateScheduleUnderLocks,
@@ -49,6 +55,7 @@ export interface ActiveReplacementTransaction {
     readonly details?: readonly string[];
   } | null;
   latchedActivityReset: boolean;
+  prepared: boolean;
   invalidatedByConcurrentRemoval: boolean;
 }
 
@@ -240,7 +247,9 @@ function applyPostPersistReplacementLatch(params: {
   readonly boundTx: ActiveReplacementTransaction;
 }): boolean {
   const { st, intent, boundTx } = params;
-  if (boundTx.latchedPause !== null && intent.status !== "paused") {
+  if (boundTx.latchedPause !== null) {
+    if (intent.status === "paused" && intent.pauseCode === boundTx.latchedPause.code &&
+        intent.pauseReason === boundTx.latchedPause.reason) return false;
     intent.status = "paused";
     intent.pauseCode = boundTx.latchedPause.code;
     intent.pauseReason = boundTx.latchedPause.reason;
@@ -277,6 +286,7 @@ function buildInitialReplacementTx(canonicalSource: string, existing: MutableInt
     originalQuietSinceMs: existing.quietSinceMs,
     latchedPause: null,
     latchedActivityReset: false,
+    prepared: false,
     invalidatedByConcurrentRemoval: false,
   };
 }
@@ -309,7 +319,81 @@ function assertScheduleBeforeBuild(params: {
   if (existing !== undefined && !CANCELLABLE_DEFERRED_STATUSES.has(boundTx?.originalStatus ?? existing.status)) {
     throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "deferred graduate status not replaceable before commit");
   }
-  intent.uncommittedSchedule = false;
+  if (!boundTx) intent.uncommittedSchedule = false;
+}
+
+interface Publication {
+  st: SchedulerStateCore;
+  intent: MutableIntent;
+  boundTx: ActiveReplacementTransaction;
+}
+
+function assertCurrent({ st, intent, boundTx }: Publication): void {
+  if (boundTx.invalidatedByConcurrentRemoval || st.intents.get(intent.sourcePath) !== intent ||
+      st.activeReplacementBySource.get(intent.sourcePath) !== boundTx || intent.id !== boundTx.replacementIntentId ||
+      intent.uncommittedPreviousIntent?.id !== boundTx.originalIntentId || st.closed || !st.mapsRestored) {
+    throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "replacement invalidated before publication");
+  }
+}
+
+function replacementSnapshot({ st, intent }: Publication, prepare: boolean): PersistedStateFile {
+  const snapshot = st.buildPersistedStateSnapshot();
+  const candidate = serializeIntents([{ ...intent, uncommittedSchedule: false }])[0]!;
+  const row = prepare ? { ...candidate, status: "paused" as const, quietSinceMs: null } : candidate;
+  return {
+    ...snapshot,
+    ...(prepare ? { preparedReplacementId: intent.id } : {}),
+    intents: snapshot.intents.map(i => i.sourcePath === intent.sourcePath ? row : i),
+  };
+}
+
+async function stageAndPublish(ctx: Publication): Promise<PersistedStateFile | null> {
+  const { st, intent } = ctx;
+  const path = `${st.statePath}.${randomUUID()}.stage`;
+  applyPostPersistReplacementLatch(ctx);
+  const contents = replacementSnapshot(ctx, false);
+  const generation = intent.revision;
+  const expected = JSON.stringify(contents);
+  const stage = { path, contents, written: false };
+  try {
+    await writeReplacementFile(st.writeState, replacementSnapshot(ctx, true), stage);
+    assertCurrent(ctx);
+    if (applyPostPersistReplacementLatch(ctx) || generation !== intent.revision ||
+        expected !== JSON.stringify(replacementSnapshot(ctx, false))) return null;
+    // No await, callback or queue admission between validation and both commits.
+    renameSync(path, st.statePath);
+    stage.written = false;
+    intent.uncommittedSchedule = false;
+    delete intent.uncommittedPreviousIntent;
+    st.activeReplacementBySource.delete(intent.sourcePath);
+    return contents;
+  } finally {
+    if (stage.written) await unlink(path).catch(() => undefined);
+  }
+}
+
+async function publishReplacement(ctx: Publication): Promise<PersistedStateFile> {
+  const { st, boundTx } = ctx;
+  const contents = replacementSnapshot(ctx, true);
+  const prepare = { path: st.statePath, contents, written: false };
+  try {
+    try {
+      await writeReplacementFile(st.writeState, contents, prepare);
+    } finally {
+      boundTx.prepared = prepare.written;
+    }
+    // A hook may have changed the closure during staging. Restage a changed
+    // generation only, never retry a failed write or an invalid transaction.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      assertCurrent(ctx);
+      const result = await stageAndPublish(ctx);
+      if (result) return result;
+    }
+    throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "replacement did not stabilize");
+  } catch (error) {
+    assertCurrent(ctx);
+    throw error;
+  }
 }
 
 export async function executeScheduleTransaction(params: {
@@ -367,7 +451,7 @@ export async function executeScheduleTransaction(params: {
         rolledBack = true;
         st.activeReplacementBySource.delete(canonicalSource);
         intent.uncommittedSchedule = true;
-        if (boundTx?.invalidatedByConcurrentRemoval === true) {
+        if (boundTx?.invalidatedByConcurrentRemoval || boundTx?.prepared) {
           const cur = st.intents.get(canonicalSource);
           if (cur === intent || cur === existing) st.intents.delete(canonicalSource);
           st.queuePersist();
@@ -392,25 +476,21 @@ export async function executeScheduleTransaction(params: {
           assertScheduleBeforeBuild({
             st, canonicalSource, intent, existing, boundTx, expectedIntentId: input.expectedIntentId,
           }),
+        publishReplacement: boundTx ? () => publishReplacement({ st, intent, boundTx }) : undefined,
         onError: rollbackScheduleOnce,
       });
-      st.activeReplacementBySource.delete(canonicalSource);
-      if (boundTx?.invalidatedByConcurrentRemoval === true || st.intents.get(canonicalSource) !== intent) {
-        if (st.intents.get(canonicalSource) === intent) st.intents.delete(canonicalSource);
+      if (!boundTx && st.intents.get(canonicalSource) !== intent) {
         await st.persistSafely({ allowWhenClosed: true });
         throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "schedule invalidated by concurrent manual mutation");
       }
-      delete intent.uncommittedPreviousIntent;
-      if (boundTx !== null && applyPostPersistReplacementLatch({ st, intent, boundTx })) {
-        await st.persist({ requireDurableWrite: true });
-        if (st.intents.get(canonicalSource) !== intent) {
-          await st.persistSafely({ allowWhenClosed: true });
-          throw new TryCoreError("ERR_CONCURRENT_HOST_CHANGE", "schedule invalidated by concurrent manual mutation");
-        }
-      }
       return { summary: intentToSummary(intent, settleMs), targetPath };
     });
-    st.emit("scheduled", { sourcePath: canonicalSource, targetPath: result.targetPath });
+    try {
+      st.emit("scheduled", { sourcePath: canonicalSource, targetPath: result.targetPath });
+    } catch (error) {
+      // A notification failure cannot turn a committed schedule into a rejection.
+      void error;
+    }
     return result.summary;
   });
 }

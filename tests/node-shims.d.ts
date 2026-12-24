@@ -54,6 +54,10 @@ declare module "node:fs" {
   export function readdirSync(path: string): string[];
   export function readdirSync(path: string, options: { withFileTypes: true }): Dirent[];
   export function existsSync(path: string): boolean;
+  export function unlinkSync(path: string): void;
+  export function mkdirSync(path: string): void;
+  export function opendirSync(path: string): { closeSync(): void };
+  export function lstatSync(path: string, options: { bigint: true }): { isDirectory(): boolean; dev: bigint; ino: bigint };
   export function lstatSync(path: string): Stats;
   export function statSync(path: string): Stats;
   export function realpathSync(path: string): string;
@@ -139,7 +143,7 @@ declare module "node:fs/promises" {
   export function rename(from: string, to: string): Promise<void>;
   export function utimes(path: string, atime: number, mtime: number): Promise<void>;
   export const lutimes: typeof utimes;
-  export function symlink(target: string, link: string): Promise<void>;
+  export function symlink(target: string, link: string, type?: "junction"): Promise<void>;
   export function unlink(path: string): Promise<void>;
   export function rmdir(path: string): Promise<void>;
   export function cp(from: string, to: string, options: { recursive: boolean }): Promise<void>;

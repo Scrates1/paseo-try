@@ -101,6 +101,13 @@ export class SchedulerStateCore {
   readonly intents = new Map<string, MutableIntent>();
   readonly pendingRecoveryOpens = new Map<string, PendingRecoveryOpen>();
   readonly graduatedAliases = new Map<string, PersistedGraduatedAlias>();
+  replayAliases?: Map<string, PersistedGraduatedAlias>;
+
+  publishAliases(staged: Map<string, PersistedGraduatedAlias>): void {
+    this.graduatedAliases.clear();
+    // Keep the Map stable but invalidate readers holding the old row identity.
+    for (const [key, alias] of staged) this.graduatedAliases.set(key, { ...alias });
+  }
   readonly activitySeqBySource = new Map<string, number>();
   readonly entityActivityByAgentId = new Map<string, number>();
   readonly entityActivityByWorkspaceId = new Map<string, number>();
@@ -248,6 +255,7 @@ export class SchedulerStateCore {
     readonly allowWhenClosed?: boolean;
     readonly requireDurableWrite?: boolean;
     readonly beforeBuild?: () => void;
+    readonly publishReplacement?: () => Promise<PersistedStateFile>;
     readonly onError?: () => void;
   }): Promise<void> {
     let errorHandled = false;
@@ -286,8 +294,12 @@ export class SchedulerStateCore {
       let snapshot: PersistedStateFile;
       try {
         options?.beforeBuild?.();
-        snapshot = this.buildPersistedStateSnapshot();
-        await this.writeState(this.statePath, snapshot);
+        if (options?.publishReplacement) {
+          snapshot = await options.publishReplacement();
+        } else {
+          snapshot = this.buildPersistedStateSnapshot();
+          await this.writeState(this.statePath, snapshot);
+        }
       } catch (error) {
         invokeOnErrorOnce();
         throw error;
@@ -306,7 +318,10 @@ export class SchedulerStateCore {
           capturedEntry.awaitingDurableCommitWitness = false;
         }
       }
-      if (capturedAppliedIds.size > 0) await this.pruneAppliedSuppressions(capturedAppliedIds);
+      if (capturedAppliedIds.size > 0) {
+        // State publication is final. Retain the journal for idempotent replay if pruning fails.
+        await this.pruneAppliedSuppressions(capturedAppliedIds).catch(() => undefined);
+      }
     });
   }
 
@@ -715,6 +730,7 @@ export class SchedulerStateCore {
     for (const entry of this.worktreeRealpathByKey.values()) distinctCanonicals.add(entry.canonicalPath);
     for (const canon of distinctCanonicals) this.reconcileCanonicalWorktreeClass(canon);
 
+    this.replayAliases = recoveryState.graduatedAliases;
     this.replayingPreReconcile = true;
     try {
       this.recomputeAllIntentsFromCaches();
@@ -722,8 +738,10 @@ export class SchedulerStateCore {
       this.preReconcileManualMutations.length = 0;
       this.recomputeAllIntentsFromCaches();
     } finally {
+      this.replayAliases = undefined;
       this.replayingPreReconcile = false;
     }
+    this.publishAliases(recoveryState.graduatedAliases);
     this.mapsRestored = true;
     await this.persistSafely({ allowWhenClosed: true });
     this.reconciled = true;
@@ -789,7 +807,7 @@ export class SchedulerStateCore {
       nextWorktreeAttemptSeq: () => ++this.worktreeRealpathAttemptSeq,
       intents: this.intents,
       pendingRecoveryOpens: this.pendingRecoveryOpens,
-      graduatedAliases: this.graduatedAliases,
+      graduatedAliases: new Map(),
       lineage: this.lineage,
       knownWorkspacePaths: this.knownWorkspacePaths,
       knownAgentPaths: this.knownAgentPaths,

@@ -1423,3 +1423,244 @@ test("LA-09, LB-01 & LA-10: runtime partial hard_delete/trash pauses with ERR_MA
       assert.equal(h10.scheduler.getSummary(SRC1)?.quietSinceMs, null);
       await h10.close();
     }));
+
+for (const cause of ["invalidate", "late invalidate", "pause", "late pause", "pause EIO", "redirect", "close"]) {
+  test("F07 replacement publication survives " + cause, () => withTempDir(async dir => {
+    let writes = 0;
+    let fail = false;
+    const events: string[] = [];
+    const statePath = join(dir, "replacement.json");
+    const h = buildHarness({ tempDir: dir, statePath, onEvent: e => events.push(e),
+      writeState: async (path, data) => {
+        if (fail) throw new Error("EIO");
+        if (!data.intents.some(i => i.targetName === "exp2")) return writeStateFileAtomic(path, data);
+        writes++;
+        await writeStateFileAtomic(cause === "redirect" ? statePath : path, data);
+        if (writes !== (cause.startsWith("late") ? 2 : 1)) return;
+        if (cause.includes("invalidate")) {
+          const result = await h.lifecycle.cleanupEntries({ targetPaths: [DST1], mode: "hard_delete" });
+          assert.equal(result.processed.length, 1);
+          fail = true;
+        } else if (cause.includes("pause")) {
+          h.scheduler.onTerminalCreateBefore({ cwd: SRC1 });
+          fail = cause === "pause EIO";
+        } else if (cause === "close") h.scheduler.close();
+      },
+    });
+    const other = TRIES + "/other";
+    h.fs.addDir(other);
+    await h.scheduler.schedule({ sourcePath: other, targetName: "other" });
+    h.scheduler.onTerminalCreateBefore({ cwd: other });
+    const old = await h.scheduler.schedule({ sourcePath: SRC1, targetName: "exp1" });
+    await h.scheduler.flushPersistence();
+    h.fs.addDir(DST1);
+    events.length = 0;
+    const op = h.scheduler.schedule({ sourcePath: SRC1, targetName: "exp2", expectedIntentId: old.id });
+    const paused = cause.endsWith("pause");
+    if (paused) {
+      assert.equal((await op).status, "paused");
+      assert.ok(writes >= 2, "pause must be durable before resolution");
+      assert.equal((await readStateFile(statePath)).intents.find(i => i.sourcePath === SRC1)?.status, "paused");
+    } else {
+      await assert.rejects(op, cause.includes("invalidate") ? { code: "ERR_CONCURRENT_HOST_CHANGE" } : undefined);
+      assert.equal(events.includes("scheduled"), false);
+      assert.equal(h.scheduler.getSummary(SRC1), null);
+    }
+    await h.close();
+    for (let boot = 0; boot < 2; boot++) {
+      const r = buildHarness({ tempDir: dir, statePath, memFs: h.fs });
+      await r.scheduler.reconcileOnStartup();
+      assert.equal(r.scheduler.getSummary(SRC1)?.status, paused ? "paused" : undefined);
+      assert.equal(r.scheduler.getSummary(other)?.status, "paused");
+      await r.scheduler.tick();
+      r.clock.nowMs += 2000;
+      await r.scheduler.tick();
+      assert.equal(await h.fs.lexists(CODE + "/exp2"), false);
+      if (boot === 1) {
+        await r.scheduler.schedule({ sourcePath: SRC1, targetName: "clean" });
+        await r.scheduler.schedule({ sourcePath: SRC1, targetName: "clean2" });
+        assert.equal((await readStateFile(statePath)).intents.find(i => i.sourcePath === SRC1)?.targetName, "clean2");
+      }
+      await r.close();
+    }
+  }));
+}
+
+for (const phase of ["manual", "scheduled", "archiving", "unregister"]) {
+  test("F01 late occupancy before " + phase, () => withTempDir(async dir => {
+    const h = buildHarness({ tempDir: dir });
+    h.host.projects = [makeProject("p", SRC1)];
+    if (phase !== "unregister") h.host.workspaces = [makeWorkspace({ workspaceId: "w", projectId: "p", cwd: SRC1 })];
+    const exists = h.fs.lexists.bind(h.fs);
+    let calls = 0;
+    h.fs.lexists = async path => {
+      const result = await exists(path);
+      if (path === DST1 && ++calls === 2 && ["manual", "scheduled"].includes(phase)) h.fs.addDir(DST1);
+      return result;
+    };
+    await assert.rejects(h.lifecycle.graduate({
+      sourcePath: SRC1, targetName: "exp1", scheduledExecution: phase !== "manual",
+      onPhaseChange: async step => { if (step === "archiving" && phase === step) h.fs.addDir(DST1); },
+      beforePhaseBUnregister: () => { if (phase === "unregister") h.fs.addDir(DST1); },
+    }), { code: "ERR_TARGET_EXISTS" });
+    assert.deepEqual(h.host.calls.filter(line => /^(archive|unregister) /.test(line)), []);
+    assert.ok(h.fs.nodes.has(SRC1));
+    await h.close();
+  }));
+}
+
+for (const when of ["readlink", "microtask"]) {
+  test("F04 synchronous unlink after " + when, async () => {
+    const fs = new MemoryFs();
+    fs.addDir(CODE);
+    fs.addSymlink(SRC1, DST1);
+    const read = fs.readlink.bind(fs);
+    const stat = fs.lstatEntrySync.bind(fs);
+    let readOnce = false;
+    fs.readlink = async path => {
+      const link = await read(path);
+      readOnce = true;
+      if (when === "readlink") fs.addSymlink(path, CODE + "/other");
+      return link;
+    };
+    fs.lstatEntrySync = path => {
+      const result = stat(path);
+      if (path === DST1 && readOnce && when === "microtask") {
+        readOnce = false;
+        queueMicrotask(() => fs.addSymlink(SRC1, CODE + "/other"));
+      }
+      return result;
+    };
+    let verified = -1;
+    await unlinkAliasesAndNotifyUnderFence({
+      fs, fsMoveFence: new AsyncLockRegistry(), aliasPaths: [SRC1], expectedOldTargetPath: DST1,
+      event: { kind: "rename", sourcePath: DST1, targetPath: DST2 },
+      onManualMutationCommitted: ev => { verified = ev.verifiedAliases!.length; },
+    });
+    assert.equal(fs.readlinkSync(SRC1), CODE + "/other");
+    assert.equal(verified, when === "microtask" ? 1 : 0);
+  });
+}
+
+test("F04 post-rename stat EIO cannot suppress durable notification", () => withTempDir(async dir => {
+  let fail = false;
+  const h = buildHarness({ tempDir: dir, writeState: async (path, data) => {
+    if (fail) throw new Error("EIO");
+    await writeStateFileAtomic(path, data);
+  } });
+  await h.scheduler.schedule({ sourcePath: SRC1, targetName: "exp1" });
+  h.fs.addDir(DST1);
+  const rename = h.fs.rename.bind(h.fs);
+  h.fs.rename = async (from, to) => {
+    await rename(from, to);
+    h.fs.lstatFailures.set(from, "EIO");
+  };
+  fail = true;
+  await h.lifecycle.renameEntry({ targetPath: SRC1, newBasename: "renamed" });
+  assert.equal(h.scheduler.getSummary(SRC1), null);
+  await h.close();
+  h.fs.lstatFailures.clear();
+  const journal = await readSuppressionJournal(suppressionJournalPath(h.statePath));
+  assert.equal(journal[0]?.committedOnDisk, true);
+  assert.deepEqual(journal[0]?.event.verifiedAliases, []);
+  const r = buildHarness({ tempDir: dir, memFs: h.fs });
+  await r.scheduler.reconcileOnStartup();
+  assert.equal(r.scheduler.getSummary(SRC1), null);
+  await r.close();
+}));
+
+test("F05 private alias replay survives stat EIO and invalidates suspended reads", () => withTempDir(async dir => {
+  const h = buildHarness({ tempDir: dir });
+  const good = TRIES + "/good";
+  h.fs.addDir(DST1);
+  h.fs.addDir(DST2);
+  h.fs.addSymlink(SRC1, DST1);
+  h.fs.addSymlink(good, DST2);
+  await h.scheduler.ensureReady();
+  h.scheduler.recordGraduatedAlias({ sourcePath: SRC1, targetPath: DST1 });
+  h.scheduler.recordGraduatedAlias({ sourcePath: good, targetPath: DST2 });
+  await h.scheduler.flushPersistence();
+  await h.scheduler.beforeManualMutationCommit({
+    event: { kind: "hard_delete", sourcePath: DST1 }, committedOnDisk: true,
+    preSourceIdentity: { deviceId: 1, ino: 999 }, preSourceIsSymlink: false,
+  });
+  await h.close();
+  const s = new DeferredGraduateScheduler({
+    fs: h.fs, statePath: h.statePath, locks: new AsyncLockRegistry(), stowFenceLocks: new AsyncLockRegistry(),
+  });
+  await s.ensureAliasesLoaded();
+  assert.equal(s.hasPersistedAliasEntry(SRC1), false);
+  const stat = h.fs.lstatEntry.bind(h.fs);
+  let release!: () => void;
+  const gate = new Promise<void>(r => { release = r; });
+  let waiting = false;
+  let seen = false;
+  h.fs.lstatEntry = async path => {
+    if (path === DST1) {
+      seen = s.hasPersistedAliasEntry(SRC1);
+      throw new Error("EIO");
+    }
+    if (path === good && !waiting) {
+      waiting = true;
+      await gate;
+    }
+    return stat(path);
+  };
+  await assert.rejects(s.reconcileOnStartup(), /EIO/);
+  assert.equal(seen, false);
+  assert.equal(s.hasPersistedAliasEntry(SRC1), false);
+  for (const supportsV20 of [true, false]) {
+    const injected = await s.onAgentOpenBefore({ agentId: "cold", cwd: SRC1, purpose: "interactive", env: {} }, { supportsV20 });
+    assert.equal(injected?.env?.PASEO_TRY_CANONICAL_CWD, undefined);
+  }
+  const stale = s.resolveGraduatedTarget(good);
+  assert.ok(waiting);
+  h.fs.lstatEntry = stat;
+  await s.reconcileOnStartup();
+  release();
+  assert.equal(await stale, null);
+  assert.equal(await s.resolveGraduatedTarget(good), DST2);
+  assert.equal(await s.resolveGraduatedTarget(SRC1), null);
+  s.close();
+}));
+
+test("F07 pause while preparing waits for conditional publication, including delayed final write", () =>
+  withTempDir(async dir => {
+    let resume!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const staging = new Promise<void>(resolve => { entered = resolve; });
+    const h = buildHarness({ tempDir: dir, writeState: async (path, data) => {
+      await writeStateFileAtomic(path, data);
+      if (data.intents[0]?.targetName !== "second") return;
+      if (path === h.statePath) h.scheduler.onTerminalCreateBefore({ cwd: SRC1 });
+      else {
+        entered();
+        await gate;
+      }
+    } });
+    await h.scheduler.schedule({ sourcePath: SRC1, targetName: "first" });
+    const result = h.scheduler.schedule({ sourcePath: SRC1, targetName: "second" });
+    try {
+      assert.equal(await Promise.race([staging.then(() => "stage"), result.then(() => "resolved")]), "stage");
+      assert.equal((await readStateFile(h.statePath)).intents.length, 0);
+    } finally {
+      resume();
+    }
+    assert.equal((await result).status, "paused");
+    assert.equal((await readStateFile(h.statePath)).intents[0]?.status, "paused");
+    await h.close();
+  }));
+
+test("F07 a throwing scheduled observer cannot reject an already published replacement", () =>
+  withTempDir(async dir => {
+    let fail = false;
+    const h = buildHarness({ tempDir: dir, onEvent: name => {
+      if (fail && name === "scheduled") throw new Error("observer failed");
+    } });
+    await h.scheduler.schedule({ sourcePath: SRC1, targetName: "first" });
+    fail = true;
+    const accepted = await h.scheduler.schedule({ sourcePath: SRC1, targetName: "second" });
+    assert.equal((await readStateFile(h.statePath)).intents[0]?.id, accepted.id);
+    await h.close();
+  }));

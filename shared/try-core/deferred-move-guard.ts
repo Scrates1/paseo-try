@@ -242,6 +242,7 @@ const MAX_ALIAS_WALK_HOPS = 40;
 async function resolveSymlinkTargetWalkingParentSegments(
   fs: FilesystemPort,
   aliasPath: string,
+  checks?: Array<() => boolean>,
 ): Promise<string | null> {
   const st = await fs.lstatEntry(aliasPath).catch(() => null);
   if (st?.isSymlink !== true) return null;
@@ -252,6 +253,8 @@ async function resolveSymlinkTargetWalkingParentSegments(
   if (!rawLink) return null;
   const realParent = await fs.realpath(dirnamePosix(normalizePosix(aliasPath))).then(normalizePosix, () => null);
   if (realParent === null) return null;
+  checks?.push(() => normalizePosix(fs.realpathSync!(dirnamePosix(normalizePosix(aliasPath)))) === realParent);
+  checks?.push(() => fs.readlinkSync?.(aliasPath) === rawLink);
   const step0 = parseDialectSymlinkStep(realParent, rawLink);
   if (step0 === null) return null;
   let resolved = step0.nextRoot;
@@ -273,6 +276,7 @@ async function resolveSymlinkTargetWalkingParentSegments(
       hops += 1;
       if (hops > MAX_ALIAS_WALK_HOPS) return null;
       const nextLink = await fs.readlink(candidate).catch(() => null);
+      checks?.push(() => fs.readlinkSync?.(candidate) === nextLink);
       const nextStep = nextLink ? parseDialectSymlinkStep(resolved, nextLink) : null;
       if (nextStep === null) return null;
       resolved = nextStep.nextRoot;
@@ -280,6 +284,10 @@ async function resolveSymlinkTargetWalkingParentSegments(
       continue;
     }
     if (!node.isDirectory) return null;
+    checks?.push(() => {
+      const current = fs.lstatEntrySync?.(candidate);
+      return current?.isDirectory === true && !current.isSymlink;
+    });
     resolved = candidate;
   }
   return resolved;
@@ -331,12 +339,13 @@ export async function captureMatchingTriesAliases(
   return out;
 }
 
-async function isOldTargetNowOccupied(fs: FilesystemPort, pinnedOldTarget: string | null): Promise<boolean> {
-  if (pinnedOldTarget === null) return false;
-  if (typeof fs.lstatEntrySync === "function") {
-    return fs.lstatEntrySync(pinnedOldTarget) !== null;
+function isOldTargetNowOccupiedSync(fs: FilesystemPort, target: string | null): boolean {
+  try {
+    return target === null || fs.lstatEntrySync?.(target) !== null;
+  } catch {
+    // Optional cleanup cannot veto an already committed move.
+    return true;
   }
-  return (await fs.lstatEntry(pinnedOldTarget).catch(() => undefined)) !== null;
 }
 
 export async function unlinkAliasesAndNotifyUnderFence(params: {
@@ -353,23 +362,27 @@ export async function unlinkAliasesAndNotifyUnderFence(params: {
     const verifiedPaths: string[] = [];
     const verifiedAliases: VerifiedAliasTarget[] = [];
     const pinnedOldTarget = params.expectedOldTargetPath ? normalizePosix(params.expectedOldTargetPath) : null;
-    let oldTargetOccupied = await isOldTargetNowOccupied(params.fs, pinnedOldTarget);
-    if (!oldTargetOccupied) {
+    const fs = params.fs;
+    let oldTargetOccupied = isOldTargetNowOccupiedSync(fs, pinnedOldTarget);
+    if (pinnedOldTarget && !oldTargetOccupied && fs.unlinkSync && fs.readlink && fs.realpathSync && fs.readlinkSync) {
       for (const aliasPath of params.aliasPaths) {
-        if (
-          pinnedOldTarget !== null &&
-          !(await verifyAliasSymlinkPointsToTarget(params.fs, aliasPath, pinnedOldTarget))
-        ) {
-          continue;
-        }
-        if (await isOldTargetNowOccupied(params.fs, pinnedOldTarget)) {
-          oldTargetOccupied = true;
-          break;
-        }
         try {
-          await params.fs.unlink(aliasPath);
+          const checks: Array<() => boolean> = [];
+          const resolved = await resolveSymlinkTargetWalkingParentSegments(fs, aliasPath, checks);
+          if (isOldTargetNowOccupiedSync(fs, pinnedOldTarget)) {
+            oldTargetOccupied = true;
+            break;
+          }
+          // Revalidate every component of the async walk, including relative
+          // parents and raw symlink contents, without yielding before unlink.
+          if (resolved !== pinnedOldTarget || !checks.every(check => check())) continue;
+          if (isOldTargetNowOccupiedSync(fs, pinnedOldTarget)) {
+            oldTargetOccupied = true;
+            break;
+          }
+          fs.unlinkSync(aliasPath);
           verifiedPaths.push(aliasPath);
-          if (pinnedOldTarget !== null) verifiedAliases.push({ aliasPath, targetPath: pinnedOldTarget });
+          verifiedAliases.push({ aliasPath, targetPath: pinnedOldTarget });
         } catch (error) {
           void error;
         }
