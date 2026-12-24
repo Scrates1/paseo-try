@@ -160,34 +160,44 @@ export class NodeFsGitAdapter implements FilesystemPort, GitPort {
 
   async mkdir(path: string) { await fs.mkdir(this.expand(path), { recursive: true }); }
   async mkdirExclusive(path: string, pin?: (value: DirectoryPin) => void) {
+    if (pin) return this.mkdirExclusiveSync(path, pin);
     try {
-      const dir = this.expand(path);
-      if (pin) {
-        // Retain an open handle across clone so an unlinked inode cannot be recycled.
-        fsSync.mkdirSync(dir);
-        const handle = fsSync.opendirSync(dir);
-        try {
-          const created = fsSync.lstatSync(dir, { bigint: true });
-          pin({
-            matches: () => {
-              const cur = fsSync.lstatSync(dir, { bigint: true });
-              return cur.isDirectory() && cur.dev === created.dev && cur.ino === created.ino;
-            },
-            close: () => handle.closeSync(),
-          });
-        } catch (err) {
-          handle.closeSync();
-          throw err;
-        }
-      } else {
-        await fs.mkdir(dir);
-      }
+      await fs.mkdir(this.expand(path));
       return true;
     } catch (error) {
       if (codeOf(error) === "EEXIST") return false;
       throw error;
     }
   }
+  mkdirSync(path: string) { fsSync.mkdirSync(this.expand(path), { recursive: true }); }
+  mkdirExclusiveSync(path: string, pin: (value: DirectoryPin) => void) {
+    const dir = this.expand(path);
+    try {
+      fsSync.mkdirSync(dir);
+    } catch (error) {
+      if (codeOf(error) === "EEXIST") return false;
+      throw error;
+    }
+    // Retain an open handle across clone so an unlinked inode cannot be recycled.
+    const handle = fsSync.opendirSync(dir);
+    try {
+      const created = fsSync.lstatSync(dir, { bigint: true });
+      pin({
+        matches: (atPath = path) => {
+          const cur = fsSync.lstatSync(this.expand(atPath), { bigint: true });
+          return cur.isDirectory() && cur.dev === created.dev && cur.ino === created.ino;
+        },
+        close: () => handle.closeSync(),
+      });
+      return true;
+    } catch (err) {
+      handle.closeSync();
+      throw err;
+    }
+  }
+  rmdirEmptySync(path: string) { fsSync.rmdirSync(this.expand(path)); }
+  renameSync(from: string, to: string) { fsSync.renameSync(this.expand(from), this.expand(to)); }
+  touchSync(path: string, ms: number) { fsSync.utimesSync(this.expand(path), ms / 1000, ms / 1000); }
   async touch(path: string, ms = Date.now()) { await fs.utimes(this.expand(path), ms / 1000, ms / 1000); }
   async rename(from: string, to: string) { await fs.rename(this.expand(from), this.expand(to)); }
   async symlink(target: string, link: string) {

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import {
   AsyncLockRegistry,
@@ -65,6 +66,7 @@ import {
   journalRecordOverlapsPair,
   readStateFile,
   suppressionJournalPath,
+  withoutPreparedReplacement,
   writeStateFileAtomic,
   writeSuppressionJournalAtomic,
   type DeferredGraduateSchedulerOptions,
@@ -84,6 +86,8 @@ export class SchedulerStateCore {
   readonly locks: AsyncLockRegistry;
   readonly stowFence: AsyncLockRegistry;
   readonly fsMoveFence: AsyncLockRegistry | undefined;
+  readonly writerContext = new AsyncLocalStorage<{ active: boolean }>();
+  #replayNotifications?: Array<() => void>;
   readonly persistLocks = new AsyncLockRegistry();
   readonly suppressionLocks = new AsyncLockRegistry();
   readonly getRuntime: () => Promise<SchedulerRuntimeContext | null>;
@@ -191,8 +195,19 @@ export class SchedulerStateCore {
     this.suppressionPath = suppressionJournalPath(this.statePath);
     this.now = options.now ?? (() => Date.now());
     this.onEvent = options.onEvent;
-    this.readState = options.readState ?? readStateFile;
-    this.writeState = options.writeState ?? writeStateFileAtomic;
+    const reader = options.readState;
+    this.readState = reader ? async path => withoutPreparedReplacement(await reader(path)) : readStateFile;
+    const writer = options.writeState;
+    this.writeState = writer ? (path, data) => {
+      const context = { active: true };
+      return this.writerContext.run(context, async () => {
+        try {
+          await writer(path, data);
+        } finally {
+          context.active = false;
+        }
+      });
+    } : writeStateFileAtomic;
     this.bootUuid = randomUUID();
     this.pluginBootAtMs = this.now();
     this.lineage = new EventLineageTracker(() => {
@@ -206,8 +221,17 @@ export class SchedulerStateCore {
   }
 
   emit(event: string, detail?: Record<string, unknown>): void {
+    if (this.#replayNotifications) {
+      this.#replayNotifications.push(() => this.emit(event, detail));
+      return;
+    }
     this.witness.lifecycleEmissionCount += 1;
-    this.onEvent?.(event, detail);
+    try {
+      void Promise.resolve(this.onEvent?.(event, detail)).catch(() => undefined);
+    } catch (error) {
+      // Observer failures cannot reverse a state change or reject a committed operation.
+      void error;
+    }
   }
 
   nextMutationSeq(): number {
@@ -730,19 +754,24 @@ export class SchedulerStateCore {
     for (const entry of this.worktreeRealpathByKey.values()) distinctCanonicals.add(entry.canonicalPath);
     for (const canon of distinctCanonicals) this.reconcileCanonicalWorktreeClass(canon);
 
+    const notifications: Array<() => void> = [];
+    this.#replayNotifications = notifications;
     this.replayAliases = recoveryState.graduatedAliases;
     this.replayingPreReconcile = true;
     try {
       this.recomputeAllIntentsFromCaches();
-      while (this.preReconcileEvents.length > 0) this.preReconcileEvents.shift()!();
-      this.preReconcileManualMutations.length = 0;
+      for (const apply of this.preReconcileEvents) apply();
       this.recomputeAllIntentsFromCaches();
     } finally {
+      this.#replayNotifications = undefined;
       this.replayAliases = undefined;
       this.replayingPreReconcile = false;
     }
     this.publishAliases(recoveryState.graduatedAliases);
+    this.preReconcileEvents.length = 0;
+    this.preReconcileManualMutations.length = 0;
     this.mapsRestored = true;
+    for (const notify of notifications) notify();
     await this.persistSafely({ allowWhenClosed: true });
     this.reconciled = true;
   }

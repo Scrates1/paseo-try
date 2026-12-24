@@ -335,7 +335,7 @@ function collectTlaNextBranchActions(expr: string, scope: TlaScope): string[] {
   const diagnostic = "Unnamed state-changing Next branch " + s;
   const q = /^\\[EA]\b([^:]+):([\s\S]+)$/.exec(s);
   if (q) {
-    const domain = q[1]!.split(/\\in\b/)[1];
+    const domain = /\\in\b([\s\S]*)/.exec(q[1]!)?.[1];
     assert.ok(!domain || tlaGuard(domain, scope), diagnostic);
     return collectTlaNextBranchActions(q[2]!, withNames(scope, boundNames(s)));
   }
@@ -2217,6 +2217,10 @@ Next ==
 `;
 
 const guardedCases = [
+  String.raw`  \/ ExtraTransition
+  \/ UNCHANGED
+       vars`,
+  String.raw`  \/ \E k \in {gen \in {done}} : ExtraTransition`,
   String.raw`  \* (*
   \/ ExtraTransition
   \* *)`,
@@ -2229,6 +2233,9 @@ const guardedCases = [
   String.raw`  \/ \A k \in {gen} : Guard(k) /\ ExtraTransition`,
 ];
 const anonymousCases = [
+  String.raw`  \/ \E k \in {gen \in {done'}} : Step(k)`,
+  String.raw`  \/ UNCHANGED
+       <<gen>> /\ done' = TRUE`,
   String.raw`  \/ Step(gen) /\ gen' = 2`,
   String.raw`  \/ (Ready /\ (Step(gen) /\ (done' = TRUE)))`,
   String.raw`  \/ IF gen' = 1 THEN ExtraTransition ELSE Step(gen)`,

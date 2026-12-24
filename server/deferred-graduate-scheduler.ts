@@ -97,6 +97,7 @@ export class DeferredGraduateScheduler {
   readonly #st: SchedulerStateCore;
   readonly #settleMs: number;
   #timer: ReturnType<typeof setInterval> | null = null;
+  #tickDeferred = false;
   #tickInFlight: Promise<void> | null = null;
   #reconcilePromise: Promise<void> | null = null;
 
@@ -690,11 +691,19 @@ export class DeferredGraduateScheduler {
     if (changed) await this.#st.persistSafely({ allowWhenClosed: true });
   }
 
-  // Poll Tick & Execution
-
   async tick(): Promise<void> {
     this.#st.witness.tickCalls += 1;
     if (this.#st.closed) return;
+    if (this.#st.writerContext.getStore()?.active) {
+      // A writer cannot join its own tick or wait for another write in its queue.
+      if (this.#tickInFlight || this.#tickDeferred) return;
+      this.#tickDeferred = true;
+      void this.#st.flushPersistence().then(() => {
+        this.#tickDeferred = false;
+        return this.tick();
+      }).catch(() => undefined);
+      return;
+    }
     if (this.#tickInFlight !== null) return this.#tickInFlight;
     const run = this.#runTick();
     this.#tickInFlight = run;

@@ -333,7 +333,20 @@ export class MemoryFs implements FilesystemPort {
     return true;
   }
 
+  mkdirExclusiveSync(targetPath: string, pin: (value: DirectoryPin) => void): boolean {
+    const path = this.#lpath(targetPath);
+    if (this.nodes.has(path)) return false;
+    this.mkdirSync(path);
+    const node = this.nodes.get(path);
+    pin({ matches: (at = path) => node !== undefined && this.nodes.get(this.#lpath(at)) === node, close: () => undefined });
+    return true;
+  }
+
   async mkdir(targetPath: string): Promise<void> {
+    this.mkdirSync(targetPath);
+  }
+
+  mkdirSync(targetPath: string): void {
     this.#record(`mkdir ${targetPath}`);
     const p = normalizePosix(targetPath);
     if (this.nodes.has(p)) return;
@@ -341,6 +354,10 @@ export class MemoryFs implements FilesystemPort {
   }
 
   async touch(targetPath: string, timeMs?: number): Promise<void> {
+    this.touchSync(targetPath, timeMs);
+  }
+
+  touchSync(targetPath: string, timeMs?: number): void {
     this.#record(`touch ${targetPath}`);
     const real = this.resolve(targetPath);
     const node = this.nodes.get(real) as MemNode;
@@ -348,6 +365,10 @@ export class MemoryFs implements FilesystemPort {
   }
 
   async rename(oldPath: string, newPath: string): Promise<void> {
+    this.renameSync(oldPath, newPath);
+  }
+
+  renameSync(oldPath: string, newPath: string): void {
     this.#record(`rename ${oldPath} -> ${newPath}`);
     if (this.failRename) throw fsError("EIO", oldPath);
     const from = this.#lpath(oldPath);
@@ -429,6 +450,10 @@ export class MemoryFs implements FilesystemPort {
   }
 
   async rmdirEmpty(targetPath: string): Promise<void> {
+    this.rmdirEmptySync(targetPath);
+  }
+
+  rmdirEmptySync(targetPath: string): void {
     this.#record(`rmdir ${targetPath}`);
     const p = this.#lpath(targetPath);
     const node = this.nodes.get(p);

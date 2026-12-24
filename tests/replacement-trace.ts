@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AsyncLockRegistry, LifecycleService } from "../shared/try-core/index.ts";
@@ -29,8 +29,9 @@ async function record(phase: string, action?: string) {
   lines.push(JSON.stringify({ action, state: { phase, memory, disk, paused, retired } }));
 }
 
-function start(): DeferredGraduateScheduler {
+function start(rawReader = false): DeferredGraduateScheduler {
   return new DeferredGraduateScheduler({
+    readState: rawReader ? async path => JSON.parse(await readFile(path, "utf8")) : undefined,
     fs, statePath, pollIntervalMs: 0, locks: new AsyncLockRegistry(), stowFenceLocks: new AsyncLockRegistry(),
     getRuntime: async () => ({ fs, git, host, lifecycle, ...roots }),
     writeState: async (path, data) => {
@@ -59,7 +60,7 @@ async function restart() {
   scheduler.close();
   await scheduler.flushPersistence();
   await record("down", "Crash");
-  scheduler = start();
+  scheduler = start(true);
   await scheduler.reconcileOnStartup();
   await record("idle", "Recover");
 }

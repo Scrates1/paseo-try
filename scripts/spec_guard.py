@@ -379,13 +379,8 @@ def _has_forbidden_action_syntax(expr: str) -> bool:
         return True
     if re.search(r"\b(?:IF|THEN|ELSE|CASE|OTHER|CHOOSE)\b", expr) is not None:
         return True
-    for m in re.finditer(r"\bUNCHANGED\b[ \t]*([A-Za-z_<][A-Za-z0-9_]*|<<)?", expr):
-        target = (m.group(1) or "").strip()
-        if target != "vars":
-            return True
-    if re.search(r"(?<!UNCHANGED )(?<!UNCHANGED  )\bvars\b", re.sub(r"\bUNCHANGED[ \t]+vars\b", "", expr)) is not None:
-        return True
-    return False
+    remaining = re.sub(r"\bUNCHANGED\s+vars\b", " ", expr)
+    return re.search(r"\b(?:UNCHANGED|vars)\b", remaining) is not None
 
 
 def _is_pure_value_or_guard_expr(
@@ -503,7 +498,7 @@ def _guarantees_unconditional_unchanged_vars(
     s = _unwrap_outer_parens(expr)
     if not s or not _is_pure_value_or_guard_expr(s, ops, allowed_symbols, stack):
         return False
-    if re.fullmatch(r"UNCHANGED[ \t]+vars", s):
+    if re.fullmatch(r"UNCHANGED\s+vars", s):
         return True
     m_quant = re.match(r"^\\[EA]\b([^:]+):([\s\S]+)$", s)
     if m_quant is not None:

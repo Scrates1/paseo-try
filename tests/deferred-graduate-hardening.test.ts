@@ -1664,3 +1664,109 @@ test("F07 a throwing scheduled observer cannot reject an already published repla
     assert.equal((await readStateFile(h.statePath)).intents[0]?.id, accepted.id);
     await h.close();
   }));
+
+test("A1 reentrant writer tick defers only its own poll and drains the second armed intent", () =>
+  withTempDir(async dir => {
+    const other = buildHarness({ tempDir: dir, statePath: join(dir, "other.json") });
+    await other.scheduler.schedule({ sourcePath: SRC1, targetName: "other" });
+    const second = TRIES + "/second";
+    let entered = false;
+    let settled!: () => void;
+    const drained = new Promise<void>(resolve => { settled = resolve; });
+    const h = buildHarness({
+      tempDir: dir,
+      onEvent: (name, detail) => {
+        if (name === "settling" && detail?.sourcePath === second) settled();
+      },
+      writeState: async (path, data) => {
+        await writeStateFileAtomic(path, data);
+        if (entered || !data.preparedReplacementId) return;
+        entered = true;
+        await other.scheduler.tick();
+        assert.equal(other.scheduler.getSummary(SRC1)?.status, "settling");
+        await h.scheduler.tick();
+        h.host.workspaces = [makeWorkspace({ workspaceId: "after", projectId: "p", cwd: "/r/after" })];
+        h.scheduler.onWorkspaceDirectoryUpsert({ id: "after", projectId: "p", workspaceDirectory: "/r/after" });
+      },
+    });
+    h.fs.addDir(second);
+    await h.scheduler.schedule({ sourcePath: SRC1, targetName: "first" });
+    await h.scheduler.schedule({ sourcePath: second, targetName: "second" });
+    let timer!: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("reentrant tick did not drain")), 4000);
+    });
+    try {
+      await Promise.race([deadline, Promise.all([drained, h.scheduler.schedule({ sourcePath: SRC1, targetName: "next" })])]);
+      assert.equal(entered, true);
+      await h.scheduler.flushPersistence();
+      const saved = await readStateFile(h.statePath);
+      assert.equal(saved.intents.find(i => i.sourcePath === second)?.status, "settling");
+      assert.equal(saved.persistedKnownWorkspaces?.after?.cwd, "/r/after");
+      await h.close();
+      await other.close();
+    } finally {
+      clearTimeout(timer);
+    }
+  }));
+
+test("A2 custom raw state reader discards prepared replacement across consecutive boots", () =>
+  withTempDir(async dir => {
+    let fail = false;
+    const h = buildHarness({ tempDir: dir, writeState: async (path, data) => {
+      if (fail) throw new Error("EIO");
+      await writeStateFileAtomic(path, data);
+      if (data.preparedReplacementId) fail = true;
+    } });
+    await h.scheduler.schedule({ sourcePath: SRC1, targetName: "first" });
+    await assert.rejects(h.scheduler.schedule({ sourcePath: SRC1, targetName: "rejected" }), /EIO/);
+    await h.close();
+    const readState = async (path: string): Promise<PersistedStateFile> => JSON.parse(await fs.readFile(path, "utf8"));
+    assert.ok((await readState(h.statePath)).preparedReplacementId);
+    for (let boot = 0; boot < 2; boot++) {
+      const scheduler = new DeferredGraduateScheduler({
+        fs: h.fs, statePath: h.statePath, readState, locks: new AsyncLockRegistry(),
+        stowFenceLocks: new AsyncLockRegistry(), pollIntervalMs: 0,
+      });
+      await scheduler.reconcileOnStartup();
+      assert.equal(scheduler.getSummary(SRC1), null);
+      assert.deepEqual((await readState(h.statePath)).intents, []);
+      assert.equal((await readState(h.statePath)).preparedReplacementId, undefined);
+      scheduler.close();
+    }
+  }));
+
+test("A3 throwing alias observer sees committed aliases and cannot discard buffered events", () =>
+  withTempDir(async dir => {
+    const observed: boolean[] = [];
+    const h = buildHarness({ tempDir: dir, onEvent: (event, detail) => {
+      if (event !== "alias_published") return;
+      observed.push(h.scheduler.hasPersistedAliasEntry(String(detail?.sourcePath)));
+      throw new Error("observer");
+    } });
+    h.scheduler.recordGraduatedAlias({ sourcePath: SRC1, targetPath: DST1 });
+    h.scheduler.recordGraduatedAlias({ sourcePath: TRIES + "/second", targetPath: DST2 });
+    await h.scheduler.reconcileOnStartup();
+    await h.close();
+    assert.deepEqual(observed, [true, true]);
+    assert.equal((await readStateFile(h.statePath)).graduatedAliases.length, 2);
+  }));
+
+test("A3 failed replay retains staged aliases and remaining callbacks for retry", () =>
+  withTempDir(async dir => {
+    const core = new SchedulerStateCore({ fs: new MemoryFs(), statePath: join(dir, "state.json"),
+      locks: new AsyncLockRegistry(), stowFenceLocks: new AsyncLockRegistry() });
+    let fail = true;
+    core.runOrBufferMapMutation(() => core.replayAliases!.set(SRC1, {
+      sourcePath: SRC1, targetPath: DST1, graduatedAtMs: 100,
+    }));
+    core.runOrBufferMapMutation(() => {
+      if (fail) throw new Error("replay failure");
+    });
+    await assert.rejects(core.runStartupReconciliation(), /replay failure/);
+    assert.equal(core.graduatedAliases.size, 0);
+    fail = false;
+    await core.runStartupReconciliation();
+    assert.equal(core.graduatedAliases.get(SRC1)?.targetPath, DST1);
+    assert.equal(core.preReconcileEvents.length, 0);
+  }));

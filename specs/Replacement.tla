@@ -1,5 +1,5 @@
 ------------------------- MODULE Replacement -------------------------
-CONSTANTS BrokenPrepare, BrokenPause, BrokenRetire
+CONSTANTS BrokenPrepare, BrokenPause, BrokenRetire, BrokenWriter, BrokenRead
 VARIABLES phase, memory, disk, paused, retired
 vars == <<phase, memory, disk, paused, retired>>
 
@@ -51,7 +51,9 @@ Invalidate ==
   /\ memory' = "none"
   /\ UNCHANGED <<phase, disk, paused>>
 
+\* A writer awaiting its own queued tick prevents either outcome.
 Commit ==
+  /\ ~BrokenWriter
   /\ phase = "pending"
   /\ ~retired
   /\ phase' = "accepted"
@@ -59,6 +61,7 @@ Commit ==
   /\ UNCHANGED <<memory, paused, retired>>
 
 Reject ==
+  /\ ~BrokenWriter
   /\ phase = "pending"
   /\ phase' = "rejected"
   /\ memory' = "none"
@@ -74,7 +77,7 @@ Crash ==
 Recover ==
   /\ phase = "down"
   /\ phase' = "idle"
-  /\ memory' = disk
+  /\ memory' = IF BrokenRead /\ ~retired /\ disk = "none" THEN "paused" ELSE disk
   /\ UNCHANGED <<disk, paused, retired>>
 
 Next ==
@@ -94,6 +97,7 @@ RejectionInert == phase = "rejected" => disk = "none"
 RecoveryMatchesDisk == phase = "idle" => memory = disk
 
 Finish == Commit \/ Reject
+WriterCanFinish == phase = "pending" => ENABLED Finish
 LiveSpec ==
   /\ Init
   /\ [][Next]_vars

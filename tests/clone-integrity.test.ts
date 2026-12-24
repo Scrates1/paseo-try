@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,18 +24,18 @@ async function onDisk(run: (fs: NodeFsGitAdapter, root: string, locks: AsyncLock
 for (const failure of ["false", "throw", "swap", "sentinel"]) {
   test("F03 partial initialization retains foreign entries on " + failure, () =>
     onDisk(async (fs, triesRoot, locks) => {
-      const create = fs.mkdirExclusive.bind(fs);
+      const create = fs.mkdirExclusiveSync.bind(fs);
       let foreign = "";
-      fs.mkdirExclusive = async (...args) => {
+      fs.mkdirExclusiveSync = (...args) => {
         const [path] = args;
         if (failure === "sentinel" ? !path.includes("/.owner-") : !path.endsWith("/repo")) return create(...args);
         foreign = path;
         if (failure === "swap") {
-          await create(...args);
-          await fs.rename(path, path + "-moved");
+          create(...args);
+          fs.renameSync(path, path + "-moved");
         }
-        await mkdir(path);
-        await writeFile(path + "/note", "foreign");
+        mkdirSync(path);
+        writeFileSync(path + "/note", "foreign");
         if (failure === "throw") throw new Error("EIO");
         return failure === "swap";
       };
@@ -63,9 +64,9 @@ for (const phase of ["timeout", "success", "placeholder"]) {
       if (phase === "timeout") throw new Error("timeout");
       return { branch: "main" };
     };
-    const remove = fs.rmdirEmpty.bind(fs);
-    fs.rmdirEmpty = async path => {
-      await remove(path);
+    const remove = fs.rmdirEmptySync.bind(fs);
+    fs.rmdirEmptySync = path => {
+      remove(path);
       if (phase === "placeholder" && !path.includes(".paseo-try-clone-")) swap();
     };
     const locks = new AsyncLockRegistry();
@@ -105,10 +106,10 @@ test("F03 reserves canonical and raw staging box and preserves unrelated sibling
 test("F03 no exclusive create capability leaves a foreign placeholder untouched", async () => {
   const fs = new MemoryFs();
   const git = new FakeGit(fs);
-  const mkdir = fs.mkdir.bind(fs);
+  const mkdir = fs.mkdirSync.bind(fs);
   let attempted = false;
-  Object.assign(fs, { mkdirExclusive: undefined });
-  fs.mkdir = async path => {
+  Object.assign(fs, { mkdirExclusive: undefined, mkdirExclusiveSync: undefined });
+  fs.mkdirSync = path => {
     if (path !== "/tries") attempted = true;
     return mkdir(path);
   };
@@ -118,12 +119,13 @@ test("F03 no exclusive create capability leaves a foreign placeholder untouched"
 
 test("F03 a missing pin cannot authorize cleanup or publication", () =>
   onDisk(async (fs, triesRoot, locks) => {
-    const create = fs.mkdirExclusive.bind(fs);
+    const create = fs.mkdirExclusiveSync.bind(fs);
     let unproven = "";
-    fs.mkdirExclusive = (...args) => {
+    fs.mkdirExclusiveSync = (...args) => {
       if (!args[0].endsWith("/repo")) return create(...args);
       unproven = args[0];
-      return create(unproven);
+      mkdirSync(unproven);
+      return true;
     };
     fs.cloneRepository = async () => { throw new Error("must not clone"); };
     await assert.rejects(prepareCloneDirectory({ ...defaults, fs, git: fs, locks, triesRoot }, input), { code: "ERR_SOURCE_REPLACED" });
@@ -142,3 +144,51 @@ test("F03 replaced empty clone target survives exact inode reuse", async () => {
   await assert.rejects(prepareCloneDirectory({ ...defaults, fs, git, locks: new AsyncLockRegistry(), triesRoot: "/tries" }, input), /timeout/);
   assert.ok(fs.nodes.has(target));
 });
+
+for (const boundary of ["publish", "failure", "placeholder", "residue"]) {
+  test("B1 lifecycle clone has no asynchronous directory handoff at " + boundary, () =>
+    onDisk(async (fs, root, locks) => {
+      const triesRoot = root + "/tries";
+      const lifecycle = new LifecycleService({ fs, git: fs, host: new FakeHost(), locks },
+        { triesRoot, codeRoot: root + "/code", trashRoot: root + "/trash" });
+      const rename = fs.rename.bind(fs);
+      const remove = fs.rmdirEmpty.bind(fs);
+      let repo = "";
+      let replaced = "";
+      async function substitute(path: string) {
+        await rename(path, root + "/displaced");
+        await mkdir(path);
+        replaced = path;
+      }
+      fs.cloneRepository = async ({ targetDir }) => {
+        repo = targetDir;
+        assert.deepEqual(await fs.listEntries(repo), []);
+        if (boundary !== "failure") await writeFile(repo + "/original", "clone");
+        if (boundary === "failure" || boundary === "residue") throw new Error("timeout");
+        return { branch: "main" };
+      };
+      fs.rename = async (from, to) => {
+        if (from === repo && (boundary === "publish" || boundary === "residue")) {
+          await substitute(from);
+          await writeFile(from + "/foreign", "not cloned");
+        }
+        await rename(from, to);
+      };
+      fs.rmdirEmpty = async path => {
+        if ((boundary === "failure" && path === repo) ||
+            (boundary === "placeholder" && dirnamePosix(path) === triesRoot)) await substitute(path);
+        await remove(path);
+      };
+      const op = lifecycle.prepareCloneDir(input);
+      if (boundary === "failure" || boundary === "residue") await assert.rejects(op, /timeout/);
+      else {
+        const result = await op;
+        assert.ok(await fs.lexists(result.cwd + "/original"));
+        assert.equal(await fs.lexists(result.cwd + "/foreign"), false);
+      }
+      assert.ok(repo);
+      assert.equal(replaced, "", "queued directory operation allowed substitution");
+      assert.equal(locks.reservations.hasConflictingReservation(triesRoot), false);
+      if (boundary !== "residue") assert.equal(await fs.lexists(dirnamePosix(repo)), false);
+    }));
+}

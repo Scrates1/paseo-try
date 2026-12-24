@@ -224,7 +224,7 @@ export interface GitLayoutInspection {
 // ---------------------------------------------------------------------------
 
 export interface DirectoryPin {
-  matches(): boolean;
+  matches(atPath?: string): boolean;
   close(): void;
 }
 
@@ -255,6 +255,12 @@ export interface FilesystemPort {
   /** Removes a single directory ONLY when it is completely empty (throws ENOTEMPTY otherwise). */
   rmdirEmpty?(targetPath: string): Promise<void>;
   realpath(targetPath: string): Promise<string>;
+  /** Clone ownership checks and their mutations must run without an asynchronous handoff. */
+  mkdirSync?(targetPath: string): void;
+  mkdirExclusiveSync?(targetPath: string, pin: (value: DirectoryPin) => void): boolean;
+  rmdirEmptySync?(targetPath: string): void;
+  renameSync?(from: string, to: string): void;
+  touchSync?(path: string, timeMs: number): void;
   readonly listEntriesSync?: (rootPath: string) => readonly RawDirEntry[];
   readonly lstatEntrySync?: (targetPath: string) => LstatInfo | null;
   readonly realpathSync?: (targetPath: string) => string;

@@ -25,7 +25,6 @@ import {
   dirnamePosix,
   normalizeNodeIdentity,
 } from "../shared/try-core/index.ts";
-import type { FilesystemPort } from "../shared/try-core/index.ts";
 import { FakeGit, FakeHost, MemoryFs, makeProject, makeWorkspace } from "./fakes.ts";
 
 const { default: contributeServer } = await import("../index.server.ts");
@@ -202,7 +201,7 @@ test("F-02: renameEntry re-verifies unchanged canonical paths and reservations a
 
 test("F-03: prepareCloneDir tracks ownedStagingIdentity so pre-existing or replaced stagingDir containing note.txt is NEVER deleted", async () => {
   // (a) Pre-existing stagingDir containing note.txt when mkdirExclusive returns false / throws -> note.txt preserved!
-  const fsPre = new MemoryFs() as MemoryFs & { mkdirExclusive?: FilesystemPort["mkdirExclusive"] };
+  const fsPre = new MemoryFs();
   fsPre.addDir(TRIES);
   fsPre.addDir(CODE);
   let forcedCandidate = "";
@@ -214,14 +213,14 @@ test("F-03: prepareCloneDir tracks ownedStagingIdentity so pre-existing or repla
     }
     return origLexists(p);
   };
-  fsPre.mkdirExclusive = async (p: string) => {
+  const create = fsPre.mkdirExclusiveSync.bind(fsPre);
+  fsPre.mkdirExclusiveSync = (p, pin) => {
     if (p === forcedCandidate) {
       fsPre.addDir(p);
       fsPre.addFile(`${p}/note.txt`);
       throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
     }
-    fsPre.addDir(p);
-    return true;
+    return create(p, pin);
   };
   const lcPre = new LifecycleService(
     { fs: fsPre, git: new FakeGit(fsPre), host: new FakeHost() },

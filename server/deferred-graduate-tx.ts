@@ -485,12 +485,7 @@ export async function executeScheduleTransaction(params: {
       }
       return { summary: intentToSummary(intent, settleMs), targetPath };
     });
-    try {
-      st.emit("scheduled", { sourcePath: canonicalSource, targetPath: result.targetPath });
-    } catch (error) {
-      // A notification failure cannot turn a committed schedule into a rejection.
-      void error;
-    }
+    st.emit("scheduled", { sourcePath: canonicalSource, targetPath: result.targetPath });
     return result.summary;
   });
 }

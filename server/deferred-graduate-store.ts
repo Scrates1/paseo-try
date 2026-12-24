@@ -250,6 +250,12 @@ function emptyStateFile(): PersistedStateFile {
   };
 }
 
+export function withoutPreparedReplacement(state: PersistedStateFile): PersistedStateFile {
+  const { preparedReplacementId, ...committed } = state;
+  if (typeof preparedReplacementId !== "string") return committed;
+  return { ...committed, intents: state.intents.filter(i => i?.id !== preparedReplacementId) };
+}
+
 export async function readStateFile(filePath: string): Promise<PersistedStateFile> {
   let text: string;
   try {
@@ -278,12 +284,12 @@ export async function readStateFile(filePath: string): Promise<PersistedStateFil
     typeof raw.mutationSeq === "number" && Number.isInteger(raw.mutationSeq) && raw.mutationSeq >= 0
       ? raw.mutationSeq
       : 0;
-  return {
+  return withoutPreparedReplacement({
     version: 1,
     mutationSeq,
     liftedSuppressionSeqById: decodeNonNegativeIntMap(raw.liftedSuppressionSeqById),
-    intents: raw.intents.filter(i => typeof raw.preparedReplacementId !== "string" ||
-      !isPlainObject(i) || i.id !== raw.preparedReplacementId) as readonly PersistedDeferredIntent[],
+    preparedReplacementId: typeof raw.preparedReplacementId === "string" ? raw.preparedReplacementId : undefined,
+    intents: raw.intents as readonly PersistedDeferredIntent[],
     pendingRecoveryOpens: raw.pendingRecoveryOpens as readonly PendingRecoveryOpen[],
     graduatedAliases: raw.graduatedAliases as readonly PersistedGraduatedAlias[],
     verifiedLineageEdges: decodeStringMap(raw.verifiedLineageEdges),
@@ -300,7 +306,7 @@ export async function readStateFile(filePath: string): Promise<PersistedStateFil
     persistedKnownLiveAgents: decodeKnownAgentLocations(raw.persistedKnownLiveAgents, true),
     persistedKnownAgentLocations: decodeKnownAgentLocations(raw.persistedKnownAgentLocations, false),
     hasVerifiedEdgeProvenance,
-  };
+  });
 }
 
 // Only the atomic file adapter may turn a paused envelope into a publishable

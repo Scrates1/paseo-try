@@ -9,6 +9,8 @@ SPEC = "specs/Replacement.tla"
 CONFIG = "specs/Replacement.cfg"
 MUTATIONS = {
     "Prepare": "PreparationInert",
+    "Writer": "WriterCanFinish",
+    "Read": "RecoveryMatchesDisk",
     "Pause": "PauseDurable",
     "Retire": "RetiredNeverRestarts",
 }

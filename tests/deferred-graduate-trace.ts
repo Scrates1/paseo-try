@@ -408,6 +408,7 @@ async function createHarness(scenario: string, nonce: string): Promise<TraceHarn
   const rawLines: string[] = [];
   let schedulerRef!: DeferredGraduateScheduler;
   let harness!: TraceHarness;
+  const observerErrors: unknown[] = [];
   const clock = { nowMs: 1_000 };
 
   instrumentFencesAndMoves({ fs, git, host, fsMoveLocks, getHarness: () => harness });
@@ -428,7 +429,13 @@ async function createHarness(scenario: string, nonce: string): Promise<TraceHarn
     pollIntervalMs: 60_000, settleMs: SETTLE_MS, admissionStallMs: STALL_MS,
     now: () => clock.nowMs,
     getRuntime: async () => ({ fs, git, host, lifecycle, triesRoot: TRIES_ROOT, codeRoot: CODE_ROOT }),
-    onEvent: (event, detail) => handleSchedulerEvent(harness, host, event, detail),
+    onEvent: (event, detail) => {
+      try {
+        handleSchedulerEvent(harness, host, event, detail);
+      } catch (error) {
+        observerErrors.push(error);
+      }
+    },
     writeState: async (filePath: string, data: PersistedStateFile) => {
       if (data.intents.some((i) => i.status === "claiming") && harness.onClaimPersistHook !== null) {
         const hook = harness.onClaimPersistHook;
@@ -469,6 +476,7 @@ async function createHarness(scenario: string, nonce: string): Promise<TraceHarn
       scheduler.close();
       await scheduler.flushPersistence();
       await rm(tempDir, { recursive: true, force: true });
+      if (observerErrors.length) throw observerErrors[0];
     },
   };
   await scheduler.ensureReady();

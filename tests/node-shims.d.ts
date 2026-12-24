@@ -5,6 +5,13 @@
  * imports any of these modules (enforced by tests/core-purity.test.ts).
  */
 
+declare module "node:async_hooks" {
+  export class AsyncLocalStorage<T> {
+    getStore(): T | undefined;
+    run<R>(store: T, run: () => R): R;
+  }
+}
+
 declare module "node:test" {
   type TestFn = (t: unknown) => void | Promise<void>;
   export function test(name: string, fn: TestFn): Promise<void>;
@@ -55,7 +62,8 @@ declare module "node:fs" {
   export function readdirSync(path: string, options: { withFileTypes: true }): Dirent[];
   export function existsSync(path: string): boolean;
   export function unlinkSync(path: string): void;
-  export function mkdirSync(path: string): void;
+  export function mkdirSync(path: string, options?: { recursive: boolean }): void;
+  export function rmdirSync(path: string): void;
   export function opendirSync(path: string): { closeSync(): void };
   export function lstatSync(path: string, options: { bigint: true }): { isDirectory(): boolean; dev: bigint; ino: bigint };
   export function lstatSync(path: string): Stats;
