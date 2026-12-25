@@ -306,6 +306,10 @@ describe("lifecycle: graduate", () => {
     assert.equal(r2.symlinkWarning, null);
     assert.equal(await noLink.fs.lexists(SRC), false);
   });
+});
+
+describe("lifecycle: graduate session & observation guards", () => {
+  const SRC = `${TRIES}/2026-12-01-proj`;
 
   it("blocks active sessions on any alias path, idle attention agents and managed worktrees", async () => {
     {
@@ -468,7 +472,9 @@ describe("lifecycle: cleanup modes", () => {
     const result = await svc.cleanupEntries({ targetPaths: [`${CODE}/main`], mode: "trash" });
     assert.equal(result.blocked[0]?.code, "ERR_UNSUPPORTED_GIT_LAYOUT");
   });
+});
 
+describe("lifecycle: cleanup stow & sandbox guards", () => {
   it("blocks trash of a code project when an agent runs on its legacy tries alias path", async () => {
     const { fs, host, svc } = setup();
     fs.addDir(`${CODE}/foo`);
@@ -695,6 +701,10 @@ describe("regression B2: whole-projectId sibling closure", () => {
     assert.ok(!fs.log.some((l) => l.startsWith("rename")));
     assert.equal((await fs.lstatEntry(EXP))?.isDirectory, true);
   });
+});
+
+describe("regression B2: manual stow, unlink_alias & catalog sibling closure", () => {
+  const EXP = `${TRIES}/2026-12-01-exp`;
 
   it("manual stow: archive -> re-observe -> unregister, phase B abort, pins and fence", async () => {
     {
@@ -740,6 +750,11 @@ describe("regression B2: whole-projectId sibling closure", () => {
       assert.ok(host.calls.lastIndexOf("observe") > host.calls.indexOf("archive ws1"), "re-observed before unregister");
     }
   });
+});
+
+describe("regression B2: unlink_alias & catalog sibling closure", () => {
+  const EXP = `${TRIES}/2026-12-01-exp`;
+  const MANAGED_WT = "/h/.paseo/worktrees/0cx/feat-a";
 
   it("unlink_alias never unregisters a legacy projectId that still owns codeRoot sessions", async () => {
     const { fs, host, svc } = setup();
@@ -780,7 +795,21 @@ describe("regression B2: whole-projectId sibling closure", () => {
   });
 
   it("catalog unions sibling workspaces of matched projects (managed worktree activity)", async () => {
-    const { fs, host } = exampleA();
+    const { fs, host } = setup();
+    fs.addDir(EXP);
+    host.projects = [makeProject("p1", EXP)];
+    host.workspaces = [
+      makeWorkspace({ workspaceId: "ws-main", cwd: EXP, projectId: "p1", pinnedAt: 1 }),
+      makeWorkspace({
+        workspaceId: "ws-wt",
+        cwd: MANAGED_WT,
+        projectId: "p1",
+        kind: "worktree",
+        isPaseoManagedWorktree: true,
+        status: "running",
+      }),
+    ];
+    host.agents = [makeAgent({ agentId: "ag-wt", cwd: MANAGED_WT, workspaceId: "ws-wt", status: "running" })];
     const catalog = new CatalogService({ fs, host }, { triesRoot: TRIES, codeRoot: CODE });
     const snapshot = await catalog.scan();
     const item = snapshot.items.find((i) => i.realPath === EXP);
@@ -792,18 +821,22 @@ describe("regression B2: whole-projectId sibling closure", () => {
 });
 
 describe("cross-registry lock order", () => {
-  it("allows an open hook to acquire the stow fence while cleanup waits for the path", async () => {
+  it("allows an open hook to acquire the stow fence after openExisting releases path lock post-touch", async () => {
     const { fs, host, svc } = setup();
     const path = `${TRIES}/experiment`;
     fs.addDir(path);
+    const origTouch = fs.touch.bind(fs);
     const open = host.openDirectoryWorkspace.bind(host);
     let cleanup: ReturnType<typeof svc.cleanupEntries> | undefined;
-    host.openDirectoryWorkspace = async (input) => {
-      await Promise.resolve();
+    fs.touch = async (target, timeMs) => {
       cleanup = svc.cleanupEntries({ targetPaths: [path], mode: "stow" });
-      // Exercise the actual contention point before entering the host hook.
       await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.equal(svc.locks.isLocked(`path:${path}`), true);
       assert.equal(svc.locks.pendingCount(`path:${path}`), 1);
+      await origTouch(target, timeMs);
+    };
+    host.openDirectoryWorkspace = async (input) => {
+      assert.equal(svc.locks.pendingCount(`path:${path}`), 0, "R2-05: openExisting already handed off path lock before host IPC");
       return svc.stowFenceLocks.runExclusive([STOW_FENCE_KEY], () => open(input));
     };
 
@@ -987,7 +1020,9 @@ describe("configured root ownership and protected path prefixes", () => {
     const { items } = await new CatalogService({ fs }, config).scan();
     assert.deepEqual(items.map((item) => item.realPath), [`${physical}/safe`]);
   });
+});
 
+describe("configured root alias classification & shorthand clone", () => {
   it("classifies graduated aliases by their deepest physical root even when the code scan fails", async () => {
     for (const codeRoot of [`${TRIES}/code`, "/w/code-link"]) {
       const { fs } = setup();
@@ -1033,9 +1068,10 @@ describe("configured root ownership and protected path prefixes", () => {
   });
 
   it("passes a normalized GitHub shorthand URL to the git port", async () => {
-    const { git, svc } = setup();
+    const { fs, git, svc } = setup();
     const { cwd } = await svc.cloneRepo({ remoteUrl: "gh:owner/repo", slug: "repo" });
-    assert.ok(git.calls.includes(`clone https://github.com/owner/repo.git ${cwd}`));
+    assert.ok(git.calls.some((c) => c.startsWith(`clone https://github.com/owner/repo.git ${TRIES}/.paseo-try-clone-`)));
+    assert.equal(await fs.exists(`${cwd}/.git`), true);
   });
 
   it("validates each optional root before catalog or stow service construction completes", () => {

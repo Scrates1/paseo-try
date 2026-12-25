@@ -12,7 +12,14 @@ import { TryModals } from "./try-modals.tsx";
 import { TryToolbar } from "./try-toolbar.tsx";
 import { useKnownHosts } from "./remote-host.ts";
 import { useMultiHostCatalog } from "./use-multi-host-catalog.ts";
-import { useHostLauncher, useJumpParamEffect, useLiveActionContext, usePendingSubmitEffect, usePinDefaultHost, useWebInputKeydown } from "./use-host-executor.ts";
+import {
+  useHostLauncher,
+  useJumpParamEffect,
+  useLiveActionContext,
+  usePendingSubmitEffect,
+  usePinDefaultHost,
+  useWebInputKeydown,
+} from "./use-host-executor.ts";
 import {
   applyHostTokens,
   createInitialScreenState,
@@ -30,12 +37,15 @@ export { applyHostTokens } from "./try-screen-state.ts";
 
 const catalogLimit = 80;
 const EMPTY_ITEMS: Item[] = [];
+const cancelPending = (prev: ScreenState): ScreenState => ({ ...prev, epoch: prev.epoch + 1, pending: null });
 
 function useScreenTokenState(params: Record<string, string>, localHostId: string, isMounted: () => boolean) {
   const tokens = extractHostTokens(params);
   const [ui, setUi] = useState<ScreenState>(createInitialScreenState(tokens, localHostId));
   const committedModalSeqRef = useRef(tokens.gVal ? 1 : 0);
   const committedCmdSeqRef = useRef(0);
+  const committedGradIdRef = useRef(0);
+  const committedGraduateRef = useRef("");
   const committedOverlayIdRef = useRef(0);
   const committedRenamingRef = useRef<Item | null>(null);
   const dismissedOverlaysRef = useRef(new Set<number>());
@@ -45,6 +55,8 @@ function useScreenTokenState(params: Record<string, string>, localHostId: string
 
   useLayoutEffect(() => {
     committedCmdSeqRef.current = s.cmdSeq;
+    committedGradIdRef.current = s.gradId;
+    committedGraduateRef.current = s.graduate;
     committedOverlayIdRef.current = s.overlayId;
     committedRenamingRef.current = s.renaming;
     committedModalSeqRef.current = Math.max(committedModalSeqRef.current, s.gradId, s.overlayId);
@@ -54,15 +66,17 @@ function useScreenTokenState(params: Record<string, string>, localHostId: string
     }
   });
 
-  const expectedCmdSeq = s.cmdSeq;
+  const expectedCmdSeq = s.cmdSeq, expectedGradId = s.gradId, expectedGraduate = s.graduate;
   const update = (change: (prev: ScreenState) => ScreenState) => {
     if (isMounted()) setUi(prev => prev.cmdSeq !== expectedCmdSeq ? prev : change(prev));
   };
   const isLiveCallback = () => isMounted() && expectedCmdSeq === committedCmdSeqRef.current;
+  const isLiveGrad = () => isMounted() && Boolean(expectedGraduate)
+    && committedGradIdRef.current === expectedGradId && committedGraduateRef.current === expectedGraduate;
   const isLiveRename = () => isLiveCallback() && Boolean(s.renaming) && !dismissedOverlaysRef.current.has(s.overlayId)
     && committedOverlayIdRef.current === s.overlayId && committedRenamingRef.current === s.renaming;
 
-  return { s, setUi, update, isLiveCallback, isLiveRename, committedModalSeqRef, dismissedOverlaysRef };
+  return { s, setUi, update, isLiveCallback, isLiveGrad, isLiveRename, committedModalSeqRef, dismissedOverlaysRef };
 }
 
 interface LocalSelectionParams {
@@ -151,7 +165,7 @@ function deriveScreenView(
   const current = entries[index]?.item;
   const remotePartialError = !isLocalTarget && Boolean(data && (!data.observationComplete || data.rootErrors.length > 0));
   const remoteWorktreeMissing = !isLocalTarget && data?.intent.kind === "cut_worktree" && !action;
-  const hasModal = Boolean(s.clean.length || s.graduate || s.renaming);
+  const hasModal = Boolean(s.clean.length || (isLocalTarget && s.graduate) || s.renaming);
   return {
     settingsValues, settingsError, targetHost, targetReady, isLocalTarget,
     data, entries, action, last, index, current, remotePartialError, remoteWorktreeMissing, hasModal,
@@ -162,26 +176,174 @@ function toggleMarkedItem(old: Item[], item: Item): Item[] {
   return old.some(m => sameEntry(m, item)) ? old.filter(m => !sameEntry(m, item)) : [...old, item];
 }
 
+interface ScreenHostControllerParams {
+  readonly props: PluginScreenProps;
+  readonly settings: ReturnType<typeof useTrySettings>;
+  readonly s: ScreenState;
+  readonly setUi: (change: (prev: ScreenState) => ScreenState) => void;
+  readonly update: (change: (prev: ScreenState) => ScreenState) => void;
+  readonly setMarked: (next: Item[] | ((prev: Item[]) => Item[])) => void;
+  readonly inputRef: { current: NativeInput | null };
+  readonly busy: boolean;
+  readonly submit: (fn: (mounted: () => boolean) => Promise<void>) => Promise<void>;
+  readonly isSubmitting: () => boolean;
+  readonly isMounted: () => boolean;
+  readonly isLiveCallback: () => boolean;
+  readonly executeIntent: ReturnType<typeof useTryRpc>["executeIntent"];
+  readonly refresh: () => void;
+  readonly t: ReturnType<typeof useText>["t"];
+  readonly toast: ReturnType<typeof useToast>;
+}
+
+function useScreenHostController(p: ScreenHostControllerParams) {
+  const { props, settings, s, setUi, update, setMarked, inputRef, busy, submit, isSubmitting, isMounted, isLiveCallback, t, toast } = p;
+  const hosts = useKnownHosts(props.host);
+  const target = resolveTargetSelection(hosts, props.host.id, s.targetHostId, settings);
+  const multi = useMultiHostCatalog({
+    hosts, targetHost: target.targetHost, targetReady: target.ready, query: s.query, tier: s.tier, limit: catalogLimit,
+    revision: s.revision, localRevisionOffset: s.localReturnSeq, includeOtherHosts: hosts.length > 1,
+  });
+  const view = deriveScreenView(settings, target, multi.targetCatalog, s);
+  const { targetHost, targetReady, isLocalTarget } = view;
+
+  const jump = (serverId: string, wid: string, aid?: string | null) => {
+    if (isMounted()) navigate(props.navigation, { serverId, workspaceId: wid, agentId: aid }, () => toast.show(t("noNav")));
+  };
+  useJumpParamEffect(props.params, props.host.id, jump);
+
+  const launcher = useHostLauncher({
+    localHostId: props.host.id, targetHostId: targetHost?.serverId ?? null, targetReady, screenContextKey: s.cmdSeq, hosts,
+    agentProfile: view.settingsValues?.shiftEnterAgentProfile ?? "auto", worktreeProjectId: multi.worktreeProjectId,
+    executeLocal: p.executeIntent, submit,
+    onWarning: message => toast.show(errorText(message, t), { variant: "warning" }),
+    onPendingConfirmation: () => toast.show(t("remotePendingConfirmation"), { variant: "warning" }),
+    onComplete: outcome => { p.refresh(); jump(outcome.hostId, outcome.workspaceId, outcome.agentId); },
+  });
+
+  const expected = {
+    epoch: s.epoch, requestId: multi.targetCatalog.requestId, status: multi.targetCatalog.status as CatalogReply["status"],
+    hostId: targetHost?.serverId ?? null, targetReady, contextGen: launcher.contextGen,
+  };
+  const liveCtx = useLiveActionContext(expected, isLiveCallback, launcher.isLiveContext);
+  const blocked = () => busy || isSubmitting() || view.hasModal;
+
+  const switchTargetHost = (serverId: string, nextQuery?: string) => {
+    if (!isLiveCallback() || busy || isSubmitting()) return;
+    if (nextQuery === undefined && targetReady && targetHost && serverId === targetHost.serverId) return;
+    liveCtx.supersede();
+    setMarked([]);
+    update(prev => ({
+      ...cancelPending(prev), targetHostId: serverId,
+      localReturnSeq: serverId === props.host.id ? prev.localReturnSeq + 1 : prev.localReturnSeq,
+      ...(nextQuery !== undefined ? { query: nextQuery } : {}),
+      cursor: 0, graduate: "", clean: [], renaming: null,
+    }));
+    if (nextQuery !== undefined) inputRef.current?.focus();
+  };
+
+  const pinDefaultHost = usePinDefaultHost({
+    localHostId: props.host.id, settings, canAct: () => isLiveCallback() && !busy && !isSubmitting(), submit,
+    onSaved: () => toast.show(t("saved")),
+  });
+  const run = (intent: Intent, spawnAgent = false) => {
+    if (!liveCtx.isLive() || !targetHost || busy || isSubmitting()) return;
+    liveCtx.supersede();
+    update(cancelPending);
+    return launcher.executeOnHost(targetHost, intent, spawnAgent);
+  };
+  const openOther = (hostId: string, targetPath: string, spawnAgent: boolean) => {
+    if (!liveCtx.isLive() || busy || isSubmitting()) return;
+    liveCtx.supersede();
+    update(cancelPending);
+    return launcher.openOtherHost(hostId, targetPath, spawnAgent);
+  };
+  const submitSelection = (spawnAgent: boolean) => {
+    if (!liveCtx.isLive() || !targetHost) return;
+    if (multi.targetCatalog.status === "ready") {
+      const intent = selectionIntent(multi.targetCatalog.data, s.cursor, isLocalTarget);
+      if (intent) void launcher.executeOnHost(targetHost, intent, spawnAgent);
+    } else if (multi.targetCatalog.status === "loading" && expected.hostId) {
+      const { requestId, epoch, hostId } = expected;
+      update(prev => prev.epoch !== epoch ? prev : { ...prev, pending: { requestId, hostId, epoch, contextGen: launcher.contextGen, spawnAgent } });
+    }
+  };
+  usePendingSubmitEffect({
+    pending: s.pending, catalog: multi.targetCatalog, targetHostId: targetHost?.serverId ?? null, targetReady,
+    contextGen: launcher.contextGen, epoch: s.epoch, blocked: blocked() || !targetReady, supersededEpochs: liveCtx.supersededEpochs,
+    clearPending: pending => setUi(prev => prev.pending === pending ? { ...prev, pending: null } : prev),
+    resolveIntent: readyData => selectionIntent(readyData, s.cursor, isLocalTarget),
+    onExecute: (intent, spawnAgent) => { if (targetHost) void launcher.executeOnHost(targetHost, intent, spawnAgent); },
+  });
+
+  return {
+    hosts, target, multi, view, blocked, isLiveAction: liveCtx.isLive, isLiveContext: launcher.isLiveContext,
+    unsupportedHosts: launcher.unsupportedHosts, switchTargetHost, pinDefaultHost, run, openOther, submitSelection,
+  };
+}
+
+function useTryScreenKeyboard(params: {
+  readonly platform: string;
+  readonly input: { current: NativeInput | null };
+  readonly scroll: { current: NativeScroll | null };
+  readonly rowOffsets: { current: number[] };
+  readonly ctrl: ReturnType<typeof useScreenHostController>;
+  readonly isLocalTarget: boolean;
+  readonly agentMode: boolean;
+  readonly query: string;
+  readonly last: number;
+  readonly index: number;
+  readonly current: Item | undefined;
+  readonly selection: readonly Item[];
+  readonly update: (fn: (prev: ScreenState) => ScreenState) => void;
+  readonly openOverlay: (patch: (id: number) => Partial<ScreenState>) => void;
+  readonly onEscape: () => void;
+}) {
+  const move = (to: number) => {
+    const next = Math.max(0, Math.min(to, params.last));
+    params.update(prev => ({ ...cancelPending(prev), cursor: next }));
+    const y = params.rowOffsets.current[next];
+    if (typeof y === "number") params.scroll.current?.scrollTo({ y, animated: false });
+  };
+  const keyPress = (event: Parameters<typeof dispatchTryKey>[0]["event"], prevent: () => void) => {
+    if (!params.ctrl.isLiveAction() || params.ctrl.blocked()) return;
+    dispatchTryKey({
+      event, platform: params.platform, isLocalTarget: params.isLocalTarget, agentMode: params.agentMode,
+      index: params.index, current: params.current, selection: params.selection, query: params.query, prevent,
+      onCreate: query => { void params.ctrl.run({ action: "create", query }); },
+      onGraduate: path => params.openOverlay(id => ({ graduate: path, gradId: id })),
+      onRename: item => params.openOverlay(id => ({ name: item.basename, renaming: item, overlayId: id })),
+      onCleanup: items => params.openOverlay(id => ({ clean: items, overlayId: id })),
+      onCancelPending: () => params.update(cancelPending),
+      onMove: move,
+      onEscape: params.onEscape,
+      onEnter: params.ctrl.submitSelection,
+    });
+  };
+  const webNode = useWebInputKeydown(params.platform, params.input, keyPress);
+  const submitFromInput = () => {
+    if (params.ctrl.isLiveAction() && !params.ctrl.blocked()) params.ctrl.submitSelection(params.agentMode);
+  };
+  return { keyPress, webNode, submitFromInput };
+}
+
+function useLiveLocalDeviceGuard(isMounted: () => boolean, isLocalTarget: boolean): () => boolean {
+  const stateRef = useRef({ active: isLocalTarget, epoch: 0 });
+  if (stateRef.current.active !== isLocalTarget) {
+    stateRef.current = { active: isLocalTarget, epoch: stateRef.current.epoch + 1 };
+  }
+  const capturedEpoch = stateRef.current.epoch;
+  return () => isMounted() && stateRef.current.active && stateRef.current.epoch === capturedEpoch;
+}
+
 export function TryScreen(props: PluginScreenProps) {
-  const { params, navigation, host, theme: { colors } } = props;
+  const { params, theme: { colors } } = props;
   const platform = props.layout.platform;
   const { t } = useText(), toast = useToast(), settings = useSettings(trySettings);
   const { executeIntent, sweepNow, rename } = useTryRpc();
   const { busy, submit, isSubmitting, isMounted } = useSubmission();
   const [marked, setMarked] = useState<Item[]>([]);
-  const { s, setUi, update, isLiveCallback, isLiveRename, committedModalSeqRef, dismissedOverlaysRef } =
-    useScreenTokenState(params, host.id, isMounted);
-  const cancelPending = (prev: ScreenState) => ({ ...prev, epoch: prev.epoch + 1, pending: null });
-
-  const hosts = useKnownHosts(host);
-  const target = resolveTargetSelection(hosts, host.id, s.targetHostId, settings);
-  const { targetCatalog: catalog, scope, worktreeProjectId, otherGroups } = useMultiHostCatalog({
-    hosts, targetHost: target.targetHost, targetReady: target.ready, query: s.query, tier: s.tier, limit: catalogLimit,
-    revision: s.revision, localRevisionOffset: s.localReturnSeq, includeOtherHosts: hosts.length > 1,
-  });
-  const view = deriveScreenView(settings, target, catalog, s);
-  const { targetHost, targetReady, isLocalTarget, data, entries, action, last, index, current } = view;
-  const selection = useLocalSelection({ marked, setMarked, isLocalTarget, data, query: s.query, tier: s.tier });
+  const { s, setUi, update, isLiveCallback, isLiveGrad, isLiveRename, committedModalSeqRef, dismissedOverlaysRef } =
+    useScreenTokenState(params, props.host.id, isMounted);
 
   const input = useRef<NativeInput | null>(null);
   const scroll = useRef<NativeScroll | null>(null);
@@ -193,115 +355,26 @@ export function TryScreen(props: PluginScreenProps) {
     refresh();
   };
 
-  const jump = (serverId: string, wid: string, aid?: string | null) => {
-    if (isMounted()) navigate(navigation, serverId, wid, aid, () => toast.show(t("noNav")));
-  };
-  useJumpParamEffect(params, host.id, jump);
-
-  const { unsupportedHosts, contextGen, isLiveContext, executeOnHost, openOtherHost } = useHostLauncher({
-    localHostId: host.id,
-    targetHostId: targetHost?.serverId ?? null,
-    targetReady,
-    screenContextKey: s.cmdSeq,
-    hosts,
-    agentProfile: view.settingsValues?.shiftEnterAgentProfile ?? "auto",
-    worktreeProjectId,
-    executeLocal: executeIntent,
-    submit,
-    onWarning: message => toast.show(errorText(message, t), { variant: "warning" }),
-    onPendingConfirmation: () => toast.show(t("remotePendingConfirmation"), { variant: "warning" }),
-    onComplete: outcome => { refresh(); jump(outcome.hostId, outcome.workspaceId, outcome.agentId); },
+  const ctrl = useScreenHostController({
+    props, settings, s, setUi, update, setMarked, inputRef: input, busy, submit, isSubmitting, isMounted,
+    isLiveCallback, executeIntent, refresh, t, toast,
   });
-
-  const expected = {
-    epoch: s.epoch, requestId: catalog.requestId, status: catalog.status as CatalogReply["status"],
-    hostId: targetHost?.serverId ?? null, targetReady, contextGen,
-  };
-  const { isLive: isLiveAction, supersede, supersededEpochs } = useLiveActionContext(expected, isLiveCallback, isLiveContext);
-
-  const blocked = () => busy || isSubmitting() || view.hasModal;
+  const { view, multi, target } = ctrl;
+  const { targetHost, targetReady, isLocalTarget, data, entries, action, last, index, current } = view;
+  const selection = useLocalSelection({ marked, setMarked, isLocalTarget, data, query: s.query, tier: s.tier });
+  const isLiveLocal = useLiveLocalDeviceGuard(isMounted, isLocalTarget);
+  const refreshLocalPreservingSelection = () => { if (isLiveLocal()) refresh(); };
   const search = (value: string) => update(prev => ({ ...cancelPending(prev), query: value, cursor: 0 }));
-
-  function switchTargetHost(serverId: string, nextQuery?: string) {
-    if (!isLiveCallback() || busy || isSubmitting()) return;
-    if (nextQuery === undefined && targetReady && targetHost && serverId === targetHost.serverId) return;
-    supersede();
-    setMarked([]);
-    update(prev => ({
-      ...cancelPending(prev),
-      targetHostId: serverId,
-      localReturnSeq: serverId === host.id ? prev.localReturnSeq + 1 : prev.localReturnSeq,
-      ...(nextQuery !== undefined ? { query: nextQuery } : {}),
-      cursor: 0, clean: [], renaming: null,
-    }));
-    if (nextQuery !== undefined) input.current?.focus();
-  }
-
-  const pinDefaultHost = usePinDefaultHost({
-    localHostId: host.id, settings, canAct: () => isLiveCallback() && !busy && !isSubmitting(), submit,
-    onSaved: () => toast.show(t("saved")),
-  });
-
-  const run = (intent: Intent, spawnAgent = false) => {
-    if (!isLiveAction() || !targetHost || busy || isSubmitting()) return;
-    supersede();
-    update(cancelPending);
-    return executeOnHost(targetHost, intent, spawnAgent);
-  };
-  const openOther = (hostId: string, targetPath: string, spawnAgent: boolean) => {
-    if (!isLiveAction() || busy || isSubmitting()) return;
-    supersede();
-    update(cancelPending);
-    return openOtherHost(hostId, targetPath, spawnAgent);
-  };
-
-  function submitSelection(spawnAgent: boolean) {
-    if (!isLiveAction() || !targetHost) return;
-    if (catalog.status === "ready") {
-      const intent = selectionIntent(catalog.data, s.cursor, isLocalTarget);
-      if (intent) void executeOnHost(targetHost, intent, spawnAgent);
-    } else if (catalog.status === "loading" && expected.hostId) {
-      const { requestId, epoch, hostId } = expected;
-      update(prev => prev.epoch !== epoch ? prev : { ...prev, pending: { requestId, hostId, epoch, contextGen, spawnAgent } });
-    }
-  }
-
-  usePendingSubmitEffect({
-    pending: s.pending, catalog, targetHostId: targetHost?.serverId ?? null, targetReady, contextGen,
-    epoch: s.epoch, blocked: blocked() || !targetReady, supersededEpochs,
-    clearPending: pending => setUi(prev => prev.pending === pending ? { ...prev, pending: null } : prev),
-    resolveIntent: readyData => selectionIntent(readyData, s.cursor, isLocalTarget),
-    onExecute: (intent, spawnAgent) => { if (targetHost) void executeOnHost(targetHost, intent, spawnAgent); },
-  });
 
   const openOverlay = (patch: (id: number) => Partial<ScreenState>) => {
     if (!isLiveCallback() || !isLocalTarget) return;
     const id = ++committedModalSeqRef.current;
     update(prev => ({ ...cancelPending(prev), ...patch(id) }));
   };
-  const move = (to: number) => {
-    const next = Math.max(0, Math.min(to, last));
-    update(prev => ({ ...cancelPending(prev), cursor: next }));
-    const y = rowOffsets.current[next];
-    if (typeof y === "number") scroll.current?.scrollTo({ y, animated: false });
-  };
-  const keyPress = (event: Parameters<typeof dispatchTryKey>[0]["event"], prevent: () => void) => {
-    if (!isLiveAction() || blocked()) return;
-    dispatchTryKey({
-      event, platform, isLocalTarget, agentMode: s.agentMode,
-      index, current, selection, query: s.query, prevent,
-      onCreate: query => { void run({ action: "create", query }); },
-      onGraduate: path => openOverlay(id => ({ graduate: path, gradId: id })),
-      onRename: item => openOverlay(id => ({ name: item.basename, renaming: item, overlayId: id })),
-      onCleanup: items => openOverlay(id => ({ clean: items, overlayId: id })),
-      onCancelPending: () => update(cancelPending),
-      onMove: move,
-      onEscape: () => { setMarked([]); search(""); },
-      onEnter: submitSelection,
-    });
-  };
-  const webNode = useWebInputKeydown(platform, input, keyPress);
-  const submitFromInput = () => { if (isLiveAction() && !blocked()) submitSelection(s.agentMode); };
+  const { keyPress, webNode, submitFromInput } = useTryScreenKeyboard({
+    platform, input, scroll, rowOffsets, ctrl, isLocalTarget, agentMode: s.agentMode, query: s.query,
+    last, index, current, selection, update, openOverlay, onEscape: () => { setMarked([]); search(""); },
+  });
 
   const { closeRename, saveRename, runSweep } = useLocalMaintenanceActions({
     state: s, isLocalTarget, isMounted, isLiveCallback, isLiveRename, busy, isSubmitting,
@@ -315,33 +388,37 @@ export function TryScreen(props: PluginScreenProps) {
 
   return (
     <View style={{ flex: 1, padding: props.layout.compact ? 10 : 18, gap: 8, backgroundColor: colors.surface0 }}>
-      <DevicePicker hosts={hosts} targetHost={targetHost} targetStatus={target.status} targetReasonDetail={target.reasonDetail}
-        defaultHostId={target.effectiveDefaultHostId} unsupportedHostIds={new Set(unsupportedHosts)} colors={colors}
-        compact={props.layout.compact} disabled={busy} onSelectHost={serverId => switchTargetHost(serverId)}
-        onPinDefault={settings.status === "ready" ? pinDefaultHost : undefined} />
+      <DevicePicker hosts={ctrl.hosts} targetHost={targetHost} targetStatus={target.status} targetReasonDetail={target.reasonDetail}
+        defaultHostId={target.effectiveDefaultHostId} unsupportedHostIds={new Set(ctrl.unsupportedHosts)} colors={colors}
+        compact={props.layout.compact} disabled={busy} onSelectHost={serverId => ctrl.switchTargetHost(serverId)}
+        onPinDefault={settings.status === "ready" ? ctrl.pinDefaultHost : undefined} />
       <TryToolbar inputRef={input} webNodeRef={webNode} platform={platform} compact={props.layout.compact}
         query={s.query} tier={s.tier} agentMode={s.agentMode} isLocalTarget={isLocalTarget} targetOffline={targetUnavailable}
-        busy={busy} selectionCount={selection.length} scope={scope} remotePartialError={view.remotePartialError}
+        busy={busy} selectionCount={selection.length} scope={multi.scope} remotePartialError={view.remotePartialError}
         stats={data?.stats ?? null} idleCandidateCount={data?.idleCandidateCount ?? 0} colors={colors} fieldStyle={fieldStyle}
         onSearch={search} onKeyPress={keyPress} onSubmit={submitFromInput}
         onSelectTier={value => update(prev => ({ ...cancelPending(prev), tier: value, cursor: 0 }))}
         onToggleAgentMode={() => update(prev => ({ ...prev, agentMode: !prev.agentMode }))}
-        onCreate={() => { void run({ action: "create", query: s.query }); }}
+        onCreate={() => { void ctrl.run({ action: "create", query: s.query }); }}
         onBatchCleanup={() => openOverlay(id => ({ clean: selection, overlayId: id }))}
         onClearSelection={() => { if (isLiveCallback()) setMarked([]); }}
         onSweep={runSweep} />
-      <TryCatalogList scrollRef={scroll} rowOffsetsRef={rowOffsets} catalog={catalog} entries={entries} action={action}
+      <TryCatalogList scrollRef={scroll} rowOffsetsRef={rowOffsets} catalog={multi.targetCatalog} entries={entries} action={action}
         lastIndex={last} activeIndex={index} selection={selection} isLocalTarget={isLocalTarget}
         targetOffline={targetUnavailable} remoteWorktreeMissing={view.remoteWorktreeMissing}
-        busy={busy} colors={colors} otherGroups={otherGroups} onRun={run}
+        busy={busy} colors={colors} otherGroups={multi.otherGroups} onRun={ctrl.run}
         onWorktree={repoName => { if (!isLiveCallback()) return; search("wt " + repoName + " "); input.current?.focus(); }}
         onGraduate={path => openOverlay(id => ({ graduate: path, gradId: id }))}
         onRename={item => openOverlay(id => ({ name: item.basename, renaming: item, overlayId: id }))}
         onCleanup={item => openOverlay(id => ({ clean: [item], overlayId: id }))}
         onToggleMark={item => { if (isLiveCallback() && isLocalTarget) setMarked(old => toggleMarkedItem(old, item)); }}
-        onOpenOther={(hostId, targetPath, spawnAgent) => { void openOther(hostId, targetPath, spawnAgent); }}
-        onWorktreeOther={(hostId, repoName) => switchTargetHost(hostId, "wt " + repoName + " ")} />
-      <TryModals screen={props} settingsStatus={settings.status} settingsError={view.settingsError}
+        onOpenOther={(hostId, targetPath, spawnAgent) => { void ctrl.openOther(hostId, targetPath, spawnAgent); }}
+        onWorktreeOther={(hostId, repoName) => ctrl.switchTargetHost(hostId, "wt " + repoName + " ")}
+        isLiveLocalContext={isLiveLocal}
+        onRefreshPreservingSelection={refreshLocalPreservingSelection} />
+      <TryModals screen={props} entries={entries} isLocalTarget={isLocalTarget}
+        isLiveGraduateModal={() => isLiveGrad() && isLiveLocal()}
+        settingsStatus={settings.status} settingsError={view.settingsError}
         codeRoot={view.settingsValues?.codeRoot ?? null} cleanupDefaultMode={view.settingsValues?.cleanupDefaultMode ?? null}
         graduatePath={s.graduate} cleanItems={s.clean} renaming={s.renaming} renameValue={s.name}
         expectedGradId={s.gradId} expectedOverlayId={s.overlayId} busy={busy} isSubmitting={isSubmitting} fieldStyle={fieldStyle}
@@ -354,6 +431,7 @@ export function TryScreen(props: PluginScreenProps) {
           update(prev => ({ ...prev, graduate: "", clean: [], gradId: gid, overlayId: oid }));
         }}
         onRefreshAfterMove={refreshAfterMove}
+        onRefreshPreservingSelection={refreshLocalPreservingSelection}
         onRefreshAfterCleanup={paths => { if (!isMounted()) return; setMarked(old => old.filter(m => !paths.includes(m.entryPath))); refresh(); }}
         onChangeRename={name => { if (isLiveRename()) update(prev => ({ ...prev, name })); }}
         onSaveRename={saveRename} />

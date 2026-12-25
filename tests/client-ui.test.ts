@@ -1011,7 +1011,7 @@ test("deferred openGraduate replayed after sync host demo/1 and /try other prese
   assert.deepEqual(uiB.all("Modal"), []);
 });
 
-test("retained modal submit and edit callbacks are blocked across reopen, same-batch dismiss, and post-RPC pre-commit windows", async () => {
+test("retained modal submit and edit callbacks are blocked across reopen and same-batch dismiss", async () => {
   const other = {...item, id: "try:other", entryPath: "/fixture/other", realPath: "/fixture/other", basename: "other", displayName: "other"};
   const props = {...setup({...base, entries: [entry, {...entry, item: other}]}), layout: {compact: false, platform: "ios"}};
   const ui = mount(TryScreen, props); await ui.settle();
@@ -1070,7 +1070,7 @@ test("retained modal submit and edit callbacks are blocked across reopen, same-b
   assert.deepEqual(ui.all("Modal"), []);
   assert.equal(sent("try.lifecycle.rename").length, 1);
 
-  // Same-batch pre-commit onOpenChange(false) on GraduateModal
+  // Same-batch pre-commit onOpenChange(false) on GraduateModal & CleanupModal
   ui.buttons().filter(b => b.accessibilityLabel === "🎓 Graduate")[0].onPress(); ui.render();
   const gradModal = ui.find("Modal"), gradInput = ui.find("TextInput", "Target project name");
   const gradBtn = ui.buttons().filter(b => b.accessibilityLabel === "🎓 Graduate").pop()!;
@@ -1080,16 +1080,23 @@ test("retained modal submit and edit callbacks are blocked across reopen, same-b
   assert.deepEqual(sent("try.lifecycle.graduate"), []);
   ui.render(); assert.deepEqual(ui.all("Modal"), []);
 
-  // Same-batch pre-commit onOpenChange(false) on CleanupModal
   ui.buttons().filter(b => b.accessibilityLabel === "🗑️ Clean up")[0].onPress(); ui.render();
   const cleanModal = ui.find("Modal"), applyBtn = ui.find("Pressable", "Apply");
   cleanModal.onOpenChange(false);
   await applyBtn.onPress();
   assert.deepEqual(sent(cleanup), []);
   ui.render(); assert.deepEqual(ui.all("Modal"), []);
+});
+
+test("retained modal submit callbacks are blocked across post-RPC pre-commit windows", async () => {
+  const other = {...item, id: "try:other", entryPath: "/fixture/other", realPath: "/fixture/other", basename: "other", displayName: "other"};
+  const props = {...setup({...base, entries: [entry, {...entry, item: other}]}), layout: {compact: false, platform: "ios"}};
+  const ui = mount(TryScreen, props); await ui.settle();
+  handlers["try.lifecycle.rename"] = () => ({});
+  handlers["try.lifecycle.graduate"] = () => ({workspaceId: null});
+  handlers[cleanup] = () => ({processed: [{path: item.entryPath}], blocked: []});
 
   // (d) Post-RPC pre-commit retained Graduate / Apply / Save before render() unmounts the modal
-  handlers["try.lifecycle.rename"] = () => ({});
   ui.buttons().filter(b => b.accessibilityLabel === "✏️ Rename")[0].onPress(); ui.render();
   ui.find("TextInput", "Target project name").onChangeText("post-rpc-rename"); ui.render();
   const saveBeforeUnmount = ui.find("Pressable", "Save").onPress;
@@ -1097,7 +1104,7 @@ test("retained modal submit and edit callbacks are blocked across reopen, same-b
   await saveBeforeUnmount();
   await saveBeforeUnmount();
   await submitRenameBeforeUnmount({nativeEvent: {text: "post-rpc-rename"}});
-  assert.equal(sent("try.lifecycle.rename").length, 2);
+  assert.equal(sent("try.lifecycle.rename").length, 1);
   ui.render(); await ui.settle(); assert.deepEqual(ui.all("Modal"), []);
 
   ui.buttons().filter(b => b.accessibilityLabel === "🎓 Graduate")[0].onPress(); ui.render();
@@ -1768,5 +1775,147 @@ test("GraduateModal, TryScreen, and TryQuickPopover localize Paseo wire DaemonRp
     }
   } finally {
     activeLocale = "en";
+  }
+});
+
+test("GraduateModal supports reactive busy schedule CTA, latched ERR_ACTIVE_SESSION fallback, cancel, and iOS submit", async () => {
+  const scheduleRpc = "try.lifecycle.graduate.schedule";
+  const cancelRpc = "try.lifecycle.graduate.cancel";
+  const deferredSummary = {
+    id: "dg-1", sourcePath: "/fixture/demo", targetName: "demo", targetPath: "/code/demo",
+    status: "armed" as const, blockingReasons: ["agent running"], pauseReason: null, pauseCode: null,
+    createdAtMs: 1, updatedAtMs: 2, quietSinceMs: null, settleMs: 15_000,
+  };
+
+  // 1. Busy catalog entry immediately exposes schedule CTA and calls try.lifecycle.graduate.schedule.
+  const busyEntry = { ...entry, item: { ...item, aggregateState: "running" as const } };
+  const props1 = setup({ ...base, entries: [busyEntry] });
+  props1.layout.platform = "ios";
+  props1.params = { graduatePath: "/fixture/demo", commandNonce: "10" };
+  handlers[scheduleRpc] = () => deferredSummary;
+  const ui1 = mount(TryScreen, props1); await ui1.settle();
+  const input1 = ui1.all("TextInput").find(n => n.accessibilityLabel === "Target project name");
+  assert.equal(typeof input1?.onSubmitEditing, "function", "iOS onSubmitEditing must stay wired to immediate graduate");
+  assert.equal(ui1.has("Pressable", "⏳ Graduate when idle"), true);
+  await ui1.find("Pressable", "⏳ Graduate when idle").onPress();
+  await ui1.settle();
+  assert.deepEqual(sent(scheduleRpc), [{ sourcePath: "/fixture/demo", targetName: "demo", expectedIntentId: null }]);
+  assert.equal(toastLog.at(-1), "Scheduled auto-graduate when idle.");
+  ui1.unmount();
+
+  // 2. Idle catalog entry hides schedule CTA initially; ERR_ACTIVE_SESSION keeps localized toast AND latches schedule CTA.
+  const props2 = setup(base);
+  props2.params = { graduatePath: "/fixture/demo", commandNonce: "11" };
+  handlers["try.lifecycle.graduate"] = () => Promise.reject(daemonRpcError("[paseo-try:ERR_ACTIVE_SESSION] active"));
+  const ui2 = mount(TryScreen, props2); await ui2.settle();
+  assert.equal(ui2.has("Pressable", "⏳ Graduate when idle"), false);
+  await ui2.buttons().filter(b => b.accessibilityLabel === "🎓 Graduate").pop()!.onPress();
+  await ui2.settle();
+  assert.equal(toastLog.at(-1), "Finish active sessions first.");
+  assert.equal(ui2.has("Pressable", "⏳ Graduate when idle"), true);
+  ui2.unmount();
+
+  // 3. Existing armed deferred schedule shows status + Cancel schedule in GraduateModal and triggers refresh.
+  const armedEntry = { ...entry, item: { ...item, aggregateState: "running" as const, deferredGraduate: deferredSummary } };
+  const props3 = setup({ ...base, entries: [armedEntry] });
+  props3.params = { graduatePath: "/fixture/demo", commandNonce: "12" };
+  handlers[cancelRpc] = () => ({ canceled: true, sourcePath: "/fixture/demo" });
+  const ui3 = mount(TryScreen, props3); await ui3.settle();
+  const beforeCatalogCalls = sent(catalogRPC).length;
+  await ui3.buttons().filter(b => b.accessibilityLabel === "Cancel schedule").pop()!.onPress();
+  await ui3.settle();
+  assert.deepEqual(sent(cancelRpc), [{ sourcePath: "/fixture/demo", expectedIntentId: "dg-1" }]);
+  assert.equal(toastLog.at(-1), "Canceled scheduled auto-graduate.");
+  assert.ok(sent(catalogRPC).length > beforeCatalogCalls, "cancel must trigger catalog refresh");
+  ui3.unmount();
+});
+
+test("CatalogRow renders deferred status and cancels schedule with catalog refresh", async () => {
+  const cancelRpc = "try.lifecycle.graduate.cancel";
+  const pausedSummary = {
+    id: "dg-2", sourcePath: "/fixture/demo", targetName: "demo-final", targetPath: "/code/demo-final",
+    status: "paused" as const, blockingReasons: ["conflict"], pauseReason: "concurrent change",
+    pauseCode: "ERR_CONCURRENT_HOST_CHANGE", createdAtMs: 1, updatedAtMs: 2, quietSinceMs: null, settleMs: 15_000,
+  };
+  const pausedEntry = { ...entry, item: { ...item, deferredGraduate: pausedSummary } };
+  const props = setup({ ...base, entries: [pausedEntry] });
+  handlers[cancelRpc] = () => ({ canceled: true, sourcePath: "/fixture/demo" });
+  const ui = mount(TryScreen, props); await ui.settle();
+  const texts = ui.all("Text").map(t => Array.isArray(t.children) ? t.children.join("") : String(t.children ?? ""));
+  assert.ok(texts.some(s => s.includes("Auto-graduate paused") && s.includes("demo-final")));
+  assert.ok(texts.some(s => s.includes("Workspace activity changed. Refresh and retry.")));
+  const before = sent(catalogRPC).length;
+  await ui.find("Pressable", "Cancel schedule").onPress();
+  await ui.settle();
+  assert.deepEqual(sent(cancelRpc), [{ sourcePath: "/fixture/demo", expectedIntentId: "dg-2" }]);
+  assert.ok(sent(catalogRPC).length > before, "CatalogRow cancel must call refresh()");
+  ui.unmount();
+});
+
+test("useCatalog polls every 1500ms while an active deferred intent exists, rearms after transient error, and stops once paused", async () => {
+  const armedSummary = {
+    id: "dg-poll", sourcePath: "/fixture/demo", targetName: "demo", targetPath: "/code/demo",
+    status: "armed" as const, blockingReasons: [], pauseReason: null, pauseCode: null,
+    createdAtMs: 1, updatedAtMs: 2, quietSinceMs: null, settleMs: 15_000,
+  };
+  const pausedSummary = { ...armedSummary, status: "paused" as const, pauseCode: "ERR_ATTENTION_REQUIRED" };
+  const armedData = { ...base, entries: [{ ...entry, item: { ...item, deferredGraduate: armedSummary } }] };
+  const pausedData = { ...base, entries: [{ ...entry, item: { ...item, deferredGraduate: pausedSummary } }] };
+
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const scheduled: Array<{ id: number; delay: number; fn: () => void; cleared: boolean }> = [];
+  let nextTimerId = 1;
+  (globalThis as Record<string, unknown>).setTimeout = (fn: () => void, ms?: number) => {
+    if (ms === 1_500) {
+      const rec = { id: nextTimerId++, delay: ms, fn, cleared: false };
+      scheduled.push(rec);
+      return rec.id;
+    }
+    return realSetTimeout(fn, ms);
+  };
+  (globalThis as Record<string, unknown>).clearTimeout = (id: unknown) => {
+    const rec = scheduled.find(s => s.id === id);
+    if (rec) { rec.cleared = true; return; }
+    realClearTimeout(id as ReturnType<typeof setTimeout>);
+  };
+
+  let attempt = 0;
+  const props = setup(armedData);
+  handlers[catalogRPC] = () => {
+    attempt++;
+    if (attempt === 1) return armedData;
+    if (attempt === 2) return Promise.reject(new Error("transient network hiccup"));
+    if (attempt === 3) return armedData;
+    return pausedData;
+  };
+  const ui = mount(TryScreen, props);
+  try {
+    await ui.settle();
+    assert.equal(attempt, 1);
+    assert.equal(scheduled.length, 1, "active armed entry must schedule a 1500ms background poll");
+
+    // Fire poll #1 -> transient rejection MUST keep ready UI intact AND rearm next 1500ms timer!
+    scheduled[0]!.fn();
+    await ui.settle();
+    assert.equal(attempt, 2);
+    assert.equal(ui.all("Text").some(t => String(t.children ?? "").includes("transient network hiccup")), false);
+    assert.equal(scheduled.length, 2, "transient poll error must rearm 1500ms timer");
+
+    // Fire poll #2 -> still armed -> rearms again.
+    scheduled[1]!.fn();
+    await ui.settle();
+    assert.equal(attempt, 3);
+    assert.equal(scheduled.length, 3);
+
+    // Fire poll #3 -> transitions to paused -> polling stops (no 4th timer scheduled)!
+    scheduled[2]!.fn();
+    await ui.settle();
+    assert.equal(attempt, 4);
+    assert.equal(scheduled.length, 3, "polling must stop once no active deferred intent remains");
+  } finally {
+    ui.unmount();
+    (globalThis as Record<string, unknown>).setTimeout = realSetTimeout;
+    (globalThis as Record<string, unknown>).clearTimeout = realClearTimeout;
   }
 });

@@ -18,12 +18,35 @@ const workspace = z.object({
   isBackground: flag, isPaseoManagedWorktree: flag, activityAtMs: timestamp,
   activeAgentCount: count, runningAgentCount: count,
   diffStat: z.object({ additions: count, deletions: count }).nullable(),
+  parentWorkspaceId: nullableText.optional(),
 });
 const agent = z.object({
   agentId: string, workspaceId: nullableText, cwd: string,
   status: z.enum(["initializing", "idle", "running", "error", "closed"]),
   requiresAttention: flag, attentionReason: z.enum(["finished", "error", "permission"]).nullable(),
   pendingPermissionCount: count, isBackground: flag, activityAtMs: timestamp,
+  parentAgentId: nullableText.optional(),
+  hasForeignParent: flag.optional(),
+  hasUnresolvedLocalParent: flag.optional(),
+  backgroundWorkCount: count.optional(),
+  createdAtMs: timestamp.optional(),
+});
+const deferredGraduateStatus = z.enum([
+  "armed", "settling", "claiming", "archiving", "moving", "opening", "paused", "graduated", "canceled",
+]);
+const deferredGraduateSummary = z.object({
+  id: text,
+  sourcePath: text,
+  targetName: text,
+  targetPath: text,
+  status: deferredGraduateStatus,
+  blockingReasons: strings,
+  pauseReason: nullableText,
+  pauseCode: nullableText,
+  createdAtMs: number,
+  updatedAtMs: number,
+  quietSinceMs: timestamp,
+  settleMs: count,
 });
 const item = z.object({
   id: string, tier: z.enum(["try", "code"]), basename: string, displayName: string,
@@ -33,6 +56,7 @@ const item = z.object({
   diskProbeComplete: flag, effectiveActivityMs: number, projectIds: strings,
   workspaces: z.array(workspace), agents: z.array(agent),
   aggregateState: z.union([state, z.literal("unregistered")]),
+  deferredGraduate: deferredGraduateSummary.nullable().optional(),
 });
 const remote = { remoteUrl: text, host: text, owner: text, repo: text, slug: text };
 const prNumber = number.int().min(1);
@@ -81,6 +105,18 @@ export const tryGraduateRpc = defineRpc({
   output: z.object({ newPath: text, symlinkPath: nullableText, symlinkWarning: nullableText,
     openWarning: nullableText, workspaceId: nullableText, projectId: nullableText,
     movedVia: z.enum(["rename", "git_worktree_move"]) }),
+});
+export { CANCELLABLE_DEFERRED_STATUSES } from "./try-core/guards.ts";
+
+export const tryScheduleGraduateRpc = defineRpc({
+  name: "try.lifecycle.graduate.schedule",
+  input: z.object({ sourcePath: text, targetName: text, expectedIntentId: text.nullable() }),
+  output: deferredGraduateSummary,
+});
+export const tryCancelGraduateRpc = defineRpc({
+  name: "try.lifecycle.graduate.cancel",
+  input: z.object({ sourcePath: text, expectedIntentId: text }),
+  output: z.object({ canceled: flag, sourcePath: text }),
 });
 export const tryRenameRpc = defineRpc({
   name: "try.lifecycle.rename", input: z.object({ targetPath: text, newBasename: text }),

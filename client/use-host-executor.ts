@@ -198,6 +198,44 @@ export interface HostLauncherParams {
   readonly onComplete: (outcome: Extract<HostLaunchOutcome, { readonly cancelled: false }>) => void;
 }
 
+function settleHostLaunchOutcome(args: {
+  readonly outcome: HostLaunchOutcome;
+  readonly launcher: MultiHostLauncherMachine;
+  readonly isCurrent: () => boolean;
+  readonly mounted: () => boolean;
+  readonly params: HostLauncherParams;
+}): void {
+  const { outcome, launcher, isCurrent, mounted, params } = args;
+  if (outcome.cancelled) {
+    if (outcome.pendingConfirmation && mounted()) params.onPendingConfirmation?.(outcome.pendingConfirmation);
+    return;
+  }
+  const notifyPending = () => {
+    if (!outcome.nonce || !mounted()) return;
+    params.onPendingConfirmation?.({
+      hostId: outcome.hostId,
+      workspaceId: outcome.workspaceId,
+      cwd: outcome.cwd ?? "",
+      nonce: outcome.nonce,
+    });
+  };
+  if (!isCurrent()) {
+    if (outcome.nonce) {
+      launcher.markStale(outcome.nonce, { workspaceId: outcome.workspaceId, cwd: outcome.cwd ?? "" });
+      notifyPending();
+    }
+    return;
+  }
+  if (outcome.nonce && !launcher.commitVerified(outcome.nonce, { navigated: true, agentSpawned: Boolean(outcome.agentId) })) {
+    notifyPending();
+    return;
+  }
+  if (!isCurrent()) return;
+  if (outcome.warning) params.onWarning(outcome.warning);
+  if (!isCurrent()) return;
+  params.onComplete(outcome);
+}
+
 /**
  * Shared production controller owning the MultiHostLauncherMachine for both Main Screen and Quick Popover.
  * Separates screen context (active host, readiness, monotonic generation) from execution host ID so
@@ -256,56 +294,14 @@ export function useHostLauncher(params: HostLauncherParams) {
       const isCurrent = () => mounted() && launcher.isCurrentExecution(check);
       if (!isCurrent()) return;
       const outcome = await executeHostLaunch({
-        localHostId: params.localHostId,
-        destHost,
-        intent,
-        spawnAgent,
-        agentProfile: params.agentProfile,
+        localHostId: params.localHostId, destHost, intent, spawnAgent, agentProfile: params.agentProfile,
         worktreeProjectId: intent.action === "cut_worktree" ? params.worktreeProjectId : null,
-        launcher,
-        executeLocal: params.executeLocal,
-        isCurrent,
+        launcher, executeLocal: params.executeLocal, isCurrent,
         onUnsupported: serverId => {
           if (mounted()) setUnsupportedHosts(prev => prev.includes(serverId) ? prev : [...prev, serverId]);
         },
       });
-      if (outcome.cancelled) {
-        if (outcome.pendingConfirmation && mounted()) {
-          params.onPendingConfirmation?.(outcome.pendingConfirmation);
-        }
-        return;
-      }
-      if (!isCurrent()) {
-        if (outcome.nonce) {
-          launcher.markStale(outcome.nonce, { workspaceId: outcome.workspaceId, cwd: outcome.cwd ?? "" });
-          if (mounted()) {
-            params.onPendingConfirmation?.({
-              hostId: outcome.hostId,
-              workspaceId: outcome.workspaceId,
-              cwd: outcome.cwd ?? "",
-              nonce: outcome.nonce,
-            });
-          }
-        }
-        return;
-      }
-      if (outcome.nonce) {
-        if (!launcher.commitVerified(outcome.nonce, { navigated: true, agentSpawned: Boolean(outcome.agentId) })) {
-          if (mounted()) {
-            params.onPendingConfirmation?.({
-              hostId: outcome.hostId,
-              workspaceId: outcome.workspaceId,
-              cwd: outcome.cwd ?? "",
-              nonce: outcome.nonce,
-            });
-          }
-          return;
-        }
-      }
-      if (!isCurrent()) return;
-      if (outcome.warning) params.onWarning(outcome.warning);
-      if (!isCurrent()) return;
-      params.onComplete(outcome);
+      settleHostLaunchOutcome({ outcome, launcher, isCurrent, mounted, params });
     });
   };
 

@@ -13,6 +13,20 @@
       "config": "specs/RemoteTryProtocolLiveness.cfg",
       "mode": "liveness",
       "minDistinctStates": 100
+    },
+    {
+      "label": "deferred-graduate-safety",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "mode": "safety",
+      "minDistinctStates": 200
+    },
+    {
+      "label": "deferred-graduate-liveness",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduateLiveness.cfg",
+      "mode": "liveness",
+      "minDistinctStates": 200
     }
   ],
   "brokenMutations": [
@@ -47,10 +61,43 @@
       "expectedExitCode": 12,
       "expectedStatus": "invariant",
       "expectedProperty": "ReadyBeforeLaunch"
+    },
+    {
+      "label": "ignore-child-subagent",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduateBrokenIgnoreChild.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NeverCommitWhileTreeBusy"
+    },
+    {
+      "label": "graduate-on-error",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduateBrokenGraduateOnError.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "NeverCommitOnError"
+    },
+    {
+      "label": "skip-two-phase-fence",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduateBrokenSkipFence.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "MovingHoldsBothFences"
+    },
+    {
+      "label": "drop-history-symlink",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduateBrokenDropHistorySymlink.cfg",
+      "expectedExitCode": 12,
+      "expectedStatus": "invariant",
+      "expectedProperty": "HistorySymlinkAndAliasConsistent"
     }
   ],
   "traces": [
     {
+      "name": "remote-try-protocol-production",
       "label": "RemoteTryProtocol production trace (unready + cross-host + reconnect stale + tampered)",
       "spec": "specs/RemoteTryProtocol.tla",
       "config": "specs/RemoteTryProtocolTrace.cfg",
@@ -66,6 +113,189 @@
         "ClientSettleVerified",
         "ClientDropStale",
         "ClientRejectUnverified"
+      ]
+    },
+    {
+      "name": "child-detach-graduate",
+      "label": "child-detach-graduate",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario child-detach-graduate",
+      "requiredActions": [
+        "ScheduleIntent",
+        "SpawnChildSubagent",
+        "ParentFinishTurn",
+        "DetachChildOnParentArchive",
+        "ChildFinishQueueNotif",
+        "ArchiveChildWorktree",
+        "EnterQuietSettle",
+        "ExpireSettleClaim",
+        "AcquireStowFencePrecheck",
+        "AcquireFsMoveFence",
+        "CommitMoveReleaseFences",
+        "PostFenceActivityDuringOpening",
+        "CompleteOpenRetire"
+      ]
+    },
+    {
+      "name": "child-wake-parent-graduate",
+      "label": "child-wake-parent-graduate",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario child-wake-parent-graduate",
+      "requiredActions": [
+        "ScheduleIntent",
+        "SpawnChildSubagent",
+        "ParentFinishTurn",
+        "ChildFinishQueueNotif",
+        "ArchiveChildWorktree",
+        "WakeParentResetSettle",
+        "EnterQuietSettle",
+        "ExpireSettleClaim",
+        "ExternalAcquireStowFence",
+        "ExternalReleaseStowFence",
+        "AcquireStowFencePrecheck",
+        "AcquireFsMoveFence",
+        "CommitMoveReleaseFences",
+        "CompleteOpenRetire"
+      ]
+    },
+    {
+      "name": "out-of-order-admissions-abort-claim",
+      "label": "out-of-order-admissions-abort-claim",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario out-of-order-admissions-abort-claim",
+      "requiredActions": [
+        "ScheduleIntent",
+        "ParentFinishTurn",
+        "EnterQuietSettle",
+        "ExpireSettleClaim",
+        "BeginAdmission1",
+        "BeginAdmission2",
+        "FinishAdmission2",
+        "FinishAdmission1",
+        "AbortClaimOnActivity",
+        "AcquireStowFencePrecheck",
+        "AcquireFsMoveFence",
+        "CommitMoveReleaseFences",
+        "CompleteOpenRetire"
+      ]
+    },
+    {
+      "name": "phase-b-late-turn-abort",
+      "label": "phase-b-late-turn-abort",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario phase-b-late-turn-abort",
+      "requiredActions": [
+        "ScheduleIntent",
+        "SpawnChildSubagent",
+        "ParentFinishTurn",
+        "ChildFinishQueueNotif",
+        "ArchiveChildWorktree",
+        "WakeParentResetSettle",
+        "EnterQuietSettle",
+        "ExpireSettleClaim",
+        "AcquireStowFencePrecheck",
+        "BeginPhaseBLateTurn",
+        "AbortPhaseBReleaseStowFence",
+        "AcquireFsMoveFence",
+        "CommitMoveReleaseFences",
+        "CompleteOpenRetire"
+      ]
+    },
+    {
+      "name": "stall-admission-pause",
+      "label": "stall-admission-pause",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario stall-admission-pause",
+      "requiredActions": [
+        "ScheduleIntent",
+        "ParentFinishTurn",
+        "EnterQuietSettle",
+        "BeginAdmission1",
+        "StallAdmissionPause"
+      ]
+    },
+    {
+      "name": "fault-error-pause",
+      "label": "fault-error-pause",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario fault-error-pause",
+      "requiredActions": [
+        "ScheduleIntent",
+        "FaultToError",
+        "PauseOnErrorOrConflict"
+      ]
+    },
+    {
+      "name": "cancel-intent",
+      "label": "cancel-intent",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario cancel-intent",
+      "requiredActions": [
+        "ScheduleIntent",
+        "CancelIntent"
+      ]
+    },
+    {
+      "name": "symlink-failure-graduate",
+      "label": "symlink-failure-graduate",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario symlink-failure-graduate",
+      "requiredActions": [
+        "ScheduleIntent",
+        "ParentFinishTurn",
+        "EnterQuietSettle",
+        "ExpireSettleClaim",
+        "AcquireStowFencePrecheck",
+        "AcquireFsMoveFence",
+        "CommitMoveReleaseFences",
+        "CompleteOpenRetire"
+      ]
+    },
+    {
+      "name": "moving-persist-late-turn",
+      "label": "moving-persist-late-turn",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario moving-persist-late-turn",
+      "requiredActions": [
+        "ScheduleIntent",
+        "SpawnChildSubagent",
+        "ParentFinishTurn",
+        "ChildFinishQueueNotif",
+        "ArchiveChildWorktree",
+        "WakeParentResetSettle",
+        "EnterQuietSettle",
+        "ExpireSettleClaim",
+        "AcquireStowFencePrecheck",
+        "AcquireFsMoveFence",
+        "BeginMovingPersistLateTurn",
+        "AbortPhaseBReleaseStowFence",
+        "CommitMoveReleaseFences",
+        "CompleteOpenRetire"
+      ]
+    },
+    {
+      "name": "move-error-release-fences",
+      "label": "move-error-release-fences",
+      "spec": "specs/DeferredGraduate.tla",
+      "config": "specs/DeferredGraduate.cfg",
+      "producer": "node --experimental-strip-types tests/deferred-graduate-trace.ts --scenario move-error-release-fences",
+      "requiredActions": [
+        "ScheduleIntent",
+        "ParentFinishTurn",
+        "EnterQuietSettle",
+        "ExpireSettleClaim",
+        "AcquireStowFencePrecheck",
+        "AcquireFsMoveFence",
+        "FailMoveReleaseFences"
       ]
     }
   ]

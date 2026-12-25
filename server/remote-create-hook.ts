@@ -24,6 +24,7 @@ export interface RemoteCreateHookDeps {
   readonly getLifecycle: (api: PaseoRuntimeApi) => Promise<LifecycleService>;
   readonly remoteCloneTimeoutMs?: number;
   readonly pendingJournalDir?: string;
+  readonly isRemoteSupported?: () => boolean;
 }
 
 interface BeforeRequestShape {
@@ -69,8 +70,11 @@ function buildTransformedRequest(
   rawRequest: BeforeRequestShape,
   ack: ReturnType<typeof buildRemoteCreateAck>,
 ) {
+  const { type: _type, requestId: _requestId, ...rest } = rawRequest;
+  void _type;
+  void _requestId;
   return {
-    ...rawRequest,
+    ...rest,
     source: { kind: "directory" as const, path: ack.targetPath },
     title: rawRequest.title ?? ack.basename,
     metadata: {
@@ -91,6 +95,9 @@ export async function handleRemoteWorkspaceCreateBefore(
 ) {
   const rawRequest = isObject(payload) && "request" in payload ? payload.request : undefined;
   if (!isRemoteCreateCandidate(rawRequest)) return undefined;
+  if (deps.isRemoteSupported && !deps.isRemoteSupported()) {
+    throw new TryCoreError("ERR_REMOTE_TRY_UNSUPPORTED", "Remote Try creation requires Paseo >= 0.20.2");
+  }
 
   const envelope = parseRemoteCreateRequest(rawRequest);
   const hosts = await ctx.paseo.hosts.list();

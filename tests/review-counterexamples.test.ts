@@ -513,26 +513,24 @@ test("B3: partial remote list failure (projects or workspaces fails) or empty re
   screen2.unmount();
 });
 
-test("B4: switching host via /try while awaiting remote agent profile cancels agent creation across open, create, and worktree", async () => {
-  reset();
-  let resolveConfig!: (v: unknown) => void;
-  let agentsCreated = 0;
-  const navEvents: Props[] = [];
-
-  remoteClients.set("host-b", {
+function makeB4RemoteHostApi(
+  onCaptureResolver: (fn: (v: unknown) => void) => void,
+  onAgentCreated: () => void,
+) {
+  return {
     projects: { list: async () => ({ projects: [{ projectId: "p_b", projectRootPath: "/b/repo", projectDisplayName: "repo", projectKind: "git" }] }) },
     workspaces: {
       list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
       open: async ({ cwd }: { cwd: string }) => ({
         id: "ws_b_open", projectId: "p_b", directory: cwd, refresh: async () => null,
-        agents: { create: async () => { agentsCreated += 1; return { id: "agt_stale" }; } },
+        agents: { create: async () => { onAgentCreated(); return { id: "agt_stale" }; } },
       }),
       create: async (input: Props) => {
         const source = input.source as { kind: string; cwd?: string };
         if (source.kind === "worktree") {
           return {
             id: "ws_b_wt", projectId: "p_b", directory: "/b/wt/demo", refresh: async () => null,
-            agents: { create: async () => { agentsCreated += 1; return { id: "agt_stale" }; } },
+            agents: { create: async () => { onAgentCreated(); return { id: "agt_stale" }; } },
           };
         }
         const meta = input.metadata as Record<string, { nonce: string; idempotencyKey: string; intent: { action: "create" } }>;
@@ -545,13 +543,21 @@ test("B4: switching host via /try while awaiting remote agent profile cancels ag
         return {
           id: "ws_b_new", projectId: "p_b", directory: targetPath,
           metadata: { [REMOTE_CREATE_METADATA_KEY]: ack }, refresh: async () => null,
-          agents: { create: async () => { agentsCreated += 1; return { id: "agt_stale" }; } },
+          agents: { create: async () => { onAgentCreated(); return { id: "agt_stale" }; } },
         };
       },
     },
-    config: { get: () => new Promise(resolve => { resolveConfig = resolve; }) },
+    config: { get: () => new Promise(resolve => { onCaptureResolver(resolve); }) },
     providers: { snapshot: async () => ({ entries: [] }) },
-  });
+  };
+}
+
+test("B4: switching host via /try while awaiting remote agent profile cancels agent creation across open, create, and worktree", async () => {
+  reset();
+  let resolveConfig!: (v: unknown) => void;
+  let agentsCreated = 0;
+  const navEvents: Props[] = [];
+  remoteClients.set("host-b", makeB4RemoteHostApi(fn => { resolveConfig = fn; }, () => { agentsCreated += 1; }));
 
   // 1. Main Screen open (+ Agent): switch via /try during config.get() cancels agent creation & navigation.
   const initialProps = baseProps({
@@ -633,8 +639,6 @@ test("C1: cross-device Other devices + Agent from screen A to device B honors ge
     { serverId: "host-c", label: "GPU Box", status: "online" },
   ];
   let resolveConfig!: (v: unknown) => void;
-  let resolveAgentCreate: ((v: { id: string }) => void) | null = null;
-  let holdAgentCreate = false;
   let agentsCreated = 0;
   const navEvents: Props[] = [];
 
@@ -647,7 +651,6 @@ test("C1: cross-device Other devices + Agent from screen A to device B honors ge
         agents: {
           create: async () => {
             agentsCreated += 1;
-            if (holdAgentCreate) return new Promise<{ id: string }>(resolve => { resolveAgentCreate = resolve; });
             return { id: `agt_b_${agentsCreated}` };
           },
         },
@@ -714,6 +717,58 @@ test("C1: cross-device Other devices + Agent from screen A to device B honors ge
   assert.equal(agentsCreated, 0, "A -> C -> A: old B request must NEVER revive");
   assert.equal(navEvents.length, 0, "A -> C -> A: old B request must NEVER navigate");
   sRoundTrip.unmount();
+});
+
+function setupCrossHostClients(params: {
+  readonly onResolveConfig: (fn: (v: unknown) => void) => void;
+  readonly onResolveAgentCreate: (fn: (v: { id: string }) => void) => void;
+  readonly isHoldingAgentCreate: () => boolean;
+  readonly nextAgentNum: () => number;
+}) {
+  remoteClients.set("host-b", {
+    projects: { list: async () => ({ projects: [{ projectId: "p_b", projectRootPath: "/b/repo", projectDisplayName: "repo", projectKind: "git" }] }) },
+    workspaces: {
+      list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+      open: async ({ cwd }: { cwd: string }) => ({
+        id: "ws_b_open", projectId: "p_b", directory: cwd, refresh: async () => null,
+        agents: {
+          create: async () => {
+            const n = params.nextAgentNum();
+            if (params.isHoldingAgentCreate()) return new Promise<{ id: string }>(resolve => { params.onResolveAgentCreate(resolve); });
+            return { id: `agt_b_${n}` };
+          },
+        },
+      }),
+    },
+    config: { get: () => new Promise(resolve => { params.onResolveConfig(resolve); }) },
+    providers: { snapshot: async () => ({ entries: [] }) },
+  });
+  remoteClients.set("host-c", {
+    projects: { list: async () => ({ projects: [{ projectId: "p_c", projectRootPath: "/c/gpu", projectDisplayName: "gpu", projectKind: "git" }] }) },
+    workspaces: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }) },
+    config: { get: async () => ({ config: {} }) },
+    providers: { snapshot: async () => ({ entries: [] }) },
+  });
+}
+
+test("C1 (reconnect & unmount): cross-device Other devices + Agent drops stale requests across B disconnect/reconnect, late agents.create, and unmount", async () => {
+  reset();
+  currentHosts = [
+    { serverId: "host-a", label: "MacBook", status: "online" },
+    { serverId: "host-b", label: "Linux Box", status: "online" },
+    { serverId: "host-c", label: "GPU Box", status: "online" },
+  ];
+  let resolveConfig!: (v: unknown) => void;
+  let resolveAgentCreate: ((v: { id: string }) => void) | null = null;
+  let holdAgentCreate = false;
+  let agentsCreated = 0;
+  const navEvents: Props[] = [];
+  setupCrossHostClients({
+    onResolveConfig: fn => { resolveConfig = fn; },
+    onResolveAgentCreate: fn => { resolveAgentCreate = fn; },
+    isHoldingAgentCreate: () => holdAgentCreate,
+    nextAgentNum: () => ++agentsCreated,
+  });
 
   // 1d. Main Screen: B disconnects and reconnects (same ID) during config.get(), AND after agents.create was already submitted!
   agentsCreated = 0;
@@ -797,6 +852,43 @@ test("C1: cross-device Other devices + Agent from screen A to device B honors ge
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.equal(navEvents.length, 0, "Main Screen: late agents.create reply after screen close must NOT navigate");
   assert.equal(sReconn.postUnmountUpdates(), 0, "Main Screen: zero post-unmount state updates");
+});
+
+test("C1 (Quick Popover): cross-device Other devices + Agent drops stale requests across B disconnect/reconnect and late agents.create", async () => {
+  reset();
+  currentHosts = [
+    { serverId: "host-a", label: "MacBook", status: "online" },
+    { serverId: "host-b", label: "Linux Box", status: "online" },
+    { serverId: "host-c", label: "GPU Box", status: "online" },
+  ];
+  let resolveConfig!: (v: unknown) => void;
+  let resolveAgentCreate: ((v: { id: string }) => void) | null = null;
+  let holdAgentCreate = false;
+  let agentsCreated = 0;
+  remoteClients.set("host-b", {
+    projects: { list: async () => ({ projects: [{ projectId: "p_b", projectRootPath: "/b/repo", projectDisplayName: "repo", projectKind: "git" }] }) },
+    workspaces: {
+      list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }),
+      open: async ({ cwd }: { cwd: string }) => ({
+        id: "ws_b_open", projectId: "p_b", directory: cwd, refresh: async () => null,
+        agents: {
+          create: async () => {
+            agentsCreated += 1;
+            if (holdAgentCreate) return new Promise<{ id: string }>(resolve => { resolveAgentCreate = resolve; });
+            return { id: `agt_b_${agentsCreated}` };
+          },
+        },
+      }),
+    },
+    config: { get: () => new Promise(resolve => { resolveConfig = resolve; }) },
+    providers: { snapshot: async () => ({ entries: [] }) },
+  });
+  remoteClients.set("host-c", {
+    projects: { list: async () => ({ projects: [{ projectId: "p_c", projectRootPath: "/c/gpu", projectDisplayName: "gpu", projectKind: "git" }] }) },
+    workspaces: { list: async () => ({ entries: [], pageInfo: { hasMore: false, nextCursor: null } }) },
+    config: { get: async () => ({ config: {} }) },
+    providers: { snapshot: async () => ({ entries: [] }) },
+  });
 
   // 1e. Quick Popover: B disconnect+reconnect during config.get(), late agents.create reply, and A->C->A switch must NOT spawn/jump.
   agentsCreated = 0;
@@ -963,6 +1055,11 @@ test("C2: unready settings (loading/invalid/error) and offline/unknown hosts on 
   assert.equal(remoteCreates, 2, "Quick Popover: live Create targets pinned host-b");
   assert.equal((popScreens[0]!.params as Record<string, string>).jumpHostId, "host-b");
   pop.unmount();
+});
+
+test("C2 (invalid & error settings): Main Screen & Quick Popover show reason + error detail, block fallback, and recover via explicit device choice", async () => {
+  reset();
+  settingsState.values = trySettings.schema.parse({ defaultTargetHostId: "host-b" });
 
   // 3. Invalid & error settings on Main Screen and Quick Popover: show reason + error detail, block submit/queue, recover via explicit device choice!
   for (const badStatus of ["invalid", "error"] as const) {

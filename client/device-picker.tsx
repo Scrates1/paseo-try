@@ -119,6 +119,51 @@ function derivePickerDisplay(
   return { hidden, displayHosts, localHost, isTargetDefault, targetUnsupported, triggerText, triggerA11y, statusReason, showQuickRecover };
 }
 
+function DevicePickerOverlay(props: {
+  readonly open: boolean;
+  readonly presentation: "modal" | "inline";
+  readonly title: string;
+  readonly cancelLabel: string;
+  readonly compact: boolean | undefined;
+  readonly colors: DevicePickerProps["colors"];
+  readonly disabled: boolean | undefined;
+  readonly displayHosts: readonly DeviceHost[];
+  readonly targetHost: DeviceHost | null;
+  readonly defaultHostId: string | null;
+  readonly onClose: () => void;
+  readonly onChoose: (serverId: string) => void;
+  readonly onPinDefault: ((serverId: string) => void) | undefined;
+}) {
+  if (!props.open) return null;
+  if (props.presentation === "modal") {
+    return (
+      <Modal title={props.title} open onOpenChange={nextOpen => { if (!nextOpen) props.onClose(); }}>
+        <Modal.Content>
+          <ScrollView style={{ maxHeight: props.compact ? 260 : 320 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6 }}>
+            <DeviceListRows
+              hosts={props.displayHosts} targetHost={props.targetHost} defaultHostId={props.defaultHostId}
+              colors={props.colors} disabled={props.disabled} onChoose={props.onChoose} onPinDefault={props.onPinDefault}
+            />
+          </ScrollView>
+        </Modal.Content>
+      </Modal>
+    );
+  }
+  return (
+    <View style={{ padding: 8, gap: 6, backgroundColor: props.colors.surface1, borderColor: props.colors.border, borderWidth: 1, borderRadius: 8 }}>
+      <ScrollView style={{ maxHeight: 170 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ gap: 6 }}>
+        <DeviceListRows
+          hosts={props.displayHosts} targetHost={props.targetHost} defaultHostId={props.defaultHostId}
+          colors={props.colors} disabled={props.disabled} onChoose={props.onChoose} onPinDefault={props.onPinDefault}
+        />
+      </ScrollView>
+      <View style={row}>
+        <Button colors={props.colors} label={props.cancelLabel} onPress={props.onClose} />
+      </View>
+    </View>
+  );
+}
+
 /**
  * Single compact device selector (`[device ▾]`) that opens a scrollable device list and
  * default-pinning controls without permanently filling the 400px quick popover with host buttons.
@@ -151,14 +196,8 @@ export function DevicePicker(props: DevicePickerProps) {
           disabled={disabled}
           onPress={() => setOpen(prev => !prev)}
           style={{
-            minHeight: compact ? 36 : 40,
-            paddingHorizontal: 10,
-            paddingVertical: 8,
-            borderRadius: 7,
-            backgroundColor: colors.surface2,
-            borderColor: colors.border,
-            borderWidth: 1,
-            opacity: disabled ? 0.5 : 1,
+            minHeight: compact ? 36 : 40, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 7,
+            backgroundColor: colors.surface2, borderColor: colors.border, borderWidth: 1, opacity: disabled ? 0.5 : 1,
           }}
         >
           <Text style={{ color: colors.foreground }}>{view.triggerText}</Text>
@@ -168,9 +207,7 @@ export function DevicePicker(props: DevicePickerProps) {
         )}
         {view.showQuickRecover && view.localHost && (
           <Button
-            colors={colors}
-            disabled={disabled}
-            label={`${t("useDevice")} ${view.localHost.label}`}
+            colors={colors} disabled={disabled} label={`${t("useDevice")} ${view.localHost.label}`}
             onPress={() => chooseHost(view.localHost!.serverId)}
           />
         )}
@@ -181,62 +218,12 @@ export function DevicePicker(props: DevicePickerProps) {
         </Text>
       )}
       {view.targetUnsupported && <Text style={{ color: colors.statusWarning }}>{t("remoteUnsupported")}</Text>}
-      {open && presentation === "modal" && (
-        <Modal
-          title={t("targetDevice")}
-          open
-          onOpenChange={nextOpen => { if (!nextOpen) setOpen(false); }}
-        >
-          <Modal.Content>
-            <ScrollView
-              style={{ maxHeight: compact ? 260 : 320 }}
-              keyboardShouldPersistTaps="handled"
-              contentContainerStyle={{ gap: 6 }}
-            >
-              <DeviceListRows
-                hosts={view.displayHosts}
-                targetHost={targetHost}
-                defaultHostId={defaultHostId}
-                colors={colors}
-                disabled={disabled}
-                onChoose={chooseHost}
-                onPinDefault={onPinDefault ? pinHost : undefined}
-              />
-            </ScrollView>
-          </Modal.Content>
-        </Modal>
-      )}
-      {open && presentation === "inline" && (
-        <View
-          style={{
-            padding: 8,
-            gap: 6,
-            backgroundColor: colors.surface1,
-            borderColor: colors.border,
-            borderWidth: 1,
-            borderRadius: 8,
-          }}
-        >
-          <ScrollView
-            style={{ maxHeight: 170 }}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={{ gap: 6 }}
-          >
-            <DeviceListRows
-              hosts={view.displayHosts}
-              targetHost={targetHost}
-              defaultHostId={defaultHostId}
-              colors={colors}
-              disabled={disabled}
-              onChoose={chooseHost}
-              onPinDefault={onPinDefault ? pinHost : undefined}
-            />
-          </ScrollView>
-          <View style={row}>
-            <Button colors={colors} label={t("cancel")} onPress={() => setOpen(false)} />
-          </View>
-        </View>
-      )}
+      <DevicePickerOverlay
+        open={open} presentation={presentation} title={t("targetDevice")} cancelLabel={t("cancel")}
+        compact={compact} colors={colors} disabled={disabled} displayHosts={view.displayHosts}
+        targetHost={targetHost} defaultHostId={defaultHostId} onClose={() => setOpen(false)}
+        onChoose={chooseHost} onPinDefault={onPinDefault ? pinHost : undefined}
+      />
     </View>
   );
 }

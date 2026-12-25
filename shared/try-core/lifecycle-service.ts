@@ -13,6 +13,32 @@ import { evaluateAutoStow, runTwoPhaseStow } from "./auto-stow.ts";
 import type { StowEvaluator } from "./auto-stow.ts";
 import { observeHostSafely } from "./catalog-service.ts";
 import {
+  assertFinalMovePreconditionsSync,
+  assertMovableLayout,
+  buildManualCommitHooks,
+  detachScheduledGraduate,
+  executeGraduateFsMove,
+  executeManualRename,
+  executeManualTrashOrDelete,
+  executeUnlinkAliasInFence,
+  finalizeGraduateAfterFence,
+  matchesStrictIdentity,
+  normalizeNodeIdentity,
+  notifyManualMutationSafe,
+  prepareGraduateTargetPath,
+  prepareScheduledGraduate,
+  stowFailure,
+  unregisterEmptyAliasShells,
+} from "./deferred-graduate.ts";
+import { captureLockedMoveEntryWitnessSync } from "./deferred-move-guard.ts";
+import type {
+  GraduateInput,
+  GraduatedAliasEvent,
+  ManualMutationCommitHooks,
+  ManualMutationEvent,
+  OpenOptions,
+} from "./deferred-graduate.ts";
+import {
   AsyncLockRegistry,
   STOW_FENCE_KEY,
   TryCoreError,
@@ -27,14 +53,17 @@ import {
   errorMessage,
   isTryCoreError,
   normalizeRoot,
-  pathVariants,
   owningTier,
+  pathVariants,
   resolveRootTopology,
 } from "./guards.ts";
-import type { TypedRoot, TryErrorCode } from "./guards.ts";
-import { prepareCloneDirectory, prepareNewTryDirectory } from "./prepare-dir.ts";
+import type { TypedRoot } from "./guards.ts";
+import {
+  prepareCloneDirectory,
+  prepareCutWorktreeDirectory,
+  prepareNewTryDirectory,
+} from "./prepare-dir.ts";
 import type { PrepareContext, PreparedDirectoryResult } from "./prepare-dir.ts";
-import { formatDatePrefix, resolveUniqueNameAsync, slugify, stripDatePrefix } from "./naming.ts";
 import {
   basenamePosix,
   dirnamePosix,
@@ -58,7 +87,6 @@ import type {
   CleanupMode,
   CleanupResult,
   FilesystemPort,
-  GitLayoutInspection,
   GitPort,
   GraduateResult,
   HostSnapshot,
@@ -68,10 +96,11 @@ import type {
   OpenWorkspaceResult,
   RawDirEntry,
   RenameResult,
-  SpawnAgentRequest,
   StowExecutionResult,
   WorkspaceHostPort,
 } from "./types.ts";
+
+export type { GraduateInput, GraduatedAliasEvent, ManualMutationEvent, OpenOptions };
 
 export interface LifecycleConfig extends CatalogRootConfig {
   readonly trashRoot: string;
@@ -85,16 +114,21 @@ export interface LifecycleDeps {
   readonly fs: FilesystemPort;
   readonly git: GitPort;
   readonly host: WorkspaceHostPort;
-  /** Write lock registry (must stay separate from the stow fence registry). */
+  /** Write lock registry (must stay separate from the stow & fs-move fence registries). */
   readonly locks?: AsyncLockRegistry;
-  /** Stow fence registry shared with `AutoStowService` (manual stow / unlink_alias hold `STOW_FENCE_KEY`). */
+  /** Stow fence registry shared with `AutoStowService` (stow / unlink_alias / graduate hold `STOW_FENCE_KEY`). */
   readonly stowFenceLocks?: AsyncLockRegistry;
+  /** Terminal leaf fence registry guarding local fs move/symlink + synchronous in-memory callbacks only. */
+  readonly fsMoveFenceLocks?: AsyncLockRegistry;
+  readonly onManualMutationCommitted?: (event: ManualMutationEvent) => void | PromiseLike<void>;
+  readonly beforeManualMutationCommit?: ManualMutationCommitHooks["beforeManualMutationCommit"];
+  readonly confirmManualMutationCommit?: ManualMutationCommitHooks["confirmManualMutationCommit"];
+  readonly rollbackManualMutationCommit?: ManualMutationCommitHooks["rollbackManualMutationCommit"];
+  /** Fired synchronously under `FS_MOVE_FENCE_KEY` iff graduate created a compatibility symlink. */
+  readonly onGraduatedAlias?: (alias: GraduatedAliasEvent) => void;
+  /** Fired synchronously under continuous `STOW_FENCE_KEY` after a project is unregistered by manual stow. */
+  readonly onProjectStowedUnderFence?: (projectId: string) => void;
   readonly now?: () => number;
-}
-
-export interface OpenOptions {
-  readonly spawnAgent?: SpawnAgentRequest;
-  readonly title?: string;
 }
 
 const CLEANUP_MODES: readonly CleanupMode[] = ["stow", "unlink_alias", "trash", "hard_delete"];
@@ -139,6 +173,11 @@ export class LifecycleService {
   readonly #host: WorkspaceHostPort;
   readonly #locks: AsyncLockRegistry;
   readonly #stowFence: AsyncLockRegistry;
+  readonly #fsMoveFence: AsyncLockRegistry;
+  readonly #onManualMutationCommitted: ((event: ManualMutationEvent) => void | PromiseLike<void>) | undefined;
+  readonly #manualCommitHooks: ManualMutationCommitHooks | undefined;
+  readonly #onGraduatedAlias: ((alias: GraduatedAliasEvent) => void) | undefined;
+  readonly #onProjectStowedUnderFence: ((projectId: string) => void) | undefined;
   readonly #now: () => number;
   readonly #triesRoot: string;
   readonly #codeRoot: string;
@@ -154,9 +193,14 @@ export class LifecycleService {
     this.#host = deps.host;
     this.#locks = deps.locks ?? new AsyncLockRegistry();
     this.#stowFence = deps.stowFenceLocks ?? new AsyncLockRegistry();
-    if (this.#stowFence === this.#locks) {
-      throw new TryCoreError("ERR_INVALID_INPUT", "stowFenceLocks must be a registry separate from locks");
+    this.#fsMoveFence = deps.fsMoveFenceLocks ?? new AsyncLockRegistry();
+    if (this.#stowFence === this.#locks || this.#fsMoveFence === this.#locks || this.#fsMoveFence === this.#stowFence) {
+      throw new TryCoreError("ERR_INVALID_INPUT", "lock registries (locks, stowFenceLocks, fsMoveFenceLocks) must be distinct");
     }
+    this.#onManualMutationCommitted = deps.onManualMutationCommitted;
+    this.#manualCommitHooks = buildManualCommitHooks(deps);
+    this.#onGraduatedAlias = deps.onGraduatedAlias;
+    this.#onProjectStowedUnderFence = deps.onProjectStowedUnderFence;
     this.#now = deps.now ?? (() => Date.now());
     this.#configuredRoots = configuredRoots(config);
     this.#roots = [...new Set(this.#configuredRoots.filter((r) => r.tier !== "trash").map((r) => r.path))];
@@ -173,6 +217,10 @@ export class LifecycleService {
 
   get stowFenceLocks(): AsyncLockRegistry {
     return this.#stowFence;
+  }
+
+  get fsMoveFenceLocks(): AsyncLockRegistry {
+    return this.#fsMoveFence;
   }
 
   // -------------------------------------------------------------------------
@@ -324,6 +372,7 @@ export class LifecycleService {
       cwd,
       ...(options.title !== undefined ? { title: options.title } : {}),
       ...(options.spawnAgent !== undefined ? { spawnAgent: options.spawnAgent } : {}),
+      ...(options.graduatedFromPath !== undefined ? { graduatedFromPath: options.graduatedFromPath } : {}),
     });
     return { workspaceId: result.workspaceId, projectId: result.projectId, agentId: result.agentId };
   }
@@ -375,9 +424,12 @@ export class LifecycleService {
    * zero remaining workspaces + quiet agents before unregistering projects
    * rooted inside the target (projects rooted elsewhere are never unregistered).
    */
-  async #detachHost(operation: string, prepared: PreparedMutation): Promise<void> {
+  async #detachHost(operation: string, prepared: PreparedMutation, verify?: () => void): Promise<void> {
     const { closure, resolved, targetKeys, aliases } = prepared;
-    for (const ws of closure.workspaces) await this.#host.archiveWorkspace(ws.workspaceId);
+    for (const ws of closure.workspaces) {
+      verify?.();
+      await this.#host.archiveWorkspace(ws.workspaceId);
+    }
     const toUnregister = closure.projects.filter((p) => keysWithin(pathKeys(p.rootPath, resolved), targetKeys));
     if (closure.workspaces.length === 0 && toUnregister.length === 0) return;
     const snapshot = await this.#observeComplete(`${operation} (confirm)`);
@@ -393,45 +445,21 @@ export class LifecycleService {
         ],
       );
     }
-    for (const project of toUnregister) await this.#host.unregisterProjectKeepFiles(project.projectId);
-  }
-
-  #assertMovableLayout(layout: GitLayoutInspection, operation: string): void {
-    if (layout.kind === "repo_with_linked_worktrees") {
-      throw new TryCoreError(
-        "ERR_UNSUPPORTED_GIT_LAYOUT",
-        `${operation} refused: repository owns ${layout.worktreeCount - 1} linked worktree(s)`,
-      );
-    }
-    if (layout.kind === "submodule_or_unsupported") {
-      throw new TryCoreError("ERR_UNSUPPORTED_GIT_LAYOUT", `${operation} refused: submodule or unsupported git layout`);
-    }
-    if (layout.kind === "linked_worktree" && layout.mainRepoRoot === null) {
-      throw new TryCoreError("ERR_UNSUPPORTED_GIT_LAYOUT", `${operation} refused: linked worktree without main repo`);
+    for (const project of toUnregister) {
+      verify?.();
+      await this.#host.unregisterProjectKeepFiles(project.projectId);
     }
   }
 
-  async #moveDirectory(layout: GitLayoutInspection, from: string, to: string): Promise<"rename" | "git_worktree_move"> {
-    if (layout.kind === "linked_worktree" && layout.mainRepoRoot !== null) {
-      await this.#git.moveWorktree({ mainRepoRoot: layout.mainRepoRoot, oldWorktreeDir: from, newWorktreeDir: to });
-      return "git_worktree_move";
-    }
-    await this.#fs.rename(from, to);
-    return "rename";
-  }
-
-  // -------------------------------------------------------------------------
-  // Open / create / clone / worktree
-  // -------------------------------------------------------------------------
-
-  /** Opens an existing directory through its canonical realPath and refreshes mtime. */
+  /** Opens an existing directory through its canonical realPath and refreshes mtime before releasing path lock. */
   async openExisting(input: { readonly path: string } & OpenOptions): Promise<OpenResult> {
     const dir = await this.#resolveCanonicalDir(input.path, "open path");
-    return this.#locks.runExclusive([`path:${dir.realPath}`], async () => {
+    await this.#locks.runExclusive([`path:${dir.realPath}`], async () => {
+      this.#locks.reservations.assertNotReservedByOther(dir.realPath, "ERR_CONCURRENT_HOST_CHANGE", "open target");
       await this.#fs.touch(dir.realPath, this.#now());
-      const opened = await this.#openCanonical(dir.realPath, input);
-      return { ...opened, cwd: dir.realPath, createdNew: false, warning: null };
     });
+    const opened = await this.#openCanonical(dir.realPath, input);
+    return { ...opened, cwd: dir.realPath, createdNew: false, warning: null };
   }
 
   #prepareContext(): PrepareContext {
@@ -497,27 +525,13 @@ export class LifecycleService {
     input: { readonly sourceRepoPath: string; readonly topic?: string | null; readonly nowMs?: number } & OpenOptions,
   ): Promise<OpenResult> {
     const source = await this.#resolveCanonicalDir(input.sourceRepoPath, "worktree source");
-    const layout = await this.#git.inspectLayout(source.realPath);
-    if (layout.kind === "non_git") throw new TryCoreError("ERR_NOT_A_GIT_REPO", `Not a git repository: ${source.realPath}`);
-    if (layout.kind === "submodule_or_unsupported") {
-      throw new TryCoreError("ERR_UNSUPPORTED_GIT_LAYOUT", "Cannot cut a worktree from a submodule");
-    }
-    const date = formatDatePrefix(input.nowMs ?? this.#now());
-    const repoSlug = slugify(stripDatePrefix(basenamePosix(source.realPath)).rest, "repo");
-    const topicSlug = input.topic ? slugify(input.topic, "wt") : "wt";
-    const desired = `${date}-${repoSlug}-${topicSlug}`;
-    return this.#locks.runExclusive([`create:${this.#triesRoot}`, `path:${source.realPath}`], async () => {
-      await this.#fs.mkdir(this.#triesRoot);
-      const name = await resolveUniqueNameAsync(desired, (n) => this.#fs.lexists(joinPosix(this.#triesRoot, n)));
-      const target = assertInsideRoots(joinPosix(this.#triesRoot, name), [this.#triesRoot], "worktree target");
-      await this.#assertUnprotected("worktree target", target);
-      const rest = name.slice(date.length + 1);
-      const topicPart = rest.startsWith(`${repoSlug}-`) ? rest.slice(repoSlug.length + 1) : rest;
-      const branchName = `try/${date}-${topicPart}`;
-      await this.#git.addWorktree({ repoDir: source.realPath, targetDir: target, branchName });
-      const opened = await this.#openCanonical(target, input);
-      return { ...opened, cwd: target, createdNew: true, warning: null };
+    const { target } = await prepareCutWorktreeDirectory(this.#prepareContext(), {
+      sourceRealPath: source.realPath,
+      ...(input.topic !== undefined ? { topic: input.topic } : {}),
+      ...(input.nowMs !== undefined ? { nowMs: input.nowMs } : {}),
     });
+    const opened = await this.#openCanonical(target, input);
+    return { ...opened, cwd: target, createdNew: true, warning: null };
   }
 
   // -------------------------------------------------------------------------
@@ -530,90 +544,72 @@ export class LifecycleService {
    * closure, managed worktree, git topology, same-device) completes BEFORE any
    * host workspace is archived.
    */
-  async graduate(input: { readonly sourcePath: string; readonly targetName: string } & OpenOptions): Promise<GraduateResult> {
+  async graduate(input: GraduateInput): Promise<GraduateResult> {
+    const scheduled = input.scheduledExecution === true;
     const located = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
     const targetName = assertValidEntryName(input.targetName);
-    assertInsideRoots(joinPosix(this.#codeRoot, targetName), [this.#codeRoot], "graduate target");
-    const codeReal0 = (await this.#realpathOr(this.#codeRoot)) ?? this.#codeRoot;
-    const targetGuess = joinPosix(codeReal0, targetName);
+    const rawTarget = assertInsideRoots(joinPosix(this.#codeRoot, targetName), [this.#codeRoot], "graduate target");
+    await this.#assertUnprotected("graduate target", rawTarget);
+    if (!(await this.#fs.lexists(this.#codeRoot))) await this.#fs.mkdir(this.#codeRoot);
+    const targetGuess = joinPosix(normalizePosix(await this.#fs.realpath(this.#codeRoot)), targetName);
+    const lockKeys = [
+      ...new Set([`path:${normalizePosix(input.sourcePath)}`, `path:${located.location}`, `path:${targetGuess}`, `path:${rawTarget}`]),
+    ];
 
-    return this.#locks.runExclusive([`path:${located.location}`, `path:${targetGuess}`], async () => {
-      // 1. Re-locate under lock (direct child + leaf symlink guard).
-      const src = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
-      const sourcePath = src.location;
-      // 2. Target occupancy via lstat (dangling symlinks count as occupied).
-      await this.#assertUnprotected("graduate target", joinPosix(this.#codeRoot, targetName));
-      if (await this.#fs.lexists(targetGuess)) {
-        throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${targetGuess}`);
-      }
-      // 3. Host observation + whole-projectId closure guards.
-      const prepared = await this.#prepareMutation("graduate", [src.entryPath, sourcePath], sourcePath, false);
-      // 4. Git topology.
-      const layout = await this.#git.inspectLayout(sourcePath);
-      this.#assertMovableLayout(layout, "graduate");
-      // 5. Same-device preflight against the canonical codeRoot.
-      if (!(await this.#fs.lexists(this.#codeRoot))) await this.#fs.mkdir(this.#codeRoot);
-      const codeReal = (await this.#realpathOr(this.#codeRoot)) ?? this.#codeRoot;
-      const targetPath = assertInsideRoots(joinPosix(codeReal, targetName), [codeReal], "graduate target");
-      await this.#assertUnprotected("graduate target", targetPath);
-      const codeInfo = await this.#fs.lstatEntry(codeReal);
-      if (
-        codeInfo === null ||
-        src.info.deviceId === null ||
-        codeInfo.deviceId === null ||
-        src.info.deviceId !== codeInfo.deviceId
-      ) {
-        throw new TryCoreError(
-          "ERR_CROSS_DEVICE_UNSUPPORTED",
-          `graduate refused: source device ${String(src.info.deviceId)} differs from codeRoot device ${String(codeInfo?.deviceId ?? null)}`,
-        );
-      }
-      // 6. Re-check immediately before mutation.
-      await assertLeafNotSymlink(this.#fs, sourcePath, "graduate");
-      if (await this.#fs.lexists(targetPath)) {
-        throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${targetPath}`);
-      }
-
-      // --- Mutations start here ---
-      await this.#detachHost("graduate", prepared);
-      let movedVia: GraduateResult["movedVia"];
-      try {
-        movedVia = await this.#moveDirectory(layout, sourcePath, targetPath);
-      } catch (error) {
-        if (prepared.closure.workspaces.length > 0) {
-          try {
-            await this.#host.openDirectoryWorkspace({ cwd: sourcePath });
-          } catch {
-            // Best-effort restore only.
-          }
+    const fenced = await this.#locks.runExclusive(lockKeys, async () =>
+      this.#stowFence.runExclusive([STOW_FENCE_KEY], async () => {
+        const entryWitness = captureLockedMoveEntryWitnessSync({
+          fs: this.#fs, locks: this.#locks, lockKeys, expectedSourceLocation: located.location,
+          expectedTargetLocation: targetGuess, targetBasename: targetName, fallbackSourceInfo: located.info,
+          ...(input.expectedIdentity !== undefined ? { expectedIdentity: input.expectedIdentity } : {}),
+          ...(input.reservationToken !== undefined ? { reservationToken: input.reservationToken } : {}),
+          label: "graduate",
+        });
+        const src = await this.#locateDirectChild(input.sourcePath, "graduate source", [this.#triesRoot], "dir");
+        const sourcePath = src.location;
+        if (sourcePath !== located.location || !matchesStrictIdentity(entryWitness.pinnedSourceIdentity, normalizeNodeIdentity(src.info))) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `graduate source changed before preflight: ${sourcePath}`);
         }
-        throw new TryCoreError("ERR_MOVE_FAILED", `graduate move failed: ${errorMessage(error)}`);
-      }
-
-      let symlinkPath: string | null = null;
-      let symlinkWarning: string | null = null;
-      if (this.#leaveSymlink) {
-        try {
-          await this.#fs.symlink(targetPath, sourcePath);
-          symlinkPath = sourcePath;
-        } catch (error) {
-          symlinkWarning = `symlink ${sourcePath} -> ${targetPath} failed: ${errorMessage(error)}`;
+        if (await this.#fs.lexists(entryWitness.canonicalDst)) {
+          throw new TryCoreError("ERR_TARGET_EXISTS", `Graduate target already exists: ${entryWitness.canonicalDst}`);
         }
-      }
+        if (scheduled && this.#git.pruneWorktrees !== undefined) await this.#git.pruneWorktrees(sourcePath);
+        const aliases = await this.#aliasPathsFor([src.entryPath, sourcePath], sourcePath);
+        const prepared = scheduled
+          ? await prepareScheduledGraduate({ fs: this.#fs, host: this.#host, observeHost: () => this.#observeComplete("graduate"), aliases, sourceInfo: src.info, input })
+          : await this.#prepareMutation("graduate", [src.entryPath, sourcePath], sourcePath, false);
+        const layout = await this.#git.inspectLayout(sourcePath);
+        assertMovableLayout(layout, "graduate");
+        const targetPath = await prepareGraduateTargetPath({
+          fs: this.#fs, codeRoot: this.#codeRoot, targetName, sourcePath, sourceInfo: src.info,
+          assertUnprotected: (label, path) => this.#assertUnprotected(label, path),
+        });
+        if (targetPath !== entryWitness.canonicalDst) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `destination parent realpath shifted before archive: ${targetPath}`);
+        }
+        const verify = () => assertFinalMovePreconditionsSync({
+          fs: this.#fs, fromPath: sourcePath, toPath: targetPath,
+          expectedFromIdentity: entryWitness.pinnedSourceIdentity, dstParentWitness: entryWitness.dstParentWitness,
+        });
+        verify();
+        if (scheduled) {
+          await detachScheduledGraduate({ fs: this.#fs, host: this.#host, observeConfirm: () => this.#observeComplete("graduate (confirm)"), prepared, input, verify });
+        } else {
+          await this.#detachHost("graduate", prepared, verify);
+        }
+        return executeGraduateFsMove({
+          fs: this.#fs, git: this.#git, fsMoveFence: this.#fsMoveFence, scheduled, leaveSymlink: this.#leaveSymlink,
+          layout, sourcePath, targetPath: entryWitness.canonicalDst, shouldRecover: prepared.closure.workspaces.length > 0,
+          srcParentWitness: entryWitness.srcParentWitness, dstParentWitness: entryWitness.dstParentWitness,
+          expectedIdentity: entryWitness.pinnedSourceIdentity, input,
+          ...(this.#onGraduatedAlias !== undefined ? { onGraduatedAlias: this.#onGraduatedAlias } : {}),
+          ...(this.#onManualMutationCommitted !== undefined ? { onManualMutationCommitted: this.#onManualMutationCommitted } : {}),
+          ...(this.#manualCommitHooks !== undefined ? { manualCommitHooks: this.#manualCommitHooks } : {}),
+        });
+      }),
+    );
 
-      let workspaceId: string | null = null;
-      let projectId: string | null = null;
-      let openWarning: string | null = null;
-      try {
-        await this.#fs.touch(targetPath, this.#now());
-        const opened = await this.#openCanonical(targetPath, input);
-        workspaceId = opened.workspaceId;
-        projectId = opened.projectId;
-      } catch (error) {
-        openWarning = `open ${targetPath} failed: ${errorMessage(error)}`;
-      }
-      return { newPath: targetPath, symlinkPath, symlinkWarning, workspaceId, projectId, openWarning, movedVia };
-    });
+    return finalizeGraduateAfterFence({ fs: this.#fs, host: this.#host, now: this.#now, scheduled, fenced, input });
   }
 
   // -------------------------------------------------------------------------
@@ -625,45 +621,55 @@ export class LifecycleService {
     const newBasename = assertValidEntryName(input.newBasename);
     const newPath = joinPosix(located.realParent, newBasename);
     if (newPath === located.location) throw new TryCoreError("ERR_TARGET_EXISTS", "New name equals current name");
+    const lockKeys = [...new Set([`path:${normalizePosix(input.targetPath)}`, `path:${located.location}`, `path:${newPath}`])];
 
-    return this.#locks.runExclusive([`path:${located.location}`, `path:${newPath}`], async () => {
-      const src = await this.#locateDirectChild(input.targetPath, "rename source", this.#roots, "dir");
-      const targetPath = src.location;
-      await this.#assertUnprotected("rename target", newPath);
-      if (await this.#fs.lexists(newPath)) {
-        throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
-      }
-      const prepared = await this.#prepareMutation("rename", [src.entryPath, targetPath], targetPath, false);
-      const layout = await this.#git.inspectLayout(targetPath);
-      this.#assertMovableLayout(layout, "rename");
-      await assertLeafNotSymlink(this.#fs, targetPath, "rename");
-      if (await this.#fs.lexists(newPath)) {
-        throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
-      }
-
-      await this.#detachHost("rename", prepared);
-      try {
-        await this.#moveDirectory(layout, targetPath, newPath);
-      } catch (error) {
-        if (prepared.closure.workspaces.length > 0) {
-          try {
-            await this.#host.openDirectoryWorkspace({ cwd: targetPath });
-          } catch {
-            // Best-effort restore only.
-          }
+    let shouldRecoverSource = false;
+    let shouldReopenNew = false;
+    let pinnedId = normalizeNodeIdentity(located.info);
+    try {
+      await this.#locks.runExclusive(lockKeys, async () => {
+        const entryWitness = captureLockedMoveEntryWitnessSync({
+          fs: this.#fs, locks: this.#locks, lockKeys, expectedSourceLocation: located.location,
+          expectedTargetLocation: newPath, targetBasename: newBasename, fallbackSourceInfo: located.info, label: "rename",
+        });
+        pinnedId = entryWitness.pinnedSourceIdentity;
+        const src = await this.#locateDirectChild(input.targetPath, "rename source", this.#roots, "dir");
+        const targetPath = src.location;
+        if (targetPath !== located.location || joinPosix(src.realParent, newBasename) !== newPath) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `rename source parent shifted after lock: ${targetPath}`);
         }
-        throw new TryCoreError("ERR_MOVE_FAILED", `rename failed: ${errorMessage(error)}`);
-      }
-      let workspaceId: string | null = null;
-      if (prepared.closure.workspaces.length > 0) {
-        try {
-          workspaceId = (await this.#openCanonical(newPath, {})).workspaceId;
-        } catch {
-          workspaceId = null;
+        if (!matchesStrictIdentity(pinnedId, normalizeNodeIdentity(src.info))) {
+          throw new TryCoreError("ERR_SOURCE_REPLACED", `rename source identity changed: ${targetPath}`);
         }
+        this.#locks.reservations.assertNotReservedByOther(targetPath, "ERR_CONCURRENT_HOST_CHANGE", "rename source");
+        this.#locks.reservations.assertNotReservedByOther(newPath, "ERR_CONCURRENT_HOST_CHANGE", "rename target");
+        await this.#assertUnprotected("rename target", newPath);
+        if (await this.#fs.lexists(newPath)) throw new TryCoreError("ERR_TARGET_EXISTS", `Rename target already exists: ${newPath}`);
+        const prepared = await this.#prepareMutation("rename", [src.entryPath, targetPath], targetPath, false);
+        const layout = await this.#git.inspectLayout(targetPath);
+        assertMovableLayout(layout, "rename");
+        await assertLeafNotSymlink(this.#fs, targetPath, "rename");
+        shouldRecoverSource = prepared.closure.workspaces.length > 0;
+        await executeManualRename({
+          fs: this.#fs, git: this.#git, fsMoveFence: this.#fsMoveFence, triesRoot: this.#triesRoot,
+          layout, targetPath, newPath, preSourceInfo: src.info, pinnedSourceIdentity: pinnedId,
+          dstParentWitness: entryWitness.dstParentWitness, detachHost: () => this.#detachHost("rename", prepared),
+          ...(this.#manualCommitHooks !== undefined ? { hooks: this.#manualCommitHooks } : {}),
+          ...(this.#onManualMutationCommitted !== undefined ? { onManualMutationCommitted: this.#onManualMutationCommitted } : {}),
+        });
+        shouldRecoverSource = false;
+        shouldReopenNew = prepared.closure.workspaces.length > 0;
+      });
+    } catch (error) {
+      const curInfo = this.#fs.lstatEntrySync ? this.#fs.lstatEntrySync(located.location) : located.info;
+      if (shouldRecoverSource && curInfo && !curInfo.isSymlink && matchesStrictIdentity(pinnedId, normalizeNodeIdentity(curInfo))) {
+        await this.#host.openDirectoryWorkspace({ cwd: located.location }).catch(() => {});
       }
-      return { newPath, workspaceId };
-    });
+      throw error;
+    }
+    if (!shouldReopenNew) return { newPath, workspaceId: null };
+    const workspaceId = await this.#openCanonical(newPath, {}).then((r) => r.workspaceId, () => null);
+    return { newPath, workspaceId };
   }
 
   // -------------------------------------------------------------------------
@@ -685,7 +691,14 @@ export class LifecycleService {
       try {
         const targetPath = assertInsideRoots(rawPath, roots, "cleanup path");
         const lockKey = await this.#lockKeyFor(targetPath);
-        const outcome = await this.#locks.runExclusive([lockKey], () => {
+        const initialReal = await this.#realpathOr(targetPath);
+        const cleanupLocks = initialReal !== null ? [...new Set([lockKey, `path:${initialReal}`])] : [lockKey];
+        const outcome = await this.#locks.runExclusive(cleanupLocks, async () => {
+          this.#locks.reservations.assertNotReservedByOther(targetPath, "ERR_CONCURRENT_HOST_CHANGE", "cleanup target");
+          const lockedReal = await this.#realpathOr(targetPath);
+          if (lockedReal !== null) {
+            this.#locks.reservations.assertNotReservedByOther(lockedReal, "ERR_CONCURRENT_HOST_CHANGE", "cleanup target");
+          }
           const run = () => this.#cleanupOne(targetPath, input.mode, input.forceDirty === true);
           return input.mode === "stow" || input.mode === "unlink_alias"
             ? this.#stowFence.runExclusive([STOW_FENCE_KEY], run)
@@ -717,6 +730,7 @@ export class LifecycleService {
     // trash / hard_delete: direct child directories only.
     const src = await this.#locateDirectChild(targetPath, mode, this.#roots, "dir");
     const location = src.location;
+    this.#locks.reservations.assertNotReservedByOther(location, "ERR_CONCURRENT_HOST_CHANGE", "cleanup target");
     const prepared = await this.#prepareMutation(mode, [src.entryPath, location], location, true);
     const layout = await this.#git.inspectLayout(location);
     if (layout.kind === "repo_with_linked_worktrees") {
@@ -728,14 +742,21 @@ export class LifecycleService {
         `${mode} refused: ${layout.isDirty === null ? "unknown" : "uncommitted"} git changes (pass forceDirty to override)`,
       );
     }
-    await assertLeafNotSymlink(this.#fs, location, mode);
-    await this.#detachHost(mode, prepared);
-    if (mode === "trash") {
-      const { trashedTo } = await this.#fs.moveToTrash(location, this.#trashRoot);
-      return { outcome: "trashed", trashedTo };
-    }
-    await this.#fs.removeRecursive(location);
-    return { outcome: "deleted" };
+    const preSourceInfo = await assertLeafNotSymlink(this.#fs, location, mode);
+    return executeManualTrashOrDelete({
+      fs: this.#fs,
+      fsMoveFence: this.#fsMoveFence,
+      triesRoot: this.#triesRoot,
+      trashRoot: this.#trashRoot,
+      location,
+      mode,
+      preSourceInfo,
+      detachHost: () => this.#detachHost(mode, prepared),
+      ...(this.#manualCommitHooks !== undefined ? { hooks: this.#manualCommitHooks } : {}),
+      ...(this.#onManualMutationCommitted !== undefined
+        ? { onManualMutationCommitted: this.#onManualMutationCommitted }
+        : {}),
+    });
   }
 
   /**
@@ -768,24 +789,19 @@ export class LifecycleService {
       );
     }
 
-    // Re-check immediately before mutation and unlink the link itself only.
-    const again = await this.#locateDirectChild(targetPath, "unlink_alias", [this.#triesRoot], "symlink");
-    await this.#fs.unlink(again.location);
+    // Re-check, unlink, and purge in-memory alias under continuous FS_MOVE_FENCE_KEY.
+    await executeUnlinkAliasInFence({
+      fs: this.#fs,
+      fsMoveFence: this.#fsMoveFence,
+      locateAgain: () => this.#locateDirectChild(targetPath, "unlink_alias", [this.#triesRoot], "symlink"),
+      ...(this.#manualCommitHooks !== undefined ? { hooks: this.#manualCommitHooks } : {}),
+      ...(this.#onManualMutationCommitted !== undefined
+        ? { onManualMutationCommitted: this.#onManualMutationCommitted }
+        : {}),
+    });
 
     // Empty legacy shell projects only (never a projectId that still owns workspaces).
-    const shells = closure.projects.filter((p) => rawWithin(p.rootPath));
-    if (shells.length > 0 && closure.workspaces.length === 0 && agentsQuiet(closure.agents)) {
-      const snapshot2 = await observeHostSafely(this.#host);
-      if (snapshot2.observationComplete) {
-        const resolved2 = await resolveSnapshotPaths(this.#fs, snapshot2, anchors);
-        const closure2 = collectSessionClosure(snapshot2, anchors, resolved2, { rawAnchors: true });
-        if (closure2.workspaces.length === 0 && agentsQuiet(closure2.agents)) {
-          for (const project of closure2.projects.filter((p) => rawWithin(p.rootPath))) {
-            await this.#host.unregisterProjectKeepFiles(project.projectId);
-          }
-        }
-      }
-    }
+    await unregisterEmptyAliasShells({ fs: this.#fs, host: this.#host, closure, anchors, rawWithin });
     return { outcome: "unlinked" };
   }
 
@@ -855,39 +871,14 @@ export class LifecycleService {
         agentBlockers.map((b) => b.detail),
       );
     }
-    const result = await runTwoPhaseStow(this.#host, evaluate, closure.projectIds, { requireAll: true });
+    const result = await runTwoPhaseStow(this.#host, evaluate, closure.projectIds, {
+      requireAll: true,
+      ...(this.#onProjectStowedUnderFence !== undefined
+        ? { onProjectStowedUnderFence: this.#onProjectStowedUnderFence }
+        : {}),
+    });
     if (result.skipped.length > 0) throw stowFailure(result);
+    notifyManualMutationSafe(this.#onManualMutationCommitted, { kind: "stow", sourcePath: target.realPath });
     return { outcome: "stowed" };
   }
-}
-
-function stowFailure(result: StowExecutionResult): TryCoreError {
-  const reasons = new Set(result.skipped.flatMap((s) => s.reasons));
-  const lateStage = result.skipped.some((s) => s.stage !== "precheck" || s.reasons.length === 0);
-  const activity = [
-    "pinned",
-    "archiving",
-    "workspace_busy",
-    "running_scripts",
-    "active_terminals",
-    "agent_running",
-    "agent_requires_attention",
-    "agent_pending_permission",
-  ] as const;
-  let code: TryErrorCode;
-  if (lateStage) code = "ERR_CONCURRENT_HOST_CHANGE";
-  else if (reasons.has("managed_worktree")) code = "ERR_MANAGED_WORKTREE";
-  else if (activity.some((r) => reasons.has(r))) code = "ERR_ACTIVE_SESSION";
-  else if (reasons.has("outside_tries_root")) code = "ERR_PATH_OUTSIDE_SANDBOX";
-  else if (reasons.has("observation_incomplete") || reasons.has("disk_probe_incomplete")) {
-    code = "ERR_OBSERVATION_INCOMPLETE";
-  } else code = "ERR_ACTIVE_SESSION";
-  return new TryCoreError(
-    code,
-    `stow refused for ${result.skipped.length} project(s)`,
-    result.skipped.flatMap((s) => [
-      `${s.projectId} [${s.stage}] ${s.reasons.join(",") || "-"}`,
-      ...s.details.map((d) => `  ${d}`),
-    ]),
-  );
 }

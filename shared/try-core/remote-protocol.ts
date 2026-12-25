@@ -244,24 +244,34 @@ export type VerifyRemoteAckResult =
   | { readonly ok: true; readonly ack: RemoteCreateAckEnvelope }
   | { readonly ok: false; readonly reason: string };
 
-/** Strictly authenticates a returned workspace ack against the expected nonce, key, target, and real directory. */
-export function verifyRemoteCreateAck(
-  expected: ExpectedRemoteAck,
+function validateAckWorkspaceDirectory(
   workspace: WorkspaceAckCandidate,
-): VerifyRemoteAckResult {
+  expectedNonce: string,
+): { readonly ok: true; readonly normalizedDir: string } | { readonly ok: false; readonly reason: string } {
   if (typeof workspace.id !== "string" || workspace.id.length === 0) {
     return { ok: false, reason: "Missing workspace id" };
   }
-  if (typeof workspace.directory !== "string" || hasControlChars(workspace.directory) || hasParentSegment(workspace.directory) || !isAbsolutePosix(workspace.directory)) {
+  if (
+    typeof workspace.directory !== "string" ||
+    hasControlChars(workspace.directory) ||
+    hasParentSegment(workspace.directory) ||
+    !isAbsolutePosix(workspace.directory)
+  ) {
     return { ok: false, reason: "Missing or invalid workspace directory" };
   }
   const normalizedDir = normalizePosix(workspace.directory);
-  const sentinelPath = buildRemoteSentinelPath(expected.nonce);
+  const sentinelPath = buildRemoteSentinelPath(expectedNonce);
   if (isFilesystemRoot(normalizedDir) || normalizedDir === sentinelPath || isRemoteCreateSentinelPath(normalizedDir)) {
     return { ok: false, reason: "Workspace directory points to sentinel or filesystem root" };
   }
-  const raw = isRecord(workspace.metadata) ? workspace.metadata[REMOTE_CREATE_METADATA_KEY] : null;
-  if (!isRecord(raw)) return { ok: false, reason: "Missing Try ack metadata" };
+  return { ok: true, normalizedDir };
+}
+
+function validateAckMetadataFields(
+  raw: Record<string, unknown>,
+  expected: ExpectedRemoteAck,
+  normalizedDir: string,
+): VerifyRemoteAckResult {
   if (raw.phase !== "ack" || raw.version !== REMOTE_CREATE_PROTOCOL_VERSION) {
     return { ok: false, reason: "Invalid ack phase or version" };
   }
@@ -271,12 +281,20 @@ export function verifyRemoteCreateAck(
   if (raw.targetServerId !== expected.targetServerId || raw.action !== expected.action) {
     return { ok: false, reason: "Ack target server or action mismatch" };
   }
-  if (typeof raw.targetPath !== "string" || hasControlChars(raw.targetPath) || hasParentSegment(raw.targetPath) || !isAbsolutePosix(raw.targetPath)) {
+  if (
+    typeof raw.targetPath !== "string" ||
+    hasControlChars(raw.targetPath) ||
+    hasParentSegment(raw.targetPath) ||
+    !isAbsolutePosix(raw.targetPath)
+  ) {
     return { ok: false, reason: "Invalid ack targetPath" };
   }
   const normalizedTarget = normalizePosix(raw.targetPath);
   if (isFilesystemRoot(normalizedTarget) || normalizedTarget !== normalizedDir) {
-    return { ok: false, reason: `Workspace directory (${normalizedDir}) does not match ack targetPath (${normalizedTarget})` };
+    return {
+      ok: false,
+      reason: `Workspace directory (${normalizedDir}) does not match ack targetPath (${normalizedTarget})`,
+    };
   }
   if (typeof raw.basename !== "string" || raw.basename.length === 0) {
     return { ok: false, reason: "Invalid ack basename" };
@@ -298,6 +316,18 @@ export function verifyRemoteCreateAck(
       warning: raw.warning,
     },
   };
+}
+
+/** Strictly authenticates a returned workspace ack against the expected nonce, key, target, and real directory. */
+export function verifyRemoteCreateAck(
+  expected: ExpectedRemoteAck,
+  workspace: WorkspaceAckCandidate,
+): VerifyRemoteAckResult {
+  const dirCheck = validateAckWorkspaceDirectory(workspace, expected.nonce);
+  if (!dirCheck.ok) return dirCheck;
+  const raw = isRecord(workspace.metadata) ? workspace.metadata[REMOTE_CREATE_METADATA_KEY] : null;
+  if (!isRecord(raw)) return { ok: false, reason: "Missing Try ack metadata" };
+  return validateAckMetadataFields(raw, expected, dirCheck.normalizedDir);
 }
 
 /** Read-only nonce reconciliation over a target host's workspace list. */
@@ -323,142 +353,7 @@ export function fingerprintRemoteIntent(intent: RemoteCreateIntent): string {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Target-side atomic nonce/idempotency & pending/orphan ledger
-// ---------------------------------------------------------------------------
-
-export type RemoteLedgerStatus = "in_flight" | "prepared" | "confirmed" | "failed";
-
-export interface RemoteLedgerEntry {
-  readonly nonce: string;
-  readonly idempotencyKey: string;
-  readonly targetServerId: string;
-  readonly fingerprint: string;
-  readonly action: RemoteCreateIntent["action"];
-  readonly status: RemoteLedgerStatus;
-  readonly dirCount: number;
-  readonly ackValid: boolean;
-  readonly targetPath: string | null;
-  readonly basename: string | null;
-  readonly warning: string | null;
-  readonly workspaceId: string | null;
-  readonly createdAtMs: number;
-  readonly error: string | null;
-}
-
-export type RemoteLedgerBeginOutcome =
-  | { readonly kind: "acquired" }
-  | { readonly kind: "replay"; readonly entry: RemoteLedgerEntry };
-
-export interface RemoteLedgerClaim {
-  readonly nonce: string;
-  readonly idempotencyKey: string;
-  readonly targetServerId: string;
-  readonly action: RemoteCreateIntent["action"];
-  readonly fingerprint: string;
-}
-
-export interface RemoteLedgerTransition {
-  readonly action: "ClaimNonce" | "RejectConflict" | "PrepareDir" | "ConfirmWorkspace" | "FailPrepare";
-  readonly nonce: string;
-  readonly status: RemoteLedgerStatus | "rejected";
-}
-
-export class RemoteCreateLedger {
-  readonly #entries = new Map<string, RemoteLedgerEntry>();
-  readonly #now: () => number;
-  readonly #onTransition?: (event: RemoteLedgerTransition) => void;
-
-  constructor(options: { readonly now?: () => number; readonly onTransition?: (event: RemoteLedgerTransition) => void } = {}) {
-    this.#now = options.now ?? (() => Date.now());
-    this.#onTransition = options.onTransition;
-  }
-
-  /** Atomically claims `nonce` before any async I/O; rejects key/payload mismatches and concurrent races. */
-  begin(claim: RemoteLedgerClaim): RemoteLedgerBeginOutcome {
-    const existing = this.#entries.get(claim.nonce);
-    if (existing !== undefined) {
-      const sameBinding =
-        existing.idempotencyKey === claim.idempotencyKey &&
-        existing.targetServerId === claim.targetServerId &&
-        existing.fingerprint === claim.fingerprint;
-      if (!sameBinding || existing.status === "failed") {
-        this.#onTransition?.({ action: "RejectConflict", nonce: claim.nonce, status: "rejected" });
-        throw new TryCoreError("ERR_REMOTE_NONCE_CONFLICT", `Nonce ${claim.nonce} conflicts with an earlier request`);
-      }
-      if (existing.status === "in_flight") {
-        this.#onTransition?.({ action: "RejectConflict", nonce: claim.nonce, status: "rejected" });
-        throw new TryCoreError("ERR_REMOTE_CREATE_IN_FLIGHT", `Nonce ${claim.nonce} is already being prepared`);
-      }
-      return { kind: "replay", entry: existing };
-    }
-    this.#entries.set(claim.nonce, {
-      nonce: claim.nonce,
-      idempotencyKey: claim.idempotencyKey,
-      targetServerId: claim.targetServerId,
-      fingerprint: claim.fingerprint,
-      action: claim.action,
-      status: "in_flight",
-      dirCount: 0,
-      ackValid: false,
-      targetPath: null,
-      basename: null,
-      warning: null,
-      workspaceId: null,
-      createdAtMs: this.#now(),
-      error: null,
-    });
-    this.#onTransition?.({ action: "ClaimNonce", nonce: claim.nonce, status: "in_flight" });
-    return { kind: "acquired" };
-  }
-
-  markPrepared(nonce: string, input: { readonly targetPath: string; readonly basename: string; readonly warning: string | null }): RemoteLedgerEntry {
-    const existing = this.#entries.get(nonce);
-    if (!existing || existing.status !== "in_flight") {
-      throw new TryCoreError("ERR_REMOTE_PROTOCOL_INVALID", `Cannot mark nonce ${nonce} prepared from state ${existing?.status ?? "missing"}`);
-    }
-    const next: RemoteLedgerEntry = {
-      ...existing,
-      status: "prepared",
-      dirCount: existing.dirCount + 1,
-      ackValid: false,
-      targetPath: normalizePosix(input.targetPath),
-      basename: input.basename,
-      warning: input.warning,
-    };
-    this.#entries.set(nonce, next);
-    this.#onTransition?.({ action: "PrepareDir", nonce, status: "prepared" });
-    return next;
-  }
-
-  markConfirmed(nonce: string, input: { readonly workspaceId: string; readonly cwd: string }): boolean {
-    const existing = this.#entries.get(nonce);
-    if (!existing || existing.status !== "prepared" || existing.targetPath === null) return false;
-    if (normalizePosix(input.cwd) !== existing.targetPath) return false;
-    this.#entries.set(nonce, { ...existing, status: "confirmed", ackValid: true, workspaceId: input.workspaceId });
-    this.#onTransition?.({ action: "ConfirmWorkspace", nonce, status: "confirmed" });
-    return true;
-  }
-
-  markFailed(nonce: string, error: string): void {
-    const existing = this.#entries.get(nonce);
-    if (!existing || (existing.status !== "in_flight" && existing.status !== "prepared")) return;
-    this.#entries.set(nonce, { ...existing, status: "failed", ackValid: false, error });
-    this.#onTransition?.({ action: "FailPrepare", nonce, status: "failed" });
-  }
-
-  get(nonce: string): RemoteLedgerEntry | undefined {
-    return this.#entries.get(nonce);
-  }
-
-  listPendingOrphans(): RemoteLedgerEntry[] {
-    return [...this.#entries.values()].filter((entry) => entry.status === "prepared");
-  }
-
-  snapshot(): readonly RemoteLedgerEntry[] {
-    return [...this.#entries.values()];
-  }
-}
+export * from "./remote-ledger.ts";
 
 // ---------------------------------------------------------------------------
 // Client-side request-generation & ack-gated execution state machine

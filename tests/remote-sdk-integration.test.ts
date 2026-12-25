@@ -67,9 +67,9 @@ interface HostRuntimeState {
   readonly projects: IsolatedHost["projects"];
   readonly spawnedAgents: IsolatedHost["spawnedAgents"];
   readonly createCalls: Record<string, unknown>[];
-  readonly afterHooks: ((payload: unknown, ctx: { paseo: PaseoRuntimeApi; signal: AbortSignal }) => Promise<unknown>)[];
+  readonly afterHooks: ((payload: unknown, ctx: { paseo: PaseoRuntimeApi; signal: AbortSignal }) => unknown)[];
   readonly extraBeforeHooks: ((payload: { request: Record<string, unknown> }) => Promise<unknown>)[];
-  readonly fallbackBeforeHooks: ((payload: unknown, ctx: { paseo: PaseoRuntimeApi; signal: AbortSignal }) => Promise<unknown>)[];
+  readonly fallbackBeforeHooks: ((payload: unknown, ctx: { paseo: PaseoRuntimeApi; signal: AbortSignal }) => unknown)[];
   readonly realHookHandlers: {
     addHook(name: string, fn: unknown): () => void;
     invoke(id: string, name: string, req: unknown, api: unknown): Promise<unknown>;
@@ -98,6 +98,28 @@ function makeWorkspaceHandle(
       },
     },
   };
+}
+
+async function resolveMockCreateSource(
+  source: { kind: string; path?: string; cwd?: string; projectId?: string; worktreeSlug?: string },
+  paseoHome: string,
+  allocSeq: () => number,
+): Promise<{ readonly cwd: string; readonly kind: "directory" | "worktree" }> {
+  if (source.kind === "directory") {
+    const cwd = source.path ?? "";
+    if (!(await fs.stat(cwd).catch(() => null))?.isDirectory()) {
+      throw Object.assign(new Error(`Directory not found: ${cwd}`), { code: "directory_not_found" });
+    }
+    return { cwd, kind: "directory" };
+  }
+  if (source.kind === "worktree") {
+    const srcDir = source.cwd ?? "";
+    if (!(await fs.stat(srcDir).catch(() => null))?.isDirectory()) throw new Error(`Source repo not found: ${srcDir}`);
+    const cwd = join(paseoHome, "worktrees", source.worktreeSlug ?? `wt-${allocSeq()}`);
+    await fs.mkdir(cwd, { recursive: true });
+    return { cwd, kind: "worktree" };
+  }
+  throw new Error("Unsupported workspace source");
 }
 
 function buildIsolatedHostApi(state: HostRuntimeState): PaseoRuntimeApi {
@@ -151,32 +173,17 @@ function buildIsolatedHostApi(state: HostRuntimeState): PaseoRuntimeApi {
           if (next !== undefined) req = next as Record<string, unknown>;
         }
         const source = req.source as { kind: string; path?: string; cwd?: string; projectId?: string; worktreeSlug?: string };
-        let cwd: string;
-        let kind: "directory" | "worktree" = "directory";
-        if (source.kind === "directory") {
-          cwd = source.path ?? "";
-          if (!(await fs.stat(cwd).catch(() => null))?.isDirectory()) {
-            throw Object.assign(new Error(`Directory not found: ${cwd}`), { code: "directory_not_found" });
-          }
-        } else if (source.kind === "worktree") {
-          const srcDir = source.cwd ?? "";
-          if (!(await fs.stat(srcDir).catch(() => null))?.isDirectory()) throw new Error(`Source repo not found: ${srcDir}`);
-          cwd = join(state.paseoHome, "worktrees", source.worktreeSlug ?? `wt-${++wsSeq}`);
-          await fs.mkdir(cwd, { recursive: true });
-          kind = "worktree";
-        } else {
-          throw new Error("Unsupported workspace source");
-        }
+        const { cwd, kind } = await resolveMockCreateSource(source, state.paseoHome, () => ++wsSeq);
         const projectId = source.projectId ?? `prj_${state.serverId}_${++projSeq}`;
         if (!state.projects.some(p => p.projectId === projectId)) {
           state.projects.push({ projectId, projectRootPath: cwd, projectDisplayName: cwd.split("/").pop() ?? "proj", projectKind: "directory" });
         }
         const metadata = (req.metadata ?? undefined) as Record<string, unknown> | undefined;
+        const title = typeof req.title === "string" ? req.title : null;
+        const name = title || cwd.split("/").pop() || "ws";
         const rec: RegisteredWs = {
           id: `wks_${state.serverId}_${++wsSeq}`, projectId, projectRootPath: cwd, workspaceDirectory: cwd,
-          name: (typeof req.title === "string" && req.title) || cwd.split("/").pop() || "ws",
-          title: typeof req.title === "string" ? req.title : null,
-          workspaceKind: kind, status: "done", archivingAt: null,
+          name, title, workspaceKind: kind, status: "done", archivingAt: null,
           activityAt: new Date().toISOString(), statusEnteredAt: new Date().toISOString(), scripts: [],
           ...(metadata ? { metadata } : {}),
         };
@@ -392,7 +399,9 @@ describe("multi-host remote create protocol & isolated real SDK bridge", () => {
       assert.equal(hostB.spawnedAgents.length, 0);
     }, { installTry: true, legacy015Mode: true });
   });
+});
 
+describe("multi-host remote create tampering, stale ack & conflict guards", () => {
   it("blocks navigation, agent spawn, retry, and deletion when a downstream hook tampers with path or ack metadata", async () => {
     await withTwoHosts(async (_hostA, hostB, base) => {
       const hijacked = join(base, "hijacked-dir");
@@ -443,7 +452,9 @@ describe("multi-host remote create protocol & isolated real SDK bridge", () => {
       assert.equal(hostB.spawnedAgents.length, 0);
     });
   });
+});
 
+describe("multi-host remote create protocol validation & concurrency", () => {
   it("rejects mismatched targetServerId, arbitrary paths, attached agent, and nonce/key conflicts", async () => {
     await withTwoHosts(async (_hostA, hostB) => {
       // 1. Target server mismatch rejected before creating any directory.
@@ -541,7 +552,9 @@ describe("multi-host remote create protocol & isolated real SDK bridge", () => {
       assert.ok(dirs[1]!.endsWith("-2"));
     });
   });
+});
 
+describe("multi-host remote reconciliation, worktree & clone safety", () => {
   it("runs read-only nonce reconciliation on timeout without retrying or deleting files", async () => {
     await withTwoHosts(async (_hostA, hostB) => {
       const realCreate = hostB.api.workspaces.create!;
@@ -618,7 +631,9 @@ describe("multi-host remote create protocol & isolated real SDK bridge", () => {
       assert.deepEqual(await fs.readdir(hostB.triesRoot), []);
     });
   });
+});
 
+describe("multi-host remote clone timeout & Windows path dialect verification", () => {
   it("enforces bounded timeout and AbortSignal on remote clone and PR preparation without external network", async () => {
     const { AsyncLockRegistry, LifecycleService, prepareCloneDirectory } = await import("../shared/try-core/index.ts");
     const { MemoryFs, FakeGit, FakeHost } = await import("./fakes.ts");
@@ -680,7 +695,9 @@ describe("multi-host remote create protocol & isolated real SDK bridge", () => {
       { code: "ERR_LOCK_ABORTED" },
     );
   });
+});
 
+describe("multi-host Windows drive-letter dialect & numeric ERR_* propagation", () => {
   it("handles Windows drive-letter & backslash paths for target preparation and ack verification while rejecting cross-drive, traversal, and drive-root paths", async () => {
     const {
       AsyncLockRegistry,
@@ -787,7 +804,9 @@ describe("multi-host remote create protocol & isolated real SDK bridge", () => {
     );
     assert.equal(createCalled, 0);
   });
+});
 
+describe("multi-host numeric ERR_* propagation", () => {
   it("preserves numeric ERR_* codes extracted from remote create errors", async () => {
     await assert.rejects(
       () =>

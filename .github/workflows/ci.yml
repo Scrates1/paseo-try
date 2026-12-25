@@ -69,7 +69,9 @@ jobs:
             server/node-fs-git-adapter.ts \
             server/paseo-host-adapter.ts \
             server/sweeper-scheduler.ts \
+            server/deferred-graduate-scheduler.ts \
             shared/try-core/index.ts \
+            shared/try-core/deferred-graduate.ts \
             docs/ARCHITECTURE.md; do
             test -f "$out/$required" || { echo "Missing required archive file: $required" >&2; exit 1; }
           done
@@ -77,6 +79,7 @@ jobs:
           for forbidden in \
             tests \
             scripts \
+            specs \
             .github \
             AGENTS.md \
             CONTRIBUTING.md \
@@ -89,12 +92,12 @@ jobs:
           done
 
       - name: Assert clean working tree
-        run: test -z "$(git status --porcelain)"
+        run: test -z "$(git status --porcelain --ignored=matching)"
 
   hygiene-windows:
     name: Hygiene, Code Health & Typecheck (Windows)
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     defaults:
       run:
         shell: pwsh
@@ -134,14 +137,33 @@ jobs:
           $tsTools = Join-Path $env:RUNNER_TEMP "ts-tools"
           New-Item -ItemType Directory -Force -Path $tsTools | Out-Null
           Set-Content -Path (Join-Path $tsTools "package.json") -Value '{"private":true}' -Encoding utf8
-          npm install --prefix $tsTools --no-save --no-package-lock --no-audit --no-fund typescript@5.8.3
+          npm install --prefix $tsTools --no-save --no-package-lock --no-audit --no-fund @getpaseo/cli@0.20.2 typescript@5.8.3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node (Join-Path $tsTools "node_modules/typescript/bin/tsc") -p tsconfig.json --noEmit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Install SHA-256-verified everystate v0.4.12 & run formal spec guard
+        run: |
+          $esDir = Join-Path $env:RUNNER_TEMP "everystate"
+          New-Item -ItemType Directory -Force -Path $esDir | Out-Null
+          $tarball = Join-Path $esDir "everystate-win32-x64.tar.gz"
+          $expectedSha = "6c56ebfdf29875ea178c357122be8defac2087cfe16c503e44b735a87cf3db6c"
+          Invoke-WebRequest -Uri "https://github.com/mattzcarey/everystate/releases/download/v0.4.12/everystate-win32-x64.tar.gz" -OutFile $tarball
+          $actualSha = (Get-FileHash -Path $tarball -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            Write-Error "everystate SHA-256 mismatch: expected $expectedSha, got $actualSha"
+            exit 1
+          }
+          tar -xzf $tarball -C $esDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PASEO_RUNTIME_APP = Join-Path $env:RUNNER_TEMP "ts-tools"
+          $env:PATH = "$esDir;$env:PATH"
+          python -B scripts/spec_guard.py verify --repo .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Assert clean working tree
         run: |
-          $dirty = (git status --porcelain | Out-String)
+          $dirty = (git status --porcelain --ignored=matching | Out-String)
           if (-not [string]::IsNullOrWhiteSpace($dirty)) {
             Write-Error "Working tree is dirty:`n$dirty"
             exit 1
@@ -157,6 +179,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -171,17 +198,33 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/paseo-0.20.2" --no-save --no-package-lock --no-audit --no-fund @getpaseo/cli@0.20.2 typescript@5.8.3
           npm install --prefix "$RUNNER_TEMP/paseo-0.15.2" --no-save --no-package-lock --no-audit --no-fund @getpaseo/cli@0.15.2 typescript@5.8.3
 
+      - name: Install SHA-256-verified everystate v0.4.12 & run formal spec guard
+        run: |
+          set -euo pipefail
+          es_dir="$RUNNER_TEMP/everystate"
+          mkdir -p "$es_dir"
+          tarball="$es_dir/everystate-linux-x64.tar.gz"
+          expected_sha="31bbdb3ccccd7da2bcdcd1c2c76cce58bbf68b64ffe33a5deaa34c038f0795e1"
+          curl -fsSL "https://github.com/mattzcarey/everystate/releases/download/v0.4.12/everystate-linux-x64.tar.gz" -o "$tarball"
+          echo "${expected_sha}  ${tarball}" | sha256sum -c -
+          tar -xzf "$tarball" -C "$es_dir"
+          chmod +x "$es_dir/everystate"
+          echo "$es_dir" >> "$GITHUB_PATH"
+          PASEO_RUNTIME_APP="$RUNNER_TEMP/paseo-0.20.2" PATH="$es_dir:$PATH" python3 -B scripts/spec_guard.py verify --repo .
+
       - name: Run full test & compiler suite against Paseo 0.20.2
         env:
           PASEO_RUNTIME_APP: ${{ runner.temp }}/paseo-0.20.2
           REQUIRE_PASEO_COMPILER: "1"
+          EXPECTED_PASEO_HOST_VERSION: "0.20.2"
         run: npm test
 
       - name: Run full test & compiler suite against Paseo 0.15.2
         env:
           PASEO_RUNTIME_APP: ${{ runner.temp }}/paseo-0.15.2
           REQUIRE_PASEO_COMPILER: "1"
+          EXPECTED_PASEO_HOST_VERSION: "0.15.2"
         run: npm test
 
       - name: Assert clean working tree
-        run: test -z "$(git status --porcelain)"
+        run: test -z "$(git status --porcelain --ignored=matching)"

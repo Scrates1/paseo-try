@@ -29,7 +29,7 @@
     "scripts/*.py"
   ],
   "budgets": {
-    "maxFileLines": 900,
+    "maxFileLines": 885,
     "maxFunctionLines": 140,
     "maxComponentLines": 220,
     "maxPositionalParams": 5,

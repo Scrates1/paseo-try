@@ -46,13 +46,17 @@ export function useSubmission() {
 
 export function navigate(
   navigation: PluginScreenProps["navigation"],
-  serverId: string,
-  workspaceId: string,
-  agentId: string | null | undefined,
+  target: {
+    readonly serverId?: string | null;
+    readonly workspaceId?: string | null;
+    readonly agentId?: string | null;
+  },
   fallback: () => void,
-) {
+): void {
   if (!navigation) return fallback();
   const focus = navigation.supportsFocusHost ? { focusHost: true } : {};
-  if (agentId) navigation.openAgent({ agentId, serverId, ...focus });
-  else navigation.openWorkspace({ workspaceId, serverId, ...focus });
+  const srv = target.serverId ? { serverId: target.serverId } : {};
+  if (target.agentId) navigation.openAgent({ agentId: target.agentId, ...srv, ...focus });
+  else if (target.workspaceId) navigation.openWorkspace({ workspaceId: target.workspaceId, ...srv, ...focus });
+  else fallback();
 }
